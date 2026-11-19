@@ -249,9 +249,9 @@ python .\tools\exchange_conformance.py live `
   --output C:\exchange-evidence\contract-conformance.json
 ```
 
-On mainnet and the other networks whose nodes re-execute each block's work,
-the tool also requires the node to report `work_rule` as enforced, not halted
-and with a ready engine, with `blocks` at or below `validated_height`; pass
+On mainnet and other networks with a work rule, the tool also requires enforced
+validation, active block admission, a ready engine, and `blocks` at or below
+`validated_height`. Pass
 `--require-work-rule` to require the same on another network.
 
 The endpoint remains loopback-only Basic authentication without server
@@ -544,9 +544,12 @@ an exchange balance.
 
 ### The served chain and the validated height
 
-From 1.0.16, on a network with a work rule, nodes independently re-execute each
-block's work from its header and nonce before they accept it. Blocks a node
-stored before it had the rule (or while it was stopped) are checked in the
+On mainnet, nodes independently re-execute legacy block work above the release
+checkpoint through block 67,534. Starting at block 67,535, nodes verify the
+complete compact proof to validate work. `getblockchaininfo` reports
+`work_rule.enforced` for both validation paths when the work checker is installed.
+The exchange wallet also requires a ready engine and a node that has not halted.
+Legacy blocks stored before their work was verified are checked in the
 background, and `getblockchaininfo` reports progress in
 `work_rule.validated_height`: every active block up to that height has been
 checked by this node. The exchange RPC serves the active chain only up to that

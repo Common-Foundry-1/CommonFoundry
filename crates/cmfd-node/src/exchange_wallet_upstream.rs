@@ -2,7 +2,7 @@
 //! wallet: the hosted endpoint over HTTPS or the exchange's own node.
 //!
 //! On a network with a work rule the wallet follows only an endpoint whose
-//! node re-executes each block's work itself, and only up to that node's
+//! node enforces work validation itself, and only up to that node's
 //! validated height: the endpoint must report the rule as enforced, not
 //! halted and with a ready engine, under a release checkpoint at or above the
 //! one this binary was built with, and its chain must hold this binary's
@@ -676,11 +676,11 @@ pub(crate) fn followable_height(info: &Value, checkpoint_height: u64) -> Result<
     let rule = info
         .get("work_rule")
         .filter(|rule| rule.is_object())
-        .ok_or("the upstream does not report the work rule; it must run a node release that re-executes each block's work")?;
+        .ok_or("the upstream does not report the work rule; it must run a node release that reports work validation")?;
     let flag = |name: &str| rule.get(name).and_then(Value::as_bool);
     if flag("enforced") != Some(true) {
         return Err(
-            "the upstream node does not re-execute block work yet (work_rule.enforced is not true)"
+            "the upstream node does not report enforced work validation (work_rule.enforced is not true)"
                 .to_owned(),
         );
     }
@@ -1217,7 +1217,7 @@ mod tests {
         assert_eq!(followable_height(&tip_below, 2), Ok(5));
 
         for (field, value, reason) in [
-            ("enforced", json!(false), "does not re-execute"),
+            ("enforced", json!(false), "work_rule.enforced"),
             ("halted", json!(true), "halted"),
             ("engine_ready", json!(false), "not ready"),
             ("checkpoint_height", Value::Null, "no work checkpoint"),
@@ -1306,7 +1306,7 @@ mod tests {
         // With both refused, the active one's reason is reported.
         first.set("/work_rule/enforced", json!(false));
         upstreams.tip().unwrap_err();
-        assert!(upstreams.refusal().unwrap().contains("does not re-execute"));
+        assert!(upstreams.refusal().unwrap().contains("work_rule.enforced"));
     }
 
     #[test]

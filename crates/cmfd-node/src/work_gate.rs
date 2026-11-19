@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use cmfd_consensus::{Block, BlockProof, ForgeMatrixV4WorkRule};
+use cmfd_consensus::{Block, BlockProof, ForgeMatrixV4WorkRule, PowParameters};
 
 use crate::honest_work::store::{
     WorkHalt, WorkStatus, WorkStatusLoad, WorkStatusStore, clear_work_halt, read_work_halt,
@@ -349,9 +349,8 @@ fn available_memory_bytes_os() -> Option<u64> {
 /// The release work rule as node status reports it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct WorkRuleStatus {
-    /// Engines are installed, so blocks above the checkpoint are admitted
-    /// once their work is re-executed here. Without engines no such block is
-    /// admitted at all.
+    /// The work checker is installed and the next block is covered by
+    /// mandatory legacy work replay or mainnet compact-proof verification.
     pub enforced: bool,
     /// The engines installed: `cpu`, `gpu` or `cpu+gpu`; `None` until then.
     pub engines: Option<&'static str>,
@@ -391,6 +390,23 @@ pub struct WorkRuleStatus {
     /// with the catch-up on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wallet_catch_up: Option<WalletCatchUpStatus>,
+}
+
+fn work_rule_enforced(
+    rule: &ForgeMatrixV4WorkRule,
+    checker_installed: bool,
+    pow: PowParameters,
+    next_height: u64,
+) -> bool {
+    let compact_proof_required = match pow {
+        #[cfg(feature = "production-v4")]
+        PowParameters::V4Candidate(v4) => {
+            v4.compact_mainnet_enabled() && v4.uses_direct_proof_at_height(next_height)
+        }
+        _ => false,
+    };
+    checker_installed
+        && (rule.required_through_height(next_height) == next_height || compact_proof_required)
 }
 
 /// Where a desktop wallet catching up stands.
@@ -1586,9 +1602,12 @@ impl Node {
             .as_ref()
             .map(|catch_up| self.wallet_catch_up_status(gate, catch_up, validated_height, now));
         Some(WorkRuleStatus {
-            enforced: checker.is_some()
-                && gate.rule.required_through_height(self.state.next_height())
-                    == self.state.next_height(),
+            enforced: work_rule_enforced(
+                &gate.rule,
+                checker.is_some(),
+                self.verifier.parameters(),
+                self.state.next_height(),
+            ),
             engines: match (has(WorkEngineKind::Cpu), has(WorkEngineKind::Gpu)) {
                 (true, true) => Some("cpu+gpu"),
                 (true, false) => Some("cpu"),
@@ -3636,6 +3655,38 @@ pub(crate) mod tests {
         for path in [path, source_path, branch_path] {
             clean_test_dir(&path);
         }
+    }
+
+    #[cfg(feature = "production-mainnet")]
+    #[test]
+    fn compact_mainnet_work_status_stays_enforced_at_activation() {
+        use cmfd_consensus::ForgeMatrixV4CandidateParameters;
+        use cmfd_consensus::compact_mainnet_fork::{
+            COMPACT_MAINNET_ACTIVATION_HEIGHT as ACTIVATION, COMPACT_MAINNET_NETWORK_ID,
+        };
+
+        let rule = cmfd_consensus::forgematrix_v4_work_rule(COMPACT_MAINNET_NETWORK_ID).unwrap();
+        let v4 = ForgeMatrixV4CandidateParameters::for_network(COMPACT_MAINNET_NETWORK_ID).unwrap();
+        for height in [ACTIVATION - 1, ACTIVATION, ACTIVATION + 1] {
+            assert!(work_rule_enforced(
+                &rule,
+                true,
+                PowParameters::V4Candidate(v4),
+                height
+            ));
+            assert!(!work_rule_enforced(
+                &rule,
+                false,
+                PowParameters::V4Candidate(v4),
+                height
+            ));
+        }
+        assert!(!work_rule_enforced(
+            &rule,
+            true,
+            PowParameters::V4Candidate(v4.legacy_parameters()),
+            ACTIVATION,
+        ));
     }
 
     #[test]

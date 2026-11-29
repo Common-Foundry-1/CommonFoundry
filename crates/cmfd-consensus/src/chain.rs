@@ -201,13 +201,42 @@ impl SuccessorHeaderPreflight {
     pub fn encode_local_snapshot(
         self,
     ) -> Result<[u8; Self::LOCAL_SNAPSHOT_BYTES], ChainStateSnapshotError> {
+        Ok(self.encode_local_snapshot_with_fingerprint(self.params.fingerprint()?))
+    }
+
+    /// The bytes of [`encode_local_snapshot`](Self::encode_local_snapshot),
+    /// for encoding many headers at once. A fingerprint depends only on the
+    /// network parameters, so each distinct set is fingerprinted once and
+    /// kept in `fingerprints` for the headers that follow.
+    pub fn encode_local_snapshot_reusing(
+        self,
+        fingerprints: &mut Vec<(NetworkParams, [u8; 32])>,
+    ) -> Result<[u8; Self::LOCAL_SNAPSHOT_BYTES], ChainStateSnapshotError> {
+        let fingerprint = match fingerprints
+            .iter()
+            .find(|(params, _)| *params == self.params)
+        {
+            Some((_, fingerprint)) => *fingerprint,
+            None => {
+                let fingerprint = self.params.fingerprint()?;
+                fingerprints.push((self.params, fingerprint));
+                fingerprint
+            }
+        };
+        Ok(self.encode_local_snapshot_with_fingerprint(fingerprint))
+    }
+
+    fn encode_local_snapshot_with_fingerprint(
+        self,
+        fingerprint: [u8; 32],
+    ) -> [u8; Self::LOCAL_SNAPSHOT_BYTES] {
         let mut bytes = [0_u8; Self::LOCAL_SNAPSHOT_BYTES];
-        bytes[..32].copy_from_slice(&self.params.fingerprint()?);
+        bytes[..32].copy_from_slice(&fingerprint);
         bytes[32..64].copy_from_slice(&self.tip);
         bytes[64..72].copy_from_slice(&self.next_height.to_le_bytes());
         bytes[72..80].copy_from_slice(&self.median_time_past.to_le_bytes());
         bytes[80..112].copy_from_slice(&self.expected_target);
-        Ok(bytes)
+        bytes
     }
 
     pub fn decode_local_snapshot(

@@ -112,10 +112,15 @@ pub(super) fn persist_startup_snapshot(node: &Node) -> Result<(), NodeError> {
         ));
     }
     validate_active_state(&node.state, &node.index)?;
+    // This runs for every block while the node is locked, so the state is
+    // encoded without re-deriving its whole history (it was built from
+    // validated blocks; loading checks all of it), and each distinct set of
+    // network parameters is fingerprinted once rather than once per entry.
     let state_bytes = node
         .state
-        .encode_local_snapshot()
+        .encode_live_local_snapshot()
         .map_err(|error| NodeError::CorruptLog(format!("cannot encode startup state: {error}")))?;
+    let mut fingerprints = Vec::new();
     let mut entries: Vec<_> = node.index.blocks.values().collect();
     entries.sort_unstable_by_key(|entry| entry.locator.ordinal);
     let expected_len = SNAPSHOT_HEADER_BYTES
@@ -155,9 +160,14 @@ pub(super) fn persist_startup_snapshot(node: &Node) -> Result<(), NodeError> {
         bytes.extend_from_slice(&locator.parent);
         bytes.extend_from_slice(&locator.height.to_le_bytes());
         bytes.extend_from_slice(&locator.target);
-        bytes.extend_from_slice(&entry.successor_header.encode_local_snapshot().map_err(
-            |error| NodeError::CorruptLog(format!("cannot encode startup header cache: {error}")),
-        )?);
+        bytes.extend_from_slice(
+            &entry
+                .successor_header
+                .encode_local_snapshot_reusing(&mut fingerprints)
+                .map_err(|error| {
+                    NodeError::CorruptLog(format!("cannot encode startup header cache: {error}"))
+                })?,
+        );
     }
     let digest = snapshot_digest(&bytes);
     bytes.extend_from_slice(&digest);

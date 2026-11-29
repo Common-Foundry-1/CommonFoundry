@@ -60,7 +60,10 @@ use crate::{
 const MINIMUM_PASSWORD_BYTES: usize = 16;
 const MAXIMUM_AUTH_FILE_BYTES: usize = 1_024;
 const MAXIMUM_USERNAME_BYTES: usize = 64;
-const MAXIMUM_CONCURRENT_REQUESTS: usize = 4;
+// Every operator gateway, wallet service and health check shares these. A
+// request admitted while a block is committed waits for the node rather than
+// being refused, so the limit has to cover the callers active in that window.
+const MAXIMUM_CONCURRENT_REQUESTS: usize = 16;
 const SYNC_OBSERVATION_MAX_AGE_SECS: u64 = 60;
 pub const EXCHANGE_RPC_API_VERSION: &str = "chain-preview-v0.4";
 pub const EXCHANGE_CUSTODY_RPC_API_VERSION: &str = "chain-preview-v0.5";

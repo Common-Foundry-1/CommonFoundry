@@ -60,7 +60,7 @@
       <br><a class="checksum" href="https://downloads.commonfoundry.ai/host-image/2026.11.23-preview.5/SHA256SUMS">Image checksum</a>
     </section>
     <ol>
-      <li><strong>Write the image.</strong> Connect the NVMe to another computer, for example in a USB enclosure. Decompress the <code>.img.zst</code> file with <a href="https://github.com/facebook/zstd/releases">zstd</a>, then write the <code>.img</code> to the NVMe with a raw image writer such as Rufus or <code>dd</code>. Writing erases the drive.</li>
+      <li><strong>Write the image.</strong> Connect the NVMe to another computer in a USB enclosure. On Windows, open <a href="https://rufus.ie/">Rufus</a> 4.7 or newer and select the <code>.img.zst</code> file as it is; there is no need to decompress it first. If the NVMe is not listed, open <strong>Show advanced drive properties</strong> and tick <strong>List USB Hard Drives</strong>. On Linux, decompress it to the drive with <a href="https://github.com/facebook/zstd/releases">zstd</a> and <code>dd</code>. Writing erases the drive.</li>
       <li><strong>Add the rig config.</strong> Open <strong>Common Foundry Hub → Host → Rigs → Set up rigs → Flash an NVMe directly</strong>, enter a rig name, and download its <code>CMFD-RIG.JSON</code>. Copy it to the root of the drive’s <strong>CMFD-SETUP</strong> volume. Keep the config private and use it within 24 hours.</li>
       <li><strong>Boot the rig.</strong> Install the NVMe and boot it on the same local network as Hub. The rig enrolls itself.</li>
     </ol>

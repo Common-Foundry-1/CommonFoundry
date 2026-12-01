@@ -20,7 +20,8 @@
     wrap.appendChild(text("dd", null, value));
     dl.appendChild(wrap);
   }
-  function gib(mib) { return (mib / 1024).toFixed(mib % 1024 ? 1 : 0) + " GiB"; }
+  // Memory as GPU clouds list it: the nearest whole GB (a 16 GB card reports 15.92 GiB usable).
+  function gib(mib) { var v = mib / 1024; return (v >= 4 ? String(Math.round(v)) : v.toFixed(1)) + " GB"; }
   function hours(seconds) {
     var h = Math.round(Number(seconds) / 3600);
     return h >= 24 && h % 24 === 0 ? (h / 24) + (h === 24 ? " day" : " days") : h + " h";

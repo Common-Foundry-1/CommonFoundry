@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Download the Common Foundry Host ISO and install it on a dedicated NVIDIA GPU rig.">
+  <meta name="description" content="Download the Common Foundry Host ISO or NVMe image and install it on a dedicated NVIDIA GPU rig.">
   <link rel="icon" href="/assets/common-foundry-mark.png">
   <title>Host a GPU on Common Foundry</title>
   <style>
@@ -52,6 +52,17 @@
       <li><strong>Boot the USB.</strong> Choose it in your rig’s UEFI boot menu, then run the hardware check. This preview uses an unsigned bootloader.</li>
       <li><strong>Choose your drive.</strong> Select it from the installer’s list by model and size. Review the selected drive, then type <kbd>ERASE</kbd> to confirm.</li>
       <li><strong>Connect your rig.</strong> Reboot from the NVMe. Open <strong>Common Foundry Hub → Host → Rigs → Pair ISO rig</strong> and enter the eight-character code and IP address shown on the rig. After the readiness check, choose <strong>Set up</strong> to review hosting.</li>
+    </ol>
+    <section class="download">
+      <h2>Or flash the NVMe directly</h2>
+      <p>Write a ready-made drive image from another computer instead of installing from USB. Needs an NVMe of at least 69 GB (64 GiB).</p>
+      <a class="primary" href="https://downloads.commonfoundry.ai/host-image/2026.11.23-preview.5/CommonFoundry-NVMe-2026.11.23-preview.5.img.zst">Download NVMe image (2.1 GB)</a>
+      <br><a class="checksum" href="https://downloads.commonfoundry.ai/host-image/2026.11.23-preview.5/SHA256SUMS">Image checksum</a>
+    </section>
+    <ol>
+      <li><strong>Write the image.</strong> Connect the NVMe to another computer, for example in a USB enclosure. Decompress the <code>.img.zst</code> file with <a href="https://github.com/facebook/zstd/releases">zstd</a>, then write the <code>.img</code> to the NVMe with a raw image writer such as Rufus or <code>dd</code>. Writing erases the drive.</li>
+      <li><strong>Add the rig config.</strong> Open <strong>Common Foundry Hub → Host → Rigs → Set up rigs → Flash an NVMe directly</strong>, enter a rig name, and download its <code>CMFD-RIG.JSON</code>. Copy it to the root of the drive’s <strong>CMFD-SETUP</strong> volume. Keep the config private and use it within 24 hours.</li>
+      <li><strong>Boot the rig.</strong> Install the NVMe and boot it on the same local network as Hub. The rig enrolls itself.</li>
     </ol>
     <p><a href="https://github.com/Common-Foundry-1/CommonFoundry-Marketplace-Binaries/releases/latest">Download Common Foundry Hub</a></p>
   </main>

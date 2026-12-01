@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { DISCORD_URL, RENT_URL, WALLET_URL, navItems, type SectionId } from "../content";
+import { DISCORD_URL, HOST_URL, RENT_URL, WALLET_URL, navItems, type SectionId } from "../content";
 import { ArrowIcon, CloseIcon, MenuIcon } from "./Icons";
 
 function useActiveSection() {
@@ -91,6 +91,7 @@ export function Header() {
         ))}
         <a href={WALLET_URL} target="_blank" rel="noopener noreferrer">Web wallet</a>
         <a href={RENT_URL}>Rent a GPU</a>
+        <a href={HOST_URL}>Host a GPU</a>
         <a href="/learn/">Learn</a>
       </nav>
 
@@ -136,6 +137,10 @@ export function Header() {
           </a>
           <a href={RENT_URL} onClick={closeMenu}>
             <span>Rent a GPU</span>
+            <ArrowIcon />
+          </a>
+          <a href={HOST_URL} onClick={closeMenu}>
+            <span>Host a GPU</span>
             <ArrowIcon />
           </a>
           <a href="/learn/" onClick={closeMenu}>

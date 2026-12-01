@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Download the Common Foundry Host ISO and install it on a dedicated NVIDIA GPU rig.">
+  <link rel="icon" href="/assets/common-foundry-mark.png">
+  <title>Host a GPU on Common Foundry</title>
+  <style>
+    :root { color-scheme: light dark; --background: #090a0a; --surface: #171919; --text: #f2f0ec; --muted: #b7b3ac; --accent: #f6a05a; --button-text: #181009; --border: #393936; }
+    @media (prefers-color-scheme: light) {
+      :root { --background: #fbfaf7; --surface: #f3f0eb; --text: #171919; --muted: #5a564e; --accent: #9a360c; --button-text: #fff; --border: #d9d3ca; }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; color: var(--text); background: var(--background); font: 1rem/1.6 system-ui, sans-serif; }
+    .page { width: min(100% - 2rem, 58rem); margin-inline: auto; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .75rem 1.5rem; padding-block: 1.25rem; border-bottom: 1px solid var(--border); }
+    header a { display: inline-flex; align-items: center; gap: .6rem; color: var(--text); min-block-size: 44px; }
+    .brand { font-weight: 700; text-decoration: none; }
+    a { color: var(--accent); text-underline-offset: .2em; }
+    a:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+    main { padding-block: clamp(2.25rem, 7vw, 5rem) 4rem; }
+    h1 { margin: 0; font-size: clamp(2.35rem, 7vw, 4rem); line-height: 1.1; letter-spacing: -.035em; }
+    h2 { margin-block: 2.25rem .65rem; font-size: 1.5rem; }
+    p { max-width: 65ch; margin-block: .65rem 1rem; }
+    .intro { color: var(--muted); font-size: 1.15rem; margin-block: 1rem 1.75rem; }
+    .download { border: 1px solid var(--border); background: var(--surface); border-radius: .75rem; padding: 1.15rem; }
+    .download h2 { margin-block: 0 .5rem; }
+    .primary { display: inline-flex; min-block-size: 48px; align-items: center; padding: .65rem 1rem; background: var(--accent); color: var(--button-text); border-radius: .4rem; font-weight: 700; text-decoration: none; }
+    .checksum { display: inline-block; margin-block: .65rem 0; }
+    li + li { margin-block-start: .7rem; }
+    li { padding-inline-start: .15rem; max-width: 65ch; }
+  </style>
+</head>
+<body class="page">
+  <header>
+    <a class="brand" href="/"><img src="/assets/common-foundry-mark.png" alt="" width="32" height="32">Common Foundry</a>
+    <nav aria-label="Marketplace"><a href="/rent/">Rent a GPU</a></nav>
+  </header>
+  <main>
+    <h1>Host a GPU</h1>
+    <p class="intro">Install Common Foundry on a dedicated rig and make its GPU available for rent.</p>
+    <section class="download">
+      <h2>Common Foundry Host ISO</h2>
+      <p>Preview for x86-64 rigs with UEFI, a supported NVIDIA GPU, and wired Ethernet.</p>
+      <a class="primary" href="https://downloads.commonfoundry.ai/host-image/2026.11.22-preview.4/CommonFoundry-Host-2026.11.22-preview.4.iso">Download Host ISO</a>
+      <br><a class="checksum" href="https://downloads.commonfoundry.ai/host-image/2026.11.22-preview.4/SHA256SUMS">ISO checksum</a>
+    </section>
+    <h2>Install on your rig</h2>
+    <ol>
+      <li><strong>Make a bootable USB.</strong> On Windows, open <a href="https://rufus.ie/">Rufus</a>, select the ISO, and choose a spare USB stick. Use ISO Image mode when prompted. Writing the USB erases its contents.</li>
+      <li><strong>Boot the USB.</strong> Choose it in your rig’s UEFI boot menu, then run the hardware check. This preview uses an unsigned bootloader.</li>
+      <li><strong>Choose your drive.</strong> Select it from the installer’s list by model and size. Review the selected drive, then type <kbd>ERASE</kbd> to confirm.</li>
+      <li><strong>Connect your rig.</strong> Reboot from the NVMe. Open <strong>Common Foundry Hub → Host → Rigs → Pair ISO rig</strong> and enter the eight-character code and IP address shown on the rig. After the readiness check, choose <strong>Set up</strong> to review hosting.</li>
+    </ol>
+    <p><a href="https://github.com/Common-Foundry-1/CommonFoundry-Marketplace-Binaries/releases/latest">Download Common Foundry Hub</a></p>
+  </main>
+</body>
+</html>

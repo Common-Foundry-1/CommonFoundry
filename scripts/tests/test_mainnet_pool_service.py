@@ -307,6 +307,25 @@ class MainnetPoolServiceTests(unittest.TestCase):
                     self.preflight()
             self.config[field] = 8
 
+    def test_optional_share_interval_becomes_pool_vardiff_share_seconds(self):
+        config, _, _ = self.preflight()
+        with mock.patch.object(pool, "CONFIG_BASE", self.config_base):
+            command = pool.build_command(self.root, self.state, self.credential_base, config)
+        self.assertNotIn("--pool-vardiff-share-seconds", command)
+        for seconds in (5, 30, 300):
+            self.config["vardiff_share_seconds"] = seconds
+            self.save_config()
+            config, _, _ = self.preflight()
+            with mock.patch.object(pool, "CONFIG_BASE", self.config_base):
+                command = pool.build_command(self.root, self.state, self.credential_base, config)
+            self.assertEqual(command.count("--pool-vardiff-share-seconds"), 1)
+            self.assertEqual(command[command.index("--pool-vardiff-share-seconds") + 1], str(seconds))
+        for bad in (4, 301, 0, -1, "30", 30.0, True, None):
+            self.config["vardiff_share_seconds"] = bad
+            self.save_config()
+            with self.assertRaisesRegex(pool.PreflightError, "vardiff_share_seconds"):
+                self.preflight()
+
     def test_optional_replay_gpus_become_replay_gpu_flags_and_are_checked(self):
         config, _, _ = self.preflight()
         with mock.patch.object(pool, "CONFIG_BASE", self.config_base):

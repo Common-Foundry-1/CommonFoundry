@@ -812,6 +812,11 @@ pub struct PoolDashboardWorkerStats {
     pub duplicate_shares: u64,
     #[serde(default)]
     pub invalid_proof_shares: u64,
+    /// Work of one share at the highest share difficulty among the worker's
+    /// connected sessions. Reported only by a pool that sets share
+    /// difficulty per connection.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub share_difficulty: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -830,6 +835,11 @@ pub struct PoolDashboardSnapshot {
     pub storage_healthy: bool,
     pub current_job_id: String,
     pub share_target: String,
+    /// Share interval the pool aims at for each connection, in seconds, when
+    /// it sets share difficulty per connection; `share_target` is then the
+    /// minimum share difficulty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vardiff_share_seconds: Option<u64>,
     pub active_connections: usize,
     pub connection_capacity: usize,
     pub max_connections_per_source: usize,
@@ -3648,6 +3658,33 @@ impl PoolDashboardSource {
             reasons.clone()
         };
         let mut ledger = snapshot_ledger(&self.shared.ledger)?;
+        // With share difficulty set per connection: the work of a share at
+        // the pool's minimum target and at the target of each session above
+        // it.
+        let session_share_work = if self.shared.vardiff_share_seconds == 0 {
+            None
+        } else {
+            let share_work = |target| {
+                target_work(target).map(|work| {
+                    if work > U512::from(u64::MAX) {
+                        u64::MAX
+                    } else {
+                        work.low_u64()
+                    }
+                })
+            };
+            let state = self
+                .shared
+                .state
+                .lock()
+                .map_err(|_| PoolError::SharedStatePoisoned)?;
+            let raised = state
+                .session_jobs
+                .iter()
+                .map(|(session_id, job)| Ok((*session_id, share_work(job.share_target)?)))
+                .collect::<Result<HashMap<_, _>, PoolError>>()?;
+            Some((share_work(state.current.wire.share_target)?, raised))
+        };
         let telemetry = self
             .shared
             .worker_telemetry
@@ -3676,6 +3713,7 @@ impl PoolDashboardSource {
                     low_difficulty_shares: 0,
                     duplicate_shares: 0,
                     invalid_proof_shares: 0,
+                    share_difficulty: 0,
                 });
             worker.connected |= session.connected;
             worker.accepted_shares = checked_ledger_add(
@@ -3723,6 +3761,13 @@ impl PoolDashboardSource {
                 session.credited_devnet_atoms,
                 "dashboard worker credit",
             )?;
+            if session.connected
+                && let Some((minimum, raised)) = &session_share_work
+            {
+                worker.share_difficulty = worker
+                    .share_difficulty
+                    .max(raised.get(&session.session_id).copied().unwrap_or(*minimum));
+            }
             if session.connected
                 && let Some(sample) = telemetry.get(&session.session_id)
                 && telemetry_now.saturating_duration_since(sample.updated_at)
@@ -3772,6 +3817,7 @@ impl PoolDashboardSource {
                     low_difficulty_shares: 0,
                     duplicate_shares: 0,
                     invalid_proof_shares: 0,
+                    share_difficulty: 0,
                 });
             worker.earned_atoms_last_24h = checked_ledger_add(
                 worker.earned_atoms_last_24h,
@@ -3886,6 +3932,8 @@ impl PoolDashboardSource {
             storage_healthy: node_status.storage_healthy,
             current_job_id: hex::encode(current.job_id),
             share_target: hex::encode(current.share_target),
+            vardiff_share_seconds: (self.shared.vardiff_share_seconds != 0)
+                .then_some(self.shared.vardiff_share_seconds),
             active_connections: self.shared.active_connections.load(Ordering::Acquire),
             connection_capacity: self.shared.max_connections,
             max_connections_per_source: self.shared.source_admission.max_connections_per_source,
@@ -11408,6 +11456,115 @@ mod tests {
         assert_ne!(next.job_id, own_job.job_id);
         assert_ne!(next.job_id, pool_job.job_id);
         assert_eq!(server.shared.state.lock().unwrap().session_jobs.len(), 1);
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn dashboard_omits_share_difficulty_while_it_is_not_set_per_connection() {
+        let (_root, server, pin) = server_with_config("dashboard-vardiff-off", |config| {
+            config.share_target = target_with_leading_zero_bits(1);
+            config.pplns_policy = Some(PoolPplnsPolicy::default());
+        });
+        let mut connected = client(server.local_addr(), pin, "connected");
+        let job = connected.current_job().clone();
+        let nonce = find_share_at(&job, connected.current_nonce_origin(), job.share_target);
+        assert_eq!(
+            submit_for_code(&mut connected, job.job_id, nonce),
+            "share_accepted"
+        );
+
+        let snapshot = server.dashboard_source().snapshot().unwrap();
+        assert_eq!(snapshot.vardiff_share_seconds, None);
+        assert_eq!(snapshot.workers.len(), 1);
+        assert!(snapshot.workers[0].connected);
+        assert_eq!(snapshot.workers[0].accepted_shares, 1);
+        assert_eq!(snapshot.workers[0].share_difficulty, 0);
+
+        // Neither value is written, and a document without them is read.
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(!json.contains("vardiff_share_seconds"));
+        assert!(!json.contains("share_difficulty"));
+        assert_eq!(
+            serde_json::from_str::<PoolDashboardSnapshot>(&json).unwrap(),
+            snapshot
+        );
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn dashboard_reports_share_difficulty_when_it_is_set_per_connection() {
+        let (_root, server, pin) = vardiff_server("dashboard-vardiff-on", |_| {});
+        let mut raised = client(server.local_addr(), pin, "two-connections");
+        let _second = client(server.local_addr(), pin, "two-connections");
+        let _minimum = client(server.local_addr(), pin, "minimum");
+        let away = client(server.local_addr(), pin, "away");
+        let wait_for_disconnect = |session_id: u64| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while server.shared.ledger.state.lock().unwrap().sessions[&session_id].connected {
+                assert!(Instant::now() < deadline, "the session stayed connected");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let away_session = away.session_id();
+        drop(away);
+        wait_for_disconnect(away_session);
+        let worker = |snapshot: &PoolDashboardSnapshot, name: &str| {
+            snapshot
+                .workers
+                .iter()
+                .find(|worker| worker.worker == name)
+                .unwrap()
+                .clone()
+        };
+
+        let raised_session = raised.session_id();
+        let own_job = raise_session(&server, &mut raised, 2);
+        let pool_job = current_job(&server.shared).unwrap();
+        let work = |target| target_work(target).unwrap().low_u64();
+        let minimum_work = work(pool_job.share_target);
+        let raised_work = work(own_job.share_target);
+        assert_eq!((minimum_work, raised_work), (2, 8));
+
+        // A worker shows the highest share work among its connected
+        // sessions; a worker that is not connected shows none.
+        let snapshot = server.dashboard_source().snapshot().unwrap();
+        assert_eq!(snapshot.vardiff_share_seconds, Some(VARDIFF_SECONDS));
+        assert_eq!(snapshot.share_target, hex::encode(pool_job.share_target));
+        assert_eq!(
+            worker(&snapshot, "two-connections").share_difficulty,
+            raised_work
+        );
+        assert_eq!(worker(&snapshot, "minimum").share_difficulty, minimum_work);
+        assert!(!worker(&snapshot, "away").connected);
+        assert_eq!(worker(&snapshot, "away").share_difficulty, 0);
+
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["vardiff_share_seconds"], VARDIFF_SECONDS);
+        let workers = json["workers"].as_array().unwrap();
+        assert_eq!(workers.len(), 3);
+        for worker in workers {
+            assert_eq!(
+                worker.get("share_difficulty").is_some(),
+                worker["connected"] == true,
+                "{worker}"
+            );
+        }
+        assert_eq!(
+            serde_json::from_value::<PoolDashboardSnapshot>(json).unwrap(),
+            snapshot
+        );
+
+        // The session above the minimum leaves. Its job stays for the block,
+        // and the worker's other connection is at the minimum.
+        drop(raised);
+        wait_for_disconnect(raised_session);
+        assert!(session_job_of(&server, raised_session).is_some());
+        let snapshot = server.dashboard_source().snapshot().unwrap();
+        assert!(worker(&snapshot, "two-connections").connected);
+        assert_eq!(
+            worker(&snapshot, "two-connections").share_difficulty,
+            minimum_work
+        );
         server.stop().unwrap();
     }
 

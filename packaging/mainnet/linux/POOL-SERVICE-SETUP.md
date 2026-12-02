@@ -168,6 +168,13 @@ approved pool GPU still has a compute process. It never stops that process.
    (`ARIA_POOL_CPU_SHARES`) gets neither default. Up to 64 more shares may
    wait for a check before the pool answers `verifier_busy` (see
    `docs/devnet-0.md`).
+   The optional `vardiff_share_seconds` (`5` to `300`; `30` is recommended)
+   lets the pool set each connection's share difficulty itself, aiming at one
+   share in that many seconds; `share_leading_zero_bits` is then the minimum
+   share difficulty. Keep `pplns_window_shares` at `0` with it. Leave it out
+   to keep one share difficulty for every connection. A launcher from release
+   1.0.24 or earlier refuses a `pool.json` that has this key (see "Share
+   difficulty per connection" in `docs/production-v4-pool.md`).
    The optional `replay_gpus` list (1 to 16 distinct GPU UUIDs, which may
    include `gpu_uuid`) runs one replay worker per listed GPU so shares are
    checked on all of them; every listed GPU must be present and idle at

@@ -15,6 +15,7 @@ export interface PoolWorker {
   low_difficulty_shares: number;
   duplicate_shares: number;
   invalid_proof_shares: number;
+  share_difficulty?: number;
 }
 
 export interface PoolPayout {
@@ -108,6 +109,7 @@ export interface PoolSnapshot {
   tip: string;
   current_job_id: string;
   share_target: string;
+  vardiff_share_seconds?: number | null;
   active_connections: number;
   connection_capacity: number;
   max_connections_per_source: number;

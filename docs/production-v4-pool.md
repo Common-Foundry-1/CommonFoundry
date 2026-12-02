@@ -279,6 +279,51 @@ The operator fee remains in the pool wallet as operator revenue. It is separate
 from `PayoutFeeAtoms` / `CMFD_POOL_PAYOUT_FEE_ATOMS`, which is the network fee
 burned by each miner payout transaction.
 
+## Share difficulty per connection
+
+By default every connection mines at the one share difficulty of
+`--share-leading-zero-bits`. `--pool-vardiff-share-seconds S` lets the pool
+set each connection's share difficulty itself, so that a connection has about
+one share accepted every `S` seconds. `S` is `5` to `300`, and `30` is
+recommended; `0`, the default, is off. The Linux mainnet service launcher
+reads the value from the optional `vardiff_share_seconds` in `pool.json`. The
+setting needs PPLNS accounting: the pool refuses to start with it otherwise.
+
+With the setting, `--share-leading-zero-bits` is the minimum share difficulty
+and every connection starts there. A connection whose shares come faster than
+the aim gets a share target with 2, 4, 8, ... times the work of the minimum,
+up to 1/32 of a block's work, and one whose shares come slower is moved back
+toward the minimum. A connection's share target changes only with a new
+block, never inside one. An accepted share is credited with the work of the
+target it had to meet, so the same work earns the same at every difficulty.
+
+- Keep the automatic PPLNS window (`--pool-pplns-window-shares 0`,
+  `pplns_window_shares` `0`). With the setting, the automatic window of a
+  block is no longer a share count worked out from one share target: it is
+  the finder's share and the newest shares before it whose work adds up to
+  one block of work. A window set to a fixed share count stays that many
+  shares, whatever their work.
+- Share checking must still keep up with shares at the minimum difficulty.
+  Connections start at the minimum and are moved only with a later block, so
+  after a pool restart, or when many miners connect at once, shares arrive at
+  the minimum-difficulty rate.
+- Share counts no longer compare workers, because a share at a higher
+  difficulty stands for more work. The dashboard shows the pool's share
+  difficulty as the minimum and, for each connected worker, the work of one
+  share at its current difficulty (the highest among its connections). The
+  round effort counts each share by its work.
+
+To turn the setting off, set the flag to `0`, or remove
+`vardiff_share_seconds` from `pool.json`, and restart the pool; every
+connection is then back at the one share difficulty. The ledger format is the
+same with and without the setting. Before going back to a release without the
+setting (1.0.24 or earlier), first run with it off until the pool has
+accepted about one block of work in shares, which is the expected share count
+the dashboard shows with the round effort, so that the PPLNS window of the
+next block holds only shares of the one difficulty. Also remove
+`vardiff_share_seconds` from `pool.json` before starting the earlier
+launcher, which refuses a file with a key it does not know.
+
 ## Bonus reserve
 
 A sponsor (for example the Common Foundry stewardship fund) can fund a mining

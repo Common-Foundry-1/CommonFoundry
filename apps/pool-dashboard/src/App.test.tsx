@@ -163,9 +163,34 @@ describe("pool dashboard", () => {
     expect(screen.getByText("rig-02")).toBeVisible();
     expect(screen.getByText("Height 212")).toBeVisible();
     expect(screen.getByText("Share difficulty 7 bits")).toBeVisible();
+    expect(screen.getByText("Share difficulty 7 bits")).toHaveAttribute(
+      "title",
+      `Share target ${fixture.pool.share_target} · every worker mines at this fixed difficulty`,
+    );
+    expect(screen.queryByRole("columnheader", { name: "Share diff" })).not.toBeInTheDocument();
     expect(screen.getByRole("columnheader", { name: /Low diff/ })).toBeVisible();
     expect(screen.getByText("3.00%")).toBeVisible();
     expect(screen.getByText("Maturing 2/100")).toBeVisible();
+  });
+
+  it("shows the share interval and each worker's share difficulty when the pool sets it per connection", async () => {
+    const snapshot = structuredClone(fixture);
+    snapshot.pool.vardiff_share_seconds = 30;
+    snapshot.pool.workers[0].share_difficulty = 128;
+    snapshot.pool.workers[1].share_difficulty = 512;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response(JSON.stringify(snapshot), { status: 200 })),
+    );
+    render(<App />);
+
+    expect(await screen.findByText("Share difficulty 7 bits")).toHaveAttribute(
+      "title",
+      `Share target ${snapshot.pool.share_target} · minimum share difficulty; set per connection automatically, about one share every 30 s`,
+    );
+    expect(screen.getByRole("columnheader", { name: "Share diff" })).toBeVisible();
+    expect(screen.getByText("rig-02").closest("tr")).toHaveTextContent("128");
+    expect(screen.getByText("rig-01").closest("tr")).toHaveTextContent("512");
   });
 
   it("sorts the worker table by name", async () => {

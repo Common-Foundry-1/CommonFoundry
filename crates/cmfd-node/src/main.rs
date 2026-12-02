@@ -962,6 +962,11 @@ enum Command {
         /// Easier reference-pool share target; chain work starts at 8 leading zero bits.
         #[arg(long, default_value_t = DEFAULT_SHARE_LEADING_ZERO_BITS)]
         share_leading_zero_bits: u16,
+        /// Set share difficulty per connection, aiming at one share from each
+        /// connection about every this many seconds (5 to 300). The default 0
+        /// keeps one share difficulty for every connection.
+        #[arg(long, default_value_t = 0)]
+        pool_vardiff_share_seconds: u64,
         /// Absolute native path to the persistent ProductionV4 CUDA replay worker.
         #[arg(long)]
         production_v4_pool_replay_worker: Option<PathBuf>,
@@ -2546,6 +2551,7 @@ fn run_command() -> Result<(), Box<dyn std::error::Error>> {
             private_key,
             miner,
             share_leading_zero_bits,
+            pool_vardiff_share_seconds,
             production_v4_pool_replay_worker,
             production_v4_pool_replay_gpus,
             production_v4_pool_proof_gpu,
@@ -2661,6 +2667,7 @@ fn run_command() -> Result<(), Box<dyn std::error::Error>> {
                 operator_fee_bps: pool_operator_fee_bps,
                 window_shares: pool_pplns_window_shares,
             });
+            config.vardiff_share_seconds = pool_vardiff_share_seconds;
             config.bonus_policy = bonus_policy;
             if automatic_payouts {
                 config.payout_policy = Some(PoolPayoutPolicy {
@@ -2819,52 +2826,53 @@ fn run_command() -> Result<(), Box<dyn std::error::Error>> {
                 )?),
                 None => None,
             };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "pool": pool.local_addr().to_string(),
-                    "p2p": p2p_address.to_string(),
-                    "static_peers": peers.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                    "protocol": format!(
-                        "CMFD {} pool v2 (not Stratum)",
-                        COMPILED_NETWORK_PROFILE.short_name()
-                    ),
-                    "tls": "TLS 1.3 with an exact certificate SHA-256 pin",
-                    "certificate_sha256": hex::encode(pin),
-                    "share_leading_zero_bits": share_leading_zero_bits,
-                    "block_reward_destination": hex::encode(miner_destination),
-                    "automatic_payouts": automatic_payouts,
-                    "automatic_testnet_payouts": enable_testnet_payouts,
-                    "address_only_payouts": allow_address_only_payouts,
-                    "minimum_payout_atoms": pool_minimum_payout_atoms,
-                    "payout_fee_atoms": pool_payout_fee_atoms,
-                    "operator_fee_bps": pool_operator_fee_bps,
-                    "bonus_rate_bps": pool_bonus_rate_bps,
-                    "bonus_sponsor": bonus_policy.map(|policy| hex::encode(policy.sponsor)),
-                    "bonus_scan_from_height": bonus_policy.and_then(|policy| policy.scan_from_height),
-                    "pplns_window_shares": if pool_pplns_window_shares == 0 { json!("automatic") } else { json!(pool_pplns_window_shares) },
-                    "max_connections": pool_max_connections,
-                    "max_connections_per_source": pool_max_connections_per_source,
-                    "max_concurrent_share_verifications": pool_max_concurrent_share_verifications,
-                    "max_queued_share_verifications": pool_max_queued_share_verifications,
-                    "share_batch_size": pool_share_batch_size,
-                    "share_batch_wait_ms": pool_share_batch_wait_ms,
-                    "replay_gpus": production_v4_pool_replay_gpus,
-                    "proof_gpu": production_v4_pool_proof_gpu,
-                    "proof_gpus": production_v4_pool_proof_gpus,
-                    "serial_gpu": production_v4_pool_serial_gpu,
-                    "keep_replay_resident": production_v4_pool_keep_replay_resident,
-                    "shared_model": shared_model,
-                    "work_checks_use_replay_workers": work_checks_use_replay_workers,
-                    "ledger_max_bytes": pool_ledger_max_bytes,
-                    "dashboard": dashboard.as_ref().map(|dashboard| format!("http://{}", dashboard.local_addr())),
-                    "used_insecure_default_miner": used_insecure_default_miner,
-                    "public_peer_mode": allow_public_peers,
-                    "p2p_warning": peer_warning(allow_public_peers),
-                    "prune_keep_blocks": prune_keep_blocks,
-                    "accounting": cmfd_node::pool::POOL_ACCOUNTING_SEMANTICS
-                }))?
-            );
+            let mut startup_status = json!({
+                "pool": pool.local_addr().to_string(),
+                "p2p": p2p_address.to_string(),
+                "static_peers": peers.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "protocol": format!(
+                    "CMFD {} pool v2 (not Stratum)",
+                    COMPILED_NETWORK_PROFILE.short_name()
+                ),
+                "tls": "TLS 1.3 with an exact certificate SHA-256 pin",
+                "certificate_sha256": hex::encode(pin),
+                "share_leading_zero_bits": share_leading_zero_bits,
+                "block_reward_destination": hex::encode(miner_destination),
+                "automatic_payouts": automatic_payouts,
+                "automatic_testnet_payouts": enable_testnet_payouts,
+                "address_only_payouts": allow_address_only_payouts,
+                "minimum_payout_atoms": pool_minimum_payout_atoms,
+                "payout_fee_atoms": pool_payout_fee_atoms,
+                "operator_fee_bps": pool_operator_fee_bps,
+                "bonus_rate_bps": pool_bonus_rate_bps,
+                "bonus_sponsor": bonus_policy.map(|policy| hex::encode(policy.sponsor)),
+                "bonus_scan_from_height": bonus_policy.and_then(|policy| policy.scan_from_height),
+                "pplns_window_shares": if pool_pplns_window_shares == 0 { json!("automatic") } else { json!(pool_pplns_window_shares) },
+                "max_connections": pool_max_connections,
+                "max_connections_per_source": pool_max_connections_per_source,
+                "max_concurrent_share_verifications": pool_max_concurrent_share_verifications,
+                "max_queued_share_verifications": pool_max_queued_share_verifications,
+                "share_batch_size": pool_share_batch_size,
+                "share_batch_wait_ms": pool_share_batch_wait_ms,
+                "replay_gpus": production_v4_pool_replay_gpus,
+                "proof_gpu": production_v4_pool_proof_gpu,
+                "proof_gpus": production_v4_pool_proof_gpus,
+                "serial_gpu": production_v4_pool_serial_gpu,
+                "keep_replay_resident": production_v4_pool_keep_replay_resident,
+                "shared_model": shared_model,
+                "work_checks_use_replay_workers": work_checks_use_replay_workers,
+                "ledger_max_bytes": pool_ledger_max_bytes,
+                "dashboard": dashboard.as_ref().map(|dashboard| format!("http://{}", dashboard.local_addr())),
+                "used_insecure_default_miner": used_insecure_default_miner,
+                "public_peer_mode": allow_public_peers,
+                "p2p_warning": peer_warning(allow_public_peers),
+                "prune_keep_blocks": prune_keep_blocks,
+                "accounting": cmfd_node::pool::POOL_ACCOUNTING_SEMANTICS
+            });
+            if pool_vardiff_share_seconds != 0 {
+                startup_status["vardiff_share_seconds"] = json!(pool_vardiff_share_seconds);
+            }
+            println!("{}", serde_json::to_string_pretty(&startup_status)?);
             io::stdout().flush()?;
             let halted_while_running = work_halt_watch(
                 node.lock()
@@ -5026,12 +5034,14 @@ mod tests {
             pool_bonus_sponsor,
             pool_bonus_scan_from_height,
             pool_pplns_window_shares,
+            pool_vardiff_share_seconds,
             prune_keep_blocks,
             ..
         } = cli.command
         else {
             unreachable!()
         };
+        assert_eq!(pool_vardiff_share_seconds, 0);
         assert_eq!(bind, COMPILED_NETWORK_PROFILE.pool_address());
         assert_eq!(p2p_bind, COMPILED_NETWORK_PROFILE.p2p_address());
         assert_eq!(pool_dashboard_bind, None);
@@ -5051,15 +5061,20 @@ mod tests {
             "private-key.der",
             "--prune-keep-blocks",
             "720",
+            "--pool-vardiff-share-seconds",
+            "30",
         ])
         .unwrap();
         let Command::PoolServe {
-            prune_keep_blocks, ..
+            prune_keep_blocks,
+            pool_vardiff_share_seconds,
+            ..
         } = cli.command
         else {
             unreachable!()
         };
         assert_eq!(prune_keep_blocks, Some(720));
+        assert_eq!(pool_vardiff_share_seconds, 30);
     }
 
     #[test]

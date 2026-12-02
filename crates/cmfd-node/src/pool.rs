@@ -109,6 +109,10 @@ pub const POOL_MAX_BONUS_FUNDING_RECORDS: usize = 4096;
 pub const POOL_BONUS_SCAN_BLOCKS_PER_PASS: u64 = 64;
 pub const DEFAULT_PPLNS_WINDOW_SHARES: usize = 0;
 pub const POOL_MAX_PPLNS_WINDOW_SHARES: usize = 65_536;
+/// Smallest and largest `--pool-vardiff-share-seconds`; zero keeps one share
+/// difficulty for every connection.
+pub const POOL_MIN_VARDIFF_SHARE_SECONDS: u64 = 5;
+pub const POOL_MAX_VARDIFF_SHARE_SECONDS: u64 = 300;
 pub const POOL_ACCOUNTING_SEMANTICS: &str = "durable PPLNS accounting; each mature pool block is distributed over its discovery-time rolling share window after the disclosed operator fee";
 
 const POOL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -131,6 +135,19 @@ const POOL_SHARE_RATE_INTERVAL: Duration = Duration::from_millis(250);
 /// A session is closed when this many of its share results in a row are
 /// rejections that count toward the run.
 const POOL_MAX_CONSECUTIVE_REJECTED_SHARES: u32 = 16;
+/// Accepted shares a measuring window needs before its share rate is used.
+const POOL_VARDIFF_MIN_WINDOW_SHARES: u32 = 8;
+/// Target share intervals after which a window with fewer shares is used.
+const POOL_VARDIFF_SPARSE_WINDOW_INTERVALS: u32 = 16;
+/// Target share intervals after which a window that changed nothing restarts.
+const POOL_VARDIFF_MAX_WINDOW_INTERVALS: u32 = 30;
+/// Most levels one decision raises or lowers a session's share difficulty.
+const POOL_VARDIFF_MAX_STEP: u32 = 2;
+/// Accepted shares in a row inside the session's own nonce range before its
+/// share difficulty may rise.
+const POOL_VARDIFF_ELIGIBLE_RUN: u32 = 16;
+/// A session's share work stays at or below the block's work divided by this.
+const POOL_VARDIFF_MIN_SHARES_PER_BLOCK: u32 = 32;
 const POOL_SOURCE_FAILURE_LIMIT: u32 = 4;
 const POOL_SOURCE_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const POOL_SOURCE_BAN_DURATION: Duration = Duration::from_secs(60);
@@ -215,6 +232,12 @@ pub enum PoolError {
         "PPLNS window must be automatic or between 1 and {POOL_MAX_PPLNS_WINDOW_SHARES} shares"
     )]
     InvalidPplnsWindow,
+    #[error(
+        "pool vardiff share seconds must be 0 (off) or between {POOL_MIN_VARDIFF_SHARE_SECONDS} and {POOL_MAX_VARDIFF_SHARE_SECONDS}"
+    )]
+    InvalidVardiffShareSeconds,
+    #[error("pool vardiff share seconds require PPLNS accounting")]
+    VardiffRequiresPplns,
     #[error("pool bonus rate must be between 1 and {MAX_POOL_BONUS_RATE_BPS} basis points")]
     InvalidBonusRate,
     #[error("pool bonus sponsor must be a valid x-only key other than the pool wallet key")]
@@ -317,6 +340,9 @@ pub struct PoolServerConfig {
     pub ledger_max_bytes: usize,
     pub payout_policy: Option<PoolPayoutPolicy>,
     pub pplns_policy: Option<PoolPplnsPolicy>,
+    /// Target seconds between one connection's shares when the pool sets
+    /// share difficulty per connection; zero keeps one difficulty for all.
+    pub vardiff_share_seconds: u64,
     pub bonus_policy: Option<PoolBonusPolicy>,
     pub allow_public_clients: bool,
     pub allow_address_only_payouts: bool,
@@ -347,6 +373,7 @@ impl PoolServerConfig {
             ledger_max_bytes: DEFAULT_POOL_LEDGER_MAX_BYTES,
             payout_policy: None,
             pplns_policy: None,
+            vardiff_share_seconds: 0,
             bonus_policy: None,
             allow_public_clients: false,
             allow_address_only_payouts: false,
@@ -3251,6 +3278,130 @@ impl ShareRateLimiter {
     }
 }
 
+/// Share difficulty measurement for one session. Level `k` asks for shares
+/// with `2^k` times the work of the pool's minimum share target.
+#[allow(dead_code)] // Used once sessions get their own jobs.
+struct SessionVardiff {
+    k: u32,
+    window_started: Instant,
+    /// Work of the shares accepted in the window; a rate estimate, not credit.
+    window_work: f64,
+    window_shares: u32,
+    /// A share in the window was answered as busy.
+    window_busy: bool,
+    /// Accepted shares in a row inside the session's own nonce range.
+    in_range_run: u32,
+    /// Shared job id of the block the level was last decided for.
+    decided_for: [u8; 32],
+    connected: bool,
+    last_seen: Instant,
+}
+
+#[allow(dead_code)] // Used once sessions get their own jobs.
+impl SessionVardiff {
+    fn new(now: Instant, decided_for: [u8; 32]) -> Self {
+        Self {
+            k: 0,
+            window_started: now,
+            window_work: 0.0,
+            window_shares: 0,
+            window_busy: false,
+            in_range_run: 0,
+            decided_for,
+            connected: true,
+            last_seen: now,
+        }
+    }
+
+    /// Counts an accepted share of `work`; `in_range` is whether its nonce was
+    /// inside the session's own nonce range.
+    fn record_share(&mut self, now: Instant, work: U512, in_range: bool) {
+        self.window_work += work_as_f64(work);
+        self.window_shares = self.window_shares.saturating_add(1);
+        self.last_seen = now;
+        self.in_range_run = if in_range {
+            self.in_range_run.saturating_add(1)
+        } else {
+            0
+        };
+    }
+
+    /// Records that a share in the window was answered as busy.
+    fn note_busy(&mut self) {
+        self.window_busy = true;
+    }
+
+    /// Whether the session's share difficulty may rise.
+    fn eligible(&self) -> bool {
+        self.in_range_run >= POOL_VARDIFF_ELIGIBLE_RUN
+    }
+
+    fn restart_window(&mut self, now: Instant) {
+        self.window_started = now;
+        self.window_work = 0.0;
+        self.window_shares = 0;
+        self.window_busy = false;
+    }
+
+    /// Decides the level for a new block from the shares accepted since the
+    /// window started, aiming at one share every `share_seconds`, and returns
+    /// it. `floor_work` is the work of the pool's minimum share target and
+    /// `k_max` the highest level the block allows; the level never exceeds it.
+    ///
+    /// A window that saw a busy answer raises an eligible session one level
+    /// and does not lower one for its share rate. Otherwise the share rate is
+    /// used once the window holds enough shares over at least one interval, or
+    /// is sixteen intervals long: a rate at least twice the aim raises the
+    /// level, at most half of it lowers the level, by at most two levels at a
+    /// time. A session that is not eligible returns to level zero at such a
+    /// decision.
+    fn retarget(
+        &mut self,
+        now: Instant,
+        share_seconds: u64,
+        floor_work: U512,
+        k_max: u32,
+        eligible: bool,
+    ) -> u32 {
+        let before = self.k;
+        if self.window_busy {
+            if eligible {
+                self.k = self.k.saturating_add(1);
+            }
+            self.k = self.k.min(k_max);
+            self.restart_window(now);
+            return self.k;
+        }
+        let elapsed = now.saturating_duration_since(self.window_started);
+        let interval = Duration::from_secs(share_seconds);
+        if (self.window_shares >= POOL_VARDIFF_MIN_WINDOW_SHARES && elapsed >= interval)
+            || elapsed >= interval * POOL_VARDIFF_SPARSE_WINDOW_INTERVALS
+        {
+            if !eligible {
+                self.k = 0;
+            } else if self.window_shares == 0 {
+                self.k = self.k.saturating_sub(POOL_VARDIFF_MAX_STEP);
+            } else {
+                let expected = work_as_f64(floor_work) * 2_f64.powi(self.k as i32);
+                let ratio =
+                    self.window_work * share_seconds as f64 / (elapsed.as_secs_f64() * expected);
+                if ratio >= 2.0 {
+                    let levels = (ratio.log2().round() as u32).min(POOL_VARDIFF_MAX_STEP);
+                    self.k = self.k.saturating_add(levels);
+                } else if ratio <= 0.5 {
+                    let levels = ((1.0 / ratio).log2().round() as u32).min(POOL_VARDIFF_MAX_STEP);
+                    self.k = self.k.saturating_sub(levels);
+                }
+            }
+        }
+        self.k = self.k.min(k_max);
+        if self.k != before || elapsed >= interval * POOL_VARDIFF_MAX_WINDOW_INTERVALS {
+            self.restart_window(now);
+        }
+        self.k
+    }
+}
+
 /// Tip-change reconciliation requests for the reconcile thread. A request made
 /// while one is pending is covered by the same run; `requests` counts every
 /// request and `completed` the requests the finished runs covered, so a waiter
@@ -3362,6 +3513,9 @@ struct SharedServer {
     test_credit_atoms_per_share: u64,
     payout_policy: Option<PoolPayoutPolicy>,
     pplns_policy: Option<PoolPplnsPolicy>,
+    /// Zero keeps one share difficulty for every connection.
+    #[allow(dead_code)] // Read once sessions get their own jobs.
+    vardiff_share_seconds: u64,
     bonus_policy: Option<PoolBonusPolicy>,
     max_connections: usize,
     allow_public_clients: bool,
@@ -3924,6 +4078,17 @@ pub fn spawn_pool_server(
             return Err(PoolError::InvalidPplnsWindow);
         }
     }
+    if config.vardiff_share_seconds != 0 {
+        if !(POOL_MIN_VARDIFF_SHARE_SECONDS..=POOL_MAX_VARDIFF_SHARE_SECONDS)
+            .contains(&config.vardiff_share_seconds)
+        {
+            return Err(PoolError::InvalidVardiffShareSeconds);
+        }
+        // Flat per-share credit would not pay for harder shares.
+        if config.pplns_policy.is_none() {
+            return Err(PoolError::VardiffRequiresPplns);
+        }
+    }
     if let Some(policy) = config.bonus_policy {
         if policy.rate_bps == 0 || policy.rate_bps > MAX_POOL_BONUS_RATE_BPS {
             return Err(PoolError::InvalidBonusRate);
@@ -4031,6 +4196,7 @@ pub fn spawn_pool_server(
         test_credit_atoms_per_share: config.test_credit_atoms_per_share,
         payout_policy: config.payout_policy,
         pplns_policy: config.pplns_policy,
+        vardiff_share_seconds: config.vardiff_share_seconds,
         bonus_policy: config.bonus_policy,
         max_connections: config.max_connections,
         allow_public_clients: config.allow_public_clients,
@@ -6261,6 +6427,37 @@ fn pool_block_session_snapshot(
 
 fn target_work(target: [u8; 32]) -> Result<U512, PoolError> {
     block_work(target).map_err(|error| PoolError::PplnsWork(error.to_string()))
+}
+
+/// `work` as a float for rate estimates; exact below 2^53.
+fn work_as_f64(work: U512) -> f64 {
+    let shift = work.bits().saturating_sub(64);
+    (work >> shift).low_u64() as f64 * 2_f64.powi(shift as i32)
+}
+
+/// `target` shifted right `k` bits: shares with about `2^k` times its work.
+fn vardiff_target(target: [u8; 32], k: u32) -> [u8; 32] {
+    let shifted = U512::from_big_endian(&target) >> k;
+    let mut bytes = [0_u8; 32];
+    bytes.copy_from_slice(&shifted.to_big_endian()[32..]);
+    bytes
+}
+
+/// Highest share difficulty level a session may have for a block: the largest
+/// `k` whose share work stays at or below 1/32 of the block's work and whose
+/// target is not harder than the chain target; zero when no level qualifies.
+#[allow(dead_code)] // Used once sessions get their own jobs.
+fn vardiff_k_max(floor_target: [u8; 32], chain_target: [u8; 32]) -> Result<u32, PoolError> {
+    let floor_work = target_work(floor_target)?;
+    let limit = target_work(chain_target)? / U512::from(POOL_VARDIFF_MIN_SHARES_PER_BLOCK);
+    let mut k = 0;
+    while k < 255
+        && (floor_work << (k + 1)) <= limit
+        && vardiff_target(floor_target, k + 1) >= chain_target
+    {
+        k += 1;
+    }
+    Ok(k)
 }
 
 fn encode_work(work: U512) -> Vec<u8> {
@@ -9732,6 +9929,372 @@ mod tests {
             spawn_pool_server(node, queued),
             Err(PoolError::InvalidShareVerificationQueueLimit)
         ));
+    }
+
+    #[test]
+    fn pool_checks_vardiff_share_seconds() {
+        let root = TestRoot::new("pool-vardiff-share-seconds");
+        let node = Arc::new(Mutex::new(
+            Node::open_with_profile(root.path().join("node"), crate::DEVNET_PROFILE).unwrap(),
+        ));
+        let destination = node.lock().unwrap().wallet_destination();
+        let (certificate, key, _) = certificate(&root);
+        let certificate = fs::read(certificate).unwrap();
+        let key = fs::read(key).unwrap();
+        let config = |seconds: u64, pplns: bool| {
+            let mut config = PoolServerConfig::devnet(
+                "127.0.0.1:0".parse().unwrap(),
+                certificate.clone(),
+                key.clone(),
+                destination,
+            );
+            config.vardiff_share_seconds = seconds;
+            config.pplns_policy = pplns.then(PoolPplnsPolicy::default);
+            config
+        };
+        assert_eq!(config(0, false).vardiff_share_seconds, 0);
+
+        for seconds in [1, 4, 301, u64::MAX] {
+            for pplns in [true, false] {
+                assert!(
+                    matches!(
+                        spawn_pool_server(Arc::clone(&node), config(seconds, pplns)),
+                        Err(PoolError::InvalidVardiffShareSeconds)
+                    ),
+                    "{seconds} {pplns}"
+                );
+            }
+        }
+
+        // Without PPLNS every share is credited alike whatever its difficulty.
+        for seconds in [5, 30, 300] {
+            assert!(
+                matches!(
+                    spawn_pool_server(Arc::clone(&node), config(seconds, false)),
+                    Err(PoolError::VardiffRequiresPplns)
+                ),
+                "{seconds}"
+            );
+        }
+
+        for (seconds, pplns) in [(0, false), (0, true), (5, true), (300, true)] {
+            let server = spawn_pool_server(Arc::clone(&node), config(seconds, pplns)).unwrap();
+            assert_eq!(server.shared.vardiff_share_seconds, seconds);
+            server.stop().unwrap();
+        }
+    }
+
+    const VARDIFF_SECONDS: u64 = 30;
+    const VARDIFF_FLOOR_WORK: u64 = 128;
+
+    /// A session at level `k` whose window started at `start` and holds
+    /// `shares` accepted shares of that level's work.
+    fn vardiff_session(start: Instant, k: u32, shares: u32) -> SessionVardiff {
+        let mut session = SessionVardiff::new(start, [0; 32]);
+        session.k = k;
+        for _ in 0..shares {
+            session.record_share(start, U512::from(VARDIFF_FLOOR_WORK) << k, true);
+        }
+        session
+    }
+
+    /// Decides the level `seconds` after `start`.
+    fn vardiff_retarget(
+        session: &mut SessionVardiff,
+        start: Instant,
+        seconds: u64,
+        k_max: u32,
+        eligible: bool,
+    ) -> u32 {
+        let k = session.retarget(
+            start + Duration::from_secs(seconds),
+            VARDIFF_SECONDS,
+            U512::from(VARDIFF_FLOOR_WORK),
+            k_max,
+            eligible,
+        );
+        assert_eq!(k, session.k);
+        k
+    }
+
+    /// Whether the session's window started again `seconds` after `start`.
+    fn vardiff_window_restarted(session: &SessionVardiff, start: Instant, seconds: u64) -> bool {
+        session.window_started == start + Duration::from_secs(seconds)
+            && session.window_shares == 0
+            && session.window_work == 0.0
+            && !session.window_busy
+    }
+
+    #[test]
+    fn vardiff_session_counts_accepted_shares() {
+        let start = Instant::now();
+        let mut session = SessionVardiff::new(start, [7; 32]);
+        assert_eq!(session.k, 0);
+        assert_eq!(session.decided_for, [7; 32]);
+        assert!(session.connected);
+        assert_eq!(session.last_seen, start);
+        assert!(!session.eligible());
+
+        for share in 1..=15_u32 {
+            let now = start + Duration::from_secs(u64::from(share));
+            session.record_share(now, U512::from(128_u64), true);
+            assert_eq!(session.window_shares, share);
+            assert_eq!(session.in_range_run, share);
+            assert_eq!(session.last_seen, now);
+            assert!(!session.eligible());
+        }
+        assert_eq!(session.window_work, 15.0 * 128.0);
+        assert_eq!(session.window_started, start);
+        session.record_share(start, U512::from(128_u64), true);
+        assert!(session.eligible());
+
+        // A share outside the session's own nonce range restarts the run.
+        session.record_share(start, U512::from(128_u64), false);
+        assert_eq!(session.in_range_run, 0);
+        assert_eq!(session.window_shares, 17);
+        assert!(!session.eligible());
+
+        session.in_range_run = u32::MAX;
+        session.window_shares = u32::MAX;
+        session.record_share(start, U512::from(128_u64), true);
+        assert_eq!(session.in_range_run, u32::MAX);
+        assert_eq!(session.window_shares, u32::MAX);
+
+        assert!(!session.window_busy);
+        session.note_busy();
+        assert!(session.window_busy);
+
+        assert_eq!(work_as_f64(U512::zero()), 0.0);
+        assert_eq!(work_as_f64(U512::from(73_000_u64)), 73_000.0);
+        assert_eq!(work_as_f64(U512::one() << 255), 2_f64.powi(255));
+    }
+
+    #[test]
+    fn vardiff_raises_a_fast_session_by_at_most_two_levels() {
+        let start = Instant::now();
+        // 13 shares in 61 s is more than six times the aim of one per 30 s.
+        let mut session = vardiff_session(start, 0, 13);
+        assert_eq!(vardiff_retarget(&mut session, start, 61, 4, true), 2);
+        assert!(vardiff_window_restarted(&session, start, 61));
+
+        // Between two and 2.8 times the aim is one level.
+        let mut session = vardiff_session(start, 1, 8);
+        assert_eq!(vardiff_retarget(&mut session, start, 100, 4, true), 2);
+        assert!(vardiff_window_restarted(&session, start, 100));
+
+        // Exactly twice the aim is one level.
+        let mut session = vardiff_session(start, 0, 8);
+        assert_eq!(vardiff_retarget(&mut session, start, 120, 4, true), 1);
+    }
+
+    #[test]
+    fn vardiff_keeps_a_session_near_its_share_rate() {
+        let start = Instant::now();
+        for k in [0, 2] {
+            // Just under twice the aim, and just over half of it.
+            for seconds in [121, 240, 479] {
+                let mut session = vardiff_session(start, k, 8);
+                assert_eq!(vardiff_retarget(&mut session, start, seconds, 4, true), k);
+                assert_eq!(session.window_shares, 8);
+                assert_eq!(session.window_started, start);
+            }
+        }
+
+        // One share every 30 s, with a new block every 60 s.
+        let mut session = SessionVardiff::new(start, [0; 32]);
+        session.k = 1;
+        let mut window_shares = 0;
+        for block in 1..=120_u64 {
+            for share in 0..2 {
+                session.record_share(
+                    start + Duration::from_secs(block * 60 - 45 + share * 30),
+                    U512::from(2 * VARDIFF_FLOOR_WORK),
+                    true,
+                );
+            }
+            assert_eq!(
+                vardiff_retarget(&mut session, start, block * 60, 4, true),
+                1
+            );
+            window_shares = window_shares.max(session.window_shares);
+        }
+        // The window starts again every 30 intervals.
+        assert_eq!(window_shares, 28);
+    }
+
+    #[test]
+    fn vardiff_waits_for_enough_shares() {
+        let start = Instant::now();
+        // Seven shares are too few to raise a session, however fast.
+        let mut session = vardiff_session(start, 0, 7);
+        for seconds in [1, 31, 61] {
+            assert_eq!(vardiff_retarget(&mut session, start, seconds, 4, true), 0);
+            assert_eq!(session.window_shares, 7);
+            assert_eq!(session.window_started, start);
+        }
+        // Eight are too few before one interval has passed.
+        let mut session = vardiff_session(start, 0, 8);
+        assert_eq!(vardiff_retarget(&mut session, start, 29, 4, true), 0);
+        assert_eq!(vardiff_retarget(&mut session, start, 30, 4, true), 2);
+
+        // Seven shares are too few to lower one before sixteen intervals.
+        let mut session = vardiff_session(start, 2, 7);
+        assert_eq!(vardiff_retarget(&mut session, start, 479, 4, true), 2);
+        assert_eq!(session.window_shares, 7);
+        assert_eq!(vardiff_retarget(&mut session, start, 480, 4, true), 1);
+        assert!(vardiff_window_restarted(&session, start, 480));
+    }
+
+    #[test]
+    fn vardiff_lowers_a_session_without_shares() {
+        let start = Instant::now();
+        let mut session = vardiff_session(start, 3, 0);
+        assert_eq!(vardiff_retarget(&mut session, start, 479, 4, true), 3);
+        assert_eq!(session.window_started, start);
+        assert_eq!(vardiff_retarget(&mut session, start, 480, 4, true), 1);
+        assert!(vardiff_window_restarted(&session, start, 480));
+        assert_eq!(vardiff_retarget(&mut session, start, 959, 4, true), 1);
+        // Never below the pool's minimum share difficulty.
+        assert_eq!(vardiff_retarget(&mut session, start, 960, 4, true), 0);
+        assert_eq!(vardiff_retarget(&mut session, start, 1_440, 4, true), 0);
+        assert_eq!(vardiff_retarget(&mut session, start, 1_920, 4, true), 0);
+
+        // A slow session is lowered by at most two levels at a time.
+        let mut session = vardiff_session(start, 4, 1);
+        assert_eq!(vardiff_retarget(&mut session, start, 4_000, 4, true), 2);
+        let mut session = vardiff_session(start, 4, 8);
+        assert_eq!(vardiff_retarget(&mut session, start, 480, 4, true), 3);
+        let mut session = vardiff_session(start, 1, 8);
+        assert_eq!(vardiff_retarget(&mut session, start, 4_000, 4, true), 0);
+    }
+
+    #[test]
+    fn vardiff_level_never_exceeds_the_block_limit() {
+        let start = Instant::now();
+        let mut session = vardiff_session(start, 3, 13);
+        assert_eq!(vardiff_retarget(&mut session, start, 61, 4, true), 4);
+        let mut session = vardiff_session(start, 4, 13);
+        assert_eq!(vardiff_retarget(&mut session, start, 61, 4, true), 4);
+        let mut session = vardiff_session(start, 0, 13);
+        assert_eq!(vardiff_retarget(&mut session, start, 61, 1, true), 1);
+        let mut session = vardiff_session(start, 0, 13);
+        assert_eq!(vardiff_retarget(&mut session, start, 61, 0, true), 0);
+        assert_eq!(session.window_shares, 13);
+
+        // A block that allows less brings the level down whatever the window
+        // holds.
+        let mut session = vardiff_session(start, 3, 2);
+        assert_eq!(vardiff_retarget(&mut session, start, 10, 1, true), 1);
+        assert!(vardiff_window_restarted(&session, start, 10));
+        let mut session = vardiff_session(start, 3, 8);
+        assert_eq!(vardiff_retarget(&mut session, start, 240, 0, true), 0);
+        let mut session = vardiff_session(start, 3, 8);
+        session.note_busy();
+        assert_eq!(vardiff_retarget(&mut session, start, 240, 2, true), 2);
+        let mut session = vardiff_session(start, 3, 8);
+        session.note_busy();
+        assert_eq!(vardiff_retarget(&mut session, start, 240, 0, false), 0);
+    }
+
+    #[test]
+    fn vardiff_busy_window_raises_only_an_eligible_session() {
+        let start = Instant::now();
+        // The window alone would lower the session by two levels.
+        let mut session = vardiff_session(start, 2, 0);
+        session.note_busy();
+        assert_eq!(vardiff_retarget(&mut session, start, 480, 4, true), 3);
+        assert!(vardiff_window_restarted(&session, start, 480));
+
+        // It would raise the session by two levels.
+        let mut session = vardiff_session(start, 1, 13);
+        session.note_busy();
+        assert_eq!(vardiff_retarget(&mut session, start, 61, 4, true), 2);
+
+        // A window too short to decide anything still counts a busy answer.
+        let mut session = vardiff_session(start, 0, 1);
+        session.note_busy();
+        assert_eq!(vardiff_retarget(&mut session, start, 2, 4, true), 1);
+        assert!(vardiff_window_restarted(&session, start, 2));
+
+        let mut session = vardiff_session(start, 4, 0);
+        session.note_busy();
+        assert_eq!(vardiff_retarget(&mut session, start, 480, 4, true), 4);
+
+        // Not eligible: unchanged, neither raised nor lowered.
+        for (shares, seconds) in [(0, 480), (13, 61), (1, 2)] {
+            let mut session = vardiff_session(start, 2, shares);
+            session.note_busy();
+            assert_eq!(vardiff_retarget(&mut session, start, seconds, 4, false), 2);
+            assert!(vardiff_window_restarted(&session, start, seconds));
+        }
+    }
+
+    #[test]
+    fn vardiff_session_that_is_not_eligible_returns_to_the_minimum() {
+        let start = Instant::now();
+        // Fast, steady and slow windows alike.
+        for (shares, seconds) in [(13, 61), (8, 240), (8, 480), (0, 480)] {
+            let mut session = vardiff_session(start, 2, shares);
+            assert_eq!(vardiff_retarget(&mut session, start, seconds, 4, false), 0);
+            assert!(vardiff_window_restarted(&session, start, seconds));
+        }
+        // A fast session at the minimum is not raised.
+        let mut session = vardiff_session(start, 0, 13);
+        assert_eq!(vardiff_retarget(&mut session, start, 61, 4, false), 0);
+        assert_eq!(session.window_shares, 13);
+        // Nothing is decided on a window that is too short.
+        let mut session = vardiff_session(start, 2, 7);
+        assert_eq!(vardiff_retarget(&mut session, start, 61, 4, false), 2);
+    }
+
+    #[test]
+    fn vardiff_window_restarts_after_thirty_intervals() {
+        let start = Instant::now();
+        let mut session = vardiff_session(start, 1, 30);
+        assert_eq!(vardiff_retarget(&mut session, start, 899, 4, true), 1);
+        assert_eq!(session.window_shares, 30);
+        assert_eq!(session.window_started, start);
+        assert_eq!(vardiff_retarget(&mut session, start, 900, 4, true), 1);
+        assert!(vardiff_window_restarted(&session, start, 900));
+        // The run of shares inside the session's nonce range is kept.
+        assert_eq!(session.in_range_run, 30);
+    }
+
+    #[test]
+    fn vardiff_k_max_keeps_32_shares_in_a_block() {
+        let floor = target_with_leading_zero_bits(7);
+        assert_eq!(target_work(floor).unwrap(), U512::from(128_u64));
+        // A block of 73,000 work: 73,000 / 32 allows 2,048 and not 4,096.
+        let mut chain = [0_u8; 32];
+        chain.copy_from_slice(
+            &((U512::one() << 256) / U512::from(73_000_u64) - U512::one()).to_big_endian()[32..],
+        );
+        assert_eq!(target_work(chain).unwrap(), U512::from(73_000_u64));
+        assert_eq!(vardiff_k_max(floor, chain).unwrap(), 4);
+        assert_eq!(
+            target_work(vardiff_target(floor, 4)).unwrap(),
+            U512::from(2_048_u64)
+        );
+
+        for (chain_bits, k_max) in [(7, 0), (8, 0), (12, 0), (13, 1), (14, 2), (20, 8)] {
+            let chain = target_with_leading_zero_bits(chain_bits);
+            assert_eq!(vardiff_k_max(floor, chain).unwrap(), k_max, "{chain_bits}");
+            assert!(vardiff_target(floor, k_max) >= chain);
+            let share_work = target_work(vardiff_target(floor, k_max)).unwrap();
+            assert_eq!(share_work, U512::from(128_u64 << k_max));
+            if k_max > 0 {
+                assert!(share_work * U512::from(32_u64) <= target_work(chain).unwrap());
+            }
+        }
+        // The hardest and the easiest chain targets.
+        let mut hardest = [0_u8; 32];
+        hardest[31] = 1;
+        assert_eq!(vardiff_k_max(floor, hardest).unwrap(), 243);
+        assert_eq!(vardiff_k_max([0xff; 32], [0xff; 32]).unwrap(), 0);
+
+        assert_eq!(vardiff_target(floor, 0), floor);
+        assert_eq!(vardiff_target([0xff; 32], 8)[..2], [0x00, 0xff]);
+        assert_eq!(vardiff_target([0xff; 32], 256), [0; 32]);
     }
 
     fn batch_result(nonce: u64) -> Result<ProductionV4PoolShareEvaluation, PoolError> {

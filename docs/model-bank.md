@@ -58,6 +58,6 @@ Parts come from `downloads.commonfoundry.ai`, with the
 source. Because every part is checked against a pinned digest, the source of
 the bytes does not have to be trusted.
 
-Pool miners, nodes and wallets need only the bank. Solo mining also needs the
-fixed prover inputs, about 61 GB with the bank included, fetched and checked
-the same way.
+Pool miners, nodes and wallets need only the bank. Solo miners and pool
+operators build block proofs, so they also need the fixed prover inputs, about
+61 GB with the bank included, fetched and checked the same way.

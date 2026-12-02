@@ -31,6 +31,7 @@ fn ledger_with_settled_blocks(
             miner_reward_atoms: 1_000,
             share_target: [0xff; 32],
             block_target: [0x3f; 32],
+            window_by_work: false,
         };
         reserve_pending_pool_block(&ledger, 1, block, 1, Some(policy)).unwrap();
         finalize_pending_pool_block(
@@ -176,6 +177,7 @@ fn orphaned_blocks_that_never_distributed_retire_when_deep() {
         miner_reward_atoms: 1_000,
         share_target: [0xff; 32],
         block_target: [0x3f; 32],
+        window_by_work: false,
     };
     reserve_pending_pool_block(&ledger, 1, orphan, 1, Some(policy)).unwrap();
     finalize_pending_pool_block(&ledger, orphan.block_id, PoolBlockState::Orphaned, 0, 0).unwrap();
@@ -423,6 +425,7 @@ fn orphans_a_prune_drops_stay_orphaned() {
             miner_reward_atoms: 1_000,
             share_target: [0xff; 32],
             block_target: [0x3f; 32],
+            window_by_work: false,
         };
         reserve_pending_pool_block(&ledger, 1, credit, 1, Some(policy)).unwrap();
         finalize_pending_pool_block(&ledger, block_id, PoolBlockState::Orphaned, 0, 0).unwrap();

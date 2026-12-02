@@ -5074,6 +5074,7 @@ fn process_share(
             .value,
         share_target,
         block_target: active.wire.challenge.target,
+        window_by_work: shared.vardiff_share_seconds != 0,
     };
     reserve_pending_pool_block(
         &shared.ledger,
@@ -6478,6 +6479,9 @@ struct PoolBlockCredit {
     miner_reward_atoms: u64,
     share_target: [u8; 32],
     block_target: [u8; 32],
+    /// Sessions may have different share targets: an automatic PPLNS window
+    /// is then measured by the work of the retained shares.
+    window_by_work: bool,
 }
 
 fn record_accepted_share(
@@ -6561,8 +6565,11 @@ fn reserve_pending_pool_block(
                 .ok_or_else(|| {
                     PoolError::LedgerCorrupt("operator fee exceeds reward".to_owned())
                 })?;
-            let configured_window_shares =
-                effective_pplns_window_shares(policy, block.block_target, block.share_target)?;
+            let configured_window_shares = if block.window_by_work && policy.window_shares == 0 {
+                pplns_window_shares_by_work(&ledger.pplns_shares, target_work(block.block_target)?)?
+            } else {
+                effective_pplns_window_shares(policy, block.block_target, block.share_target)?
+            };
             let share_work = encode_work(target_work(block.share_target)?);
             append_pplns_share_work(ledger, session_id, share_work.clone(), Some(block.block_id))?;
             let (window_share_count, window_work, allocations) = pplns_allocations(
@@ -6748,6 +6755,25 @@ fn effective_pplns_window_shares(
         return Err(PoolError::InvalidPplnsWindow);
     }
     Ok(expected.low_u64() as usize)
+}
+
+/// Window count for a block when shares carry different work, taken before
+/// the finder's share is recorded: the newest recorded shares whose work
+/// first adds up to `block_work`. The finder's share then takes one place in
+/// the window. When all recorded shares hold less than `block_work`, the
+/// window is all of them and the finder's share.
+fn pplns_window_shares_by_work(
+    shares: &VecDeque<PplnsShareRecord>,
+    block_work: U512,
+) -> Result<usize, PoolError> {
+    let mut window_work = U512::zero();
+    for (index, share) in shares.iter().rev().enumerate() {
+        window_work = window_work.saturating_add(decode_work(&share.work, "PPLNS share work")?);
+        if window_work >= block_work {
+            return Ok((index + 1).min(POOL_MAX_PPLNS_WINDOW_SHARES));
+        }
+    }
+    Ok((shares.len() + 1).min(POOL_MAX_PPLNS_WINDOW_SHARES))
 }
 
 /// Shares at `share_target` expected per block at `block_target`, rounded up;
@@ -9639,6 +9665,7 @@ mod tests {
                 miner_reward_atoms: 1_000,
                 share_target: [0xff; 32],
                 block_target: [0x3f; 32],
+                window_by_work: false,
             },
             1,
             Some(policy),
@@ -12049,6 +12076,7 @@ mod tests {
             miner_reward_atoms: 101,
             share_target: [0xff; 32],
             block_target: [0x3f; 32],
+            window_by_work: false,
         };
         reserve_pending_pool_block(&ledger, 3, block, 1, Some(policy)).unwrap();
         finalize_pending_pool_block(&ledger, block.block_id, PoolBlockState::Canonical, 1, 0)
@@ -12183,6 +12211,7 @@ mod tests {
             miner_reward_atoms: 1_000,
             share_target: [0xff; 32],
             block_target: [0x7f; 32],
+            window_by_work: false,
         };
         reserve_pending_pool_block(&ledger, 1, block, 1, Some(policy)).unwrap();
         finalize_pending_pool_block(&ledger, block.block_id, PoolBlockState::Orphaned, 0, 0)
@@ -12214,6 +12243,7 @@ mod tests {
             miner_reward_atoms: 1_000,
             share_target: [0xff; 32],
             block_target: [0x7f; 32],
+            window_by_work: false,
         };
         {
             let ledger =
@@ -12280,6 +12310,7 @@ mod tests {
             miner_reward_atoms: 300,
             share_target: [0xff; 32],
             block_target: [0x7f; 32],
+            window_by_work: false,
         };
         let second = PoolBlockCredit {
             block_id: [0x7d; 32],
@@ -12288,6 +12319,7 @@ mod tests {
             miner_reward_atoms: 500,
             share_target: [0xff; 32],
             block_target: [0x7f; 32],
+            window_by_work: false,
         };
         reserve_pending_pool_block(&ledger, 1, first, 1, Some(first_policy)).unwrap();
         finalize_pending_pool_block(
@@ -12333,6 +12365,7 @@ mod tests {
             miner_reward_atoms: 100,
             share_target: [0xff; 32],
             block_target: [0x7f; 32],
+            window_by_work: false,
         };
         reserve_pending_pool_block(&ledger, 1, block, 1, Some(policy)).unwrap();
         record_accepted_share(&ledger, 2, 1, Some(policy), [0xff; 32]).unwrap();
@@ -12360,6 +12393,518 @@ mod tests {
             .credited_devnet_atoms;
         assert_eq!(finder_credit, 97);
         assert_eq!(later_credit, 0);
+    }
+
+    const AUTOMATIC_PPLNS_WINDOW: PoolPplnsPolicy = PoolPplnsPolicy {
+        operator_fee_bps: 0,
+        window_shares: 0,
+    };
+
+    fn pplns_test_payout(session_id: u64) -> [u8; 32] {
+        PoolPayoutSigner::new(SigningKey::from_slice(&[0x50 + session_id as u8; 32]).unwrap())
+            .payout()
+    }
+
+    /// A ledger with sessions 1, 2 and 3 on separate payouts and one accepted
+    /// share for each `(session, share target)` of `shares`, oldest first.
+    fn pplns_ledger(directory: Option<PathBuf>, shares: &[(u64, [u8; 32])]) -> DurableLedger {
+        let ledger = DurableLedger::open(directory, [0x91; 32], [0x92; 32]).unwrap();
+        for session_id in 1..=3 {
+            register_session(
+                &ledger,
+                session_id,
+                format!("worker-{session_id}"),
+                pplns_test_payout(session_id),
+            )
+            .unwrap();
+        }
+        for (session_id, share_target) in shares {
+            record_accepted_share(
+                &ledger,
+                *session_id,
+                1,
+                Some(AUTOMATIC_PPLNS_WINDOW),
+                *share_target,
+            )
+            .unwrap();
+        }
+        ledger
+    }
+
+    /// Reserves `block` for `session_id` and returns its stored PPLNS record.
+    fn reserve_pplns_block(
+        ledger: &DurableLedger,
+        session_id: u64,
+        block: PoolBlockCredit,
+        policy: PoolPplnsPolicy,
+    ) -> PplnsBlockRecord {
+        reserve_pending_pool_block(ledger, session_id, block, 1, Some(policy)).unwrap();
+        ledger.state.lock().unwrap().pplns_blocks[&block.block_id].clone()
+    }
+
+    /// What reserving a block does with the recorded shares when the window
+    /// is measured by work: the window is counted, the finder's share is
+    /// recorded, and the newest shares of that count are paid.
+    fn work_window_allocations(
+        shares: &mut VecDeque<PplnsShareRecord>,
+        finder: PplnsShareRecord,
+        block_work: U512,
+        distributable_atoms: u64,
+    ) -> (usize, Vec<PplnsAllocationRecord>) {
+        let window_shares = pplns_window_shares_by_work(shares, block_work).unwrap();
+        shares.push_back(finder);
+        let (_, _, allocations) =
+            pplns_allocations(shares, window_shares, distributable_atoms).unwrap();
+        (window_shares, allocations)
+    }
+
+    fn pplns_json(value: &impl Serialize) -> String {
+        serde_json::to_string(value).unwrap()
+    }
+
+    #[test]
+    fn work_based_pplns_window_matches_the_share_count_window_for_equal_shares() {
+        let share = target_with_leading_zero_bits(7);
+        let block_target = target_with_leading_zero_bits(10);
+        let expected =
+            effective_pplns_window_shares(AUTOMATIC_PPLNS_WINDOW, block_target, share).unwrap();
+        assert_eq!(expected, 8);
+        let reserve = |earlier_shares: usize, window_by_work: bool| {
+            let shares = (0..earlier_shares)
+                .map(|index| (1 + (index as u64 * 5 % 7) % 2, share))
+                .collect::<Vec<_>>();
+            reserve_pplns_block(
+                &pplns_ledger(None, &shares),
+                3,
+                PoolBlockCredit {
+                    block_id: [0x93; 32],
+                    parent: [0x94; 32],
+                    height: 5,
+                    miner_reward_atoms: 1_000_003,
+                    share_target: share,
+                    block_target,
+                    window_by_work,
+                },
+                AUTOMATIC_PPLNS_WINDOW,
+            )
+        };
+
+        // With at least a block of earlier shares, or one share less, the
+        // stored record is the same to the byte.
+        for earlier_shares in [7, 8, 12] {
+            let by_count = reserve(earlier_shares, false);
+            let by_work = reserve(earlier_shares, true);
+            assert_eq!(by_work.configured_window_shares, expected);
+            assert_eq!(by_work.window_share_count, expected);
+            assert_eq!(pplns_json(&by_work), pplns_json(&by_count));
+        }
+
+        // With fewer, both pay every recorded share; the stored count is the
+        // number of shares there are.
+        for earlier_shares in [0, 3] {
+            let by_count = reserve(earlier_shares, false);
+            let by_work = reserve(earlier_shares, true);
+            assert_eq!(by_count.configured_window_shares, expected);
+            assert_eq!(by_work.configured_window_shares, earlier_shares + 1);
+            assert_eq!(by_work.window_share_count, earlier_shares + 1);
+            assert_eq!(by_work.window_share_count, by_count.window_share_count);
+            assert_eq!(by_work.window_work, by_count.window_work);
+            assert_eq!(
+                pplns_json(&by_work.allocations),
+                pplns_json(&by_count.allocations)
+            );
+        }
+    }
+
+    #[test]
+    fn work_based_pplns_window_does_not_depend_on_the_finders_share_difficulty() {
+        let floor = target_with_leading_zero_bits(7);
+        let hard = target_with_leading_zero_bits(9);
+        let block_target = target_with_leading_zero_bits(11);
+        // Work, oldest first: 128 512 128 128 512 128 512 128 128 128. The
+        // newest nine hold 2,304, the first sum to reach the block's 2,048.
+        let shares = [
+            (1, floor),
+            (2, hard),
+            (1, floor),
+            (1, floor),
+            (2, hard),
+            (1, floor),
+            (2, hard),
+            (1, floor),
+            (1, floor),
+            (1, floor),
+        ];
+        let reserve = |share_target: [u8; 32], policy: PoolPplnsPolicy, window_by_work: bool| {
+            let ledger = pplns_ledger(None, &shares);
+            let mut recorded = ledger.state.lock().unwrap().pplns_shares.clone();
+            let block = PoolBlockCredit {
+                block_id: [0x93; 32],
+                parent: [0x94; 32],
+                height: 5,
+                miner_reward_atoms: 11_520,
+                share_target,
+                block_target,
+                window_by_work,
+            };
+            let record = reserve_pplns_block(&ledger, 3, block, policy);
+            let finder = ledger
+                .state
+                .lock()
+                .unwrap()
+                .pplns_shares
+                .back()
+                .unwrap()
+                .clone();
+            assert_eq!(finder.pending_block_id, Some(block.block_id));
+            let by_work = work_window_allocations(
+                &mut recorded,
+                finder,
+                target_work(block_target).unwrap(),
+                record.distributable_atoms,
+            );
+            (record, by_work)
+        };
+        let atoms = |record: &PplnsBlockRecord| {
+            (1..=3)
+                .map(|session_id| {
+                    record
+                        .allocations
+                        .iter()
+                        .filter(|allocation| allocation.session_id == session_id)
+                        .map(|allocation| allocation.atoms)
+                        .sum::<u64>()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // The finder and the newest eight earlier shares are paid, whatever
+        // the finder's share difficulty: 768 and 1,024 of earlier work.
+        for (share_target, window_work, paid) in [
+            (floor, 1_920_u64, [4_608, 6_144, 768]),
+            (hard, 2_304, [3_840, 5_120, 2_560]),
+        ] {
+            let (record, by_work) = reserve(share_target, AUTOMATIC_PPLNS_WINDOW, true);
+            assert_eq!(record.configured_window_shares, 9);
+            assert_eq!(record.window_share_count, 9);
+            assert_eq!(record.window_work, encode_work(U512::from(window_work)));
+            assert_eq!(atoms(&record), paid);
+            assert_eq!(by_work.0, 9);
+            assert_eq!(pplns_json(&by_work.1), pplns_json(&record.allocations));
+        }
+
+        // Otherwise the count follows the finder's share difficulty.
+        for (share_target, window_shares, paid_shares) in [(floor, 16, 11), (hard, 4, 4)] {
+            let (record, _) = reserve(share_target, AUTOMATIC_PPLNS_WINDOW, false);
+            assert_eq!(
+                record.configured_window_shares,
+                effective_pplns_window_shares(AUTOMATIC_PPLNS_WINDOW, block_target, share_target)
+                    .unwrap()
+            );
+            assert_eq!(record.configured_window_shares, window_shares);
+            assert_eq!(record.window_share_count, paid_shares);
+        }
+
+        // A share count set by the operator is kept.
+        let fixed = PoolPplnsPolicy {
+            operator_fee_bps: 0,
+            window_shares: 3,
+        };
+        for window_by_work in [false, true] {
+            let (record, _) = reserve(hard, fixed, window_by_work);
+            assert_eq!(record.configured_window_shares, 3);
+            assert_eq!(record.window_share_count, 3);
+        }
+    }
+
+    #[test]
+    fn work_based_pplns_window_is_bounded_by_the_recorded_shares() {
+        let record = |session_id: u64, work: u64| PplnsShareRecord {
+            session_id,
+            payout: [session_id as u8; 32],
+            worker: String::new(),
+            work: encode_work(U512::from(work)),
+            pending_block_id: None,
+        };
+        let block_work = U512::from(2_048_u64);
+        let mut shares = VecDeque::new();
+        assert_eq!(pplns_window_shares_by_work(&shares, block_work).unwrap(), 1);
+        for index in 0..64_u64 {
+            shares.push_back(record(1, if index % 5 == 0 { 512 } else { 128 }));
+            let window_shares = pplns_window_shares_by_work(&shares, block_work).unwrap();
+            let newest = |count: usize| {
+                shares
+                    .iter()
+                    .rev()
+                    .take(count)
+                    .map(|share| decode_work(&share.work, "share work").unwrap())
+                    .fold(U512::zero(), |total, work| total + work)
+            };
+            if newest(shares.len()) < block_work {
+                assert_eq!(window_shares, shares.len() + 1);
+            } else {
+                assert!((1..=shares.len()).contains(&window_shares));
+                assert!(newest(window_shares) >= block_work);
+                assert!(newest(window_shares - 1) < block_work);
+            }
+        }
+
+        // One share with a block's work is a window by itself.
+        shares.push_back(record(1, 2_048));
+        assert_eq!(pplns_window_shares_by_work(&shares, block_work).unwrap(), 1);
+
+        // The window never holds more shares than the pool keeps.
+        let shares = (0..POOL_MAX_PPLNS_WINDOW_SHARES)
+            .map(|_| record(1, 1))
+            .collect::<VecDeque<_>>();
+        for block_work in [
+            POOL_MAX_PPLNS_WINDOW_SHARES - 1,
+            POOL_MAX_PPLNS_WINDOW_SHARES,
+            POOL_MAX_PPLNS_WINDOW_SHARES + 1,
+            1 << 20,
+        ] {
+            assert_eq!(
+                pplns_window_shares_by_work(&shares, U512::from(block_work)).unwrap(),
+                block_work.min(POOL_MAX_PPLNS_WINDOW_SHARES)
+            );
+        }
+    }
+
+    /// One miner sends shares with sixteen times the work of the other
+    /// miners' shares and holds about a quarter of the pool's work. Every
+    /// share of a long stream is taken in turn as the share that finds a
+    /// block, weighted by its work, which is its chance to find one. The
+    /// stream repeats: it is preceded by its own last shares, so the shares
+    /// at its end are paid by the blocks at its start.
+    #[test]
+    fn work_based_pplns_window_pays_each_miner_for_its_share_of_the_work() {
+        const FLOOR_WORK: u64 = 128;
+        const HEAVY_WORK: u64 = FLOOR_WORK << 4;
+        const BLOCK_WORK: u64 = HEAVY_WORK * POOL_VARDIFF_MIN_SHARES_PER_BLOCK as u64;
+        const STREAM_SHARES: usize = 4_000;
+        // More than a block of work, whatever the shares.
+        const EARLIER_SHARES: usize = (BLOCK_WORK / FLOOR_WORK) as usize + 1;
+        const REWARD_ATOMS: u64 = 1_000_000_000;
+        const HEAVY_SESSION: u64 = 1;
+
+        let mut state = 20_261_202_u64;
+        let mut draw = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state >> 33
+        };
+        let stream = (0..STREAM_SHARES)
+            .map(|_| {
+                let draw = draw();
+                let (session_id, work) = if draw % 49 == 0 {
+                    (HEAVY_SESSION, HEAVY_WORK)
+                } else {
+                    (2 + draw % 3, FLOOR_WORK)
+                };
+                PplnsShareRecord {
+                    session_id,
+                    payout: [session_id as u8; 32],
+                    worker: String::new(),
+                    work: encode_work(U512::from(work)),
+                    pending_block_id: None,
+                }
+            })
+            .collect::<Vec<_>>();
+
+        let mut shares = stream[STREAM_SHARES - EARLIER_SHARES..]
+            .iter()
+            .cloned()
+            .collect::<VecDeque<_>>();
+        let (mut heavy_work, mut work) = (0_u128, 0_u128);
+        let (mut heavy_reward, mut reward) = (0_u128, 0_u128);
+        let mut finders = [0_u32; 2];
+        for finder in &stream {
+            let heavy = finder.session_id == HEAVY_SESSION;
+            let share_work = u128::from(if heavy { HEAVY_WORK } else { FLOOR_WORK });
+            let (_, allocations) = work_window_allocations(
+                &mut shares,
+                finder.clone(),
+                U512::from(BLOCK_WORK),
+                REWARD_ATOMS,
+            );
+            let heavy_atoms = allocations
+                .iter()
+                .filter(|allocation| allocation.session_id == HEAVY_SESSION)
+                .map(|allocation| allocation.atoms)
+                .sum::<u64>();
+            heavy_reward += share_work * u128::from(heavy_atoms);
+            reward += share_work * u128::from(REWARD_ATOMS);
+            heavy_work += if heavy { share_work } else { 0 };
+            work += share_work;
+            finders[usize::from(heavy)] += 1;
+        }
+
+        // Both kinds of share find blocks, and the miner holds between a
+        // fifth and a third of the work.
+        assert!(finders[0] > 1_000 && finders[1] > 50, "{finders:?}");
+        assert!(heavy_work * 5 > work && heavy_work * 3 < work);
+        // Its part of the rewards is within 1% of its part of the work.
+        let (paid, earned) = (heavy_reward * work, heavy_work * reward);
+        assert!(
+            paid.abs_diff(earned) * 100 <= earned,
+            "reward {heavy_reward} of {reward}, work {heavy_work} of {work}"
+        );
+    }
+
+    #[test]
+    fn a_ledger_with_work_based_pplns_windows_is_stored_in_the_same_format() {
+        let floor = target_with_leading_zero_bits(7);
+        let hard = target_with_leading_zero_bits(9);
+        let block_target = target_with_leading_zero_bits(11);
+        // One block that matured and was paid out, shares after it, and one
+        // block that is still pending.
+        let write = |directory: Option<PathBuf>, window_by_work: bool| {
+            let ledger = pplns_ledger(
+                directory,
+                &[
+                    (1, floor),
+                    (2, hard),
+                    (1, floor),
+                    (1, floor),
+                    (2, hard),
+                    (2, hard),
+                    (1, floor),
+                    (2, hard),
+                    (1, floor),
+                ],
+            );
+            let block = |id: u8, share_target: [u8; 32]| PoolBlockCredit {
+                block_id: [id; 32],
+                parent: [id + 1; 32],
+                height: u64::from(id),
+                miner_reward_atoms: 10_007,
+                share_target,
+                block_target,
+                window_by_work,
+            };
+            let policy = PoolPplnsPolicy {
+                operator_fee_bps: 300,
+                window_shares: 0,
+            };
+            let paid = reserve_pplns_block(&ledger, 2, block(0xa1, hard), policy);
+            finalize_pending_pool_block(
+                &ledger,
+                [0xa1; 32],
+                PoolBlockState::Canonical,
+                COINBASE_MATURITY,
+                0,
+            )
+            .unwrap();
+            record_accepted_share(&ledger, 1, 1, Some(policy), floor).unwrap();
+            record_accepted_share(&ledger, 2, 1, Some(policy), hard).unwrap();
+            let pending = reserve_pplns_block(&ledger, 1, block(0xa3, floor), policy);
+            (
+                ledger,
+                [
+                    paid.configured_window_shares,
+                    pending.configured_window_shares,
+                ],
+            )
+        };
+        let keys = |ledger: &DurableLedger| {
+            fn collect(value: &serde_json::Value, keys: &mut HashSet<String>) {
+                match value {
+                    serde_json::Value::Object(fields) => {
+                        for (key, value) in fields {
+                            keys.insert(key.clone());
+                            collect(value, keys);
+                        }
+                    }
+                    serde_json::Value::Array(items) => {
+                        items.iter().for_each(|item| collect(item, keys));
+                    }
+                    _ => {}
+                }
+            }
+            let mut keys = HashSet::new();
+            collect(
+                &serde_json::to_value(ledger_payload(&ledger.state.lock().unwrap())).unwrap(),
+                &mut keys,
+            );
+            keys
+        };
+
+        let root = TestRoot::new("pplns-work-window-ledger");
+        let directory = root.path().join("by-work");
+        let (by_work, window_shares) = write(Some(directory.clone()), true);
+        assert_eq!(window_shares, [7, 7]);
+        let pplns = |ledger: &Ledger| {
+            let payload = ledger_payload(ledger);
+            pplns_json(&(payload.pplns_shares, payload.pplns_blocks))
+        };
+        let stored = pplns(&by_work.state.lock().unwrap());
+        let by_work_keys = keys(&by_work);
+        drop(by_work);
+
+        // Opening the stored ledger reads it with the stored types, which
+        // refuse a key they do not know, and runs every ledger check.
+        let reopened = DurableLedger::open(Some(directory), [0x91; 32], [0x92; 32]).unwrap();
+        {
+            let ledger = reopened.state.lock().unwrap();
+            validate_ledger(&ledger).unwrap();
+            assert_eq!(pplns(&ledger), stored);
+            assert_eq!(ledger.pplns_blocks.len(), 2);
+            assert!(ledger.pplns_blocks[&[0xa1; 32]].distributed);
+            assert!(!ledger.pplns_blocks[&[0xa3; 32]].distributed);
+            assert!(ledger.blocks[&[0xa3; 32]].state == PoolBlockState::Pending);
+            let work = ledger
+                .pplns_shares
+                .iter()
+                .map(|share| share.work.clone())
+                .collect::<HashSet<_>>();
+            assert_eq!(work.len(), 2);
+        }
+
+        // It has the keys of a ledger whose windows were counted in shares,
+        // and no other.
+        let (by_count, window_shares) = write(Some(root.path().join("by-count")), false);
+        assert_eq!(window_shares, [4, 16]);
+        assert_eq!(by_work_keys, keys(&by_count));
+    }
+
+    #[test]
+    fn a_pools_first_accepted_share_can_be_a_block() {
+        for seconds in [0, VARDIFF_SECONDS] {
+            let (_root, server, pin) = vardiff_server("pplns-first-share-block", |config| {
+                config.vardiff_share_seconds = seconds;
+            });
+            let mut miner = client(server.local_addr(), pin, "miner");
+            let job = miner.current_job().clone();
+            let block = find_nonce(&job, miner.current_nonce_origin(), |digest| {
+                digest <= job.challenge.target
+            });
+            let result = submit_share_past_rate_limit(&mut miner, job.job_id, block);
+            assert_eq!(result.code, "block_accepted");
+            assert!(result.accepted && result.block_accepted);
+
+            // Per-connection share difficulty measures the window by work:
+            // the block's share is the only one there is. Without it the
+            // window is the expected number of shares in a block.
+            let by_count = effective_pplns_window_shares(
+                PoolPplnsPolicy::default(),
+                job.challenge.target,
+                job.share_target,
+            )
+            .unwrap();
+            assert!(by_count > 1);
+            {
+                let ledger = server.shared.ledger.state.lock().unwrap();
+                assert_eq!(ledger.pplns_blocks.len(), 1);
+                let block = ledger.pplns_blocks.values().next().unwrap();
+                assert_eq!(
+                    block.configured_window_shares,
+                    if seconds == 0 { by_count } else { 1 }
+                );
+                assert_eq!(block.window_share_count, 1);
+            }
+            server.stop().unwrap();
+        }
     }
 
     #[test]
@@ -12413,6 +12958,7 @@ mod tests {
             miner_reward_atoms: 11,
             share_target: [0xff; 32],
             block_target: [0x7f; 32],
+            window_by_work: false,
         };
         {
             let ledger =
@@ -13787,6 +14333,7 @@ mod tests {
                 miner_reward_atoms: 1_000,
                 share_target: [0xff; 32],
                 block_target: [0x3f; 32],
+                window_by_work: false,
             },
             1,
             Some(policy),

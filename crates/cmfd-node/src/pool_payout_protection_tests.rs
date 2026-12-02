@@ -156,6 +156,7 @@ fn payout_reorg_hold_restart_restore_manual_resume_and_second_paid_reorg() {
             miner_reward_atoms: reward,
             share_target: [0xff; 32],
             block_target: block.challenge.target,
+            window_by_work: false,
         },
         0,
         Some(PoolPplnsPolicy {
@@ -444,6 +445,7 @@ fn distributed_reward_losing_maturity_holds_without_revoking_credit() {
             miner_reward_atoms: 100,
             share_target: [0xff; 32],
             block_target: [0x3f; 32],
+            window_by_work: false,
         },
         0,
         Some(PoolPplnsPolicy {
@@ -996,6 +998,7 @@ fn offline_status_distributes_a_block_maturing_at_the_configured_bonus_rate() {
             miner_reward_atoms: reward,
             share_target: [0xff; 32],
             block_target: block.challenge.target,
+            window_by_work: false,
         },
         0,
         Some(PoolPplnsPolicy {

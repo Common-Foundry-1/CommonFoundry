@@ -13268,8 +13268,8 @@ mod tests {
         let (by_count, window_shares) = write(Some(root.path().join("by-count")), false);
         assert_eq!(window_shares, [4, 16]);
         assert_eq!(by_work_keys, keys(&by_count));
-        // Those are the key names of the ledger format, written out here so
-        // that a new one cannot go unnoticed.
+        // Those are the key names this ledger is stored with, written out
+        // here so that a new or renamed one among them cannot go unnoticed.
         let format_keys = [
             "accepted_shares",
             "allocations",

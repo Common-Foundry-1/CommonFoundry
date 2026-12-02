@@ -298,23 +298,27 @@ continues at the difficulty it had; after a longer absence, or a pool
 restart, it starts at the minimum again. A connection whose shares come
 faster than the aim gets a share target with 2, 4, 8, ... times the work of
 the minimum, and one whose shares come slower is moved back toward the
-minimum. There is a limit: a share is never worth more than 1/32 of a
-block's work. A connection's share target changes only with a new block,
-never inside one. An accepted share is credited with the work of the target
+minimum. There is a limit: a connection is never raised to a share target
+worth more than 1/32 of a block's work. A connection's share target changes
+only with a new block, never inside one, so a worker that returns after a
+longer absence during the block it was raised in keeps that target until
+the block ends. An accepted share is credited with the work of the target
 it had to meet, so the same work earns the same at every difficulty.
 
 A connection is raised only after sixteen accepted shares in a row from its
 own nonce range, which is the range every released miner searches, starting
 at the job's nonce origin. A raised connection may submit only nonces within
 2^32 of that origin. Other nonces are answered `nonce_out_of_range`, and a
-connection answered that way returns toward the minimum with the next block.
+connection answered that way is at the minimum again with the next block
+and needs sixteen shares in a row again before it is raised.
 In rare cases (about 2 in 10^10 per raised connection per block) the search
 position of a connection at the minimum difficulty falls inside another
 connection's range, and its shares are answered `nonce_out_of_range` until
 the next block.
 
-While the share checker is full, each measured connection that was answered
-`verifier_busy` is raised one level per block, up to the limit. After the
+While the share checker is full, each connection that was answered
+`verifier_busy`, and has its sixteen shares in a row, is raised one level
+per block, up to the limit. After the
 checker has caught up, such a connection comes down again by up to two
 levels per 16 x `S`: at 30 s that is every 8 minutes, so about 16 minutes
 from four levels above the minimum.

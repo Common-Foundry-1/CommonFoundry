@@ -160,10 +160,14 @@ approved pool GPU still has a compute process. It never stops that process.
    newest blocks and drops the proofs of older ones, keeping their
    transactions (see `docs/proof-pruning.md`). `720` keeps about 12 hours.
    Leave it out to keep every proof. The optional `share_batch_size` (1 to
-   `64`) lets the pool check that many shares in one GPU replay instead of one
-   at a time, and `share_batch_wait_ms` (1 to `1000`, default `100`) caps how
-   long a share waits for its batch. Leave both out to keep one-at-a-time
-   checks; measure before turning batching on (see `docs/devnet-0.md`).
+   `64`) sets how many shares the pool checks in one GPU replay, and
+   `share_batch_wait_ms` (1 to `1000`) caps how long a share waits for its
+   batch. Left out, the pool checks 8 shares per replay (64 with `serial_gpu`)
+   and a share waits at most 10 ms. Set `share_batch_size` to `1` to keep
+   one-at-a-time checks. A pool that checks shares on the CPU
+   (`ARIA_POOL_CPU_SHARES`) gets neither default. Up to 64 more shares may
+   wait for a check before the pool answers `verifier_busy` (see
+   `docs/devnet-0.md`).
    The optional `replay_gpus` list (1 to 16 distinct GPU UUIDs, which may
    include `gpu_uuid`) runs one replay worker per listed GPU so shares are
    checked on all of them; every listed GPU must be present and idle at

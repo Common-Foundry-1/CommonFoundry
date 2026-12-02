@@ -61,8 +61,11 @@ CONFIG_FIELDS = {"schema", "public_numeric_ip", "private_bind_ip", "mainnet_seed
 # Optional: largest pool ledger snapshot in bytes, as `--pool-ledger-max-bytes`
 # (node default 64 MiB; large pools outgrow it).
 # Optional: shares replayed together in one GPU batch, as `--pool-share-batch-size`
-# (node default 1 = no batching), and the longest a share waits for its batch,
-# as `--pool-share-batch-wait-ms` (node default 100).
+# (left out: 8, or 64 with serial_gpu; 1 = one at a time), and the longest a share
+# waits for its batch, as `--pool-share-batch-wait-ms` (left out: 10). Neither is
+# filled in when ARIA_POOL_CPU_SHARES moves the share checks to the CPU, or the
+# wait when share_batch_size is 1. Always: up to 64 more shares may wait for a
+# check, as `--pool-max-queued-share-verifications`.
 # Optional: GPU UUIDs that each run one replay (share check) worker, as
 # `--production-v4-pool-replay-gpu`; left out, one replay worker uses gpu_uuid.
 # Optional: `proof_resident_banks` (true/false): keep the three encoded model banks on
@@ -510,6 +513,11 @@ def build_command(root: Path, state: Path, credential_base: Path, config: dict) 
     def socket(address: str, port: int) -> str:
         return f"[{address}]:{port}" if ":" in address else f"{address}:{port}"
     pin = config["expected_tls_certificate_sha256"]
+    batching = dict(config)
+    if "ARIA_POOL_CPU_SHARES" not in os.environ:
+        batching.setdefault("share_batch_size", 64 if config.get("serial_gpu") is True else 8)
+        if batching["share_batch_size"] > 1:
+            batching.setdefault("share_batch_wait_ms", 10)
     return [
         str(root / "cmfd-node"), "--data-dir", str(state / "data"),
         "--wallet-passphrase-file", str(credential_base / "wallet-passphrase"),
@@ -538,10 +546,11 @@ def build_command(root: Path, state: Path, credential_base: Path, config: dict) 
         *(("--prune-keep-blocks", str(config["prune_keep_blocks"])) if "prune_keep_blocks" in config else ()),
         *(("--pool-ledger-max-bytes", str(config["pool_ledger_max_bytes"]))
           if "pool_ledger_max_bytes" in config else ()),
-        *(("--pool-share-batch-size", str(config["share_batch_size"]))
-          if "share_batch_size" in config else ()),
-        *(("--pool-share-batch-wait-ms", str(config["share_batch_wait_ms"]))
-          if "share_batch_wait_ms" in config else ()),
+        *(("--pool-share-batch-size", str(batching["share_batch_size"]))
+          if "share_batch_size" in batching else ()),
+        *(("--pool-share-batch-wait-ms", str(batching["share_batch_wait_ms"]))
+          if "share_batch_wait_ms" in batching else ()),
+        "--pool-max-queued-share-verifications", "64",
         *(argument for gpu in config.get("replay_gpus", ())
           for argument in ("--production-v4-pool-replay-gpu", gpu)),
         *(("--production-v4-pool-serial-gpu",) if config.get("serial_gpu") is True else ()),

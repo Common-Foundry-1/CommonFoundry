@@ -226,12 +226,71 @@ class MainnetPoolServiceTests(unittest.TestCase):
             with self.assertRaisesRegex(pool.PreflightError, "pool_ledger_max_bytes"):
                 self.preflight()
 
+    def share_check_arguments(self, environment=None):
+        """Values of the share check flags in the command; None for a flag left out."""
+        self.save_config()
+        config, _, _ = self.preflight()
+        with mock.patch.object(pool, "CONFIG_BASE", self.config_base), \
+             mock.patch.dict(pool.os.environ, environment or {}):
+            if environment is None:
+                pool.os.environ.pop("ARIA_POOL_CPU_SHARES", None)
+            command = pool.build_command(self.root, self.state, self.credential_base, config)
+        values = []
+        for flag in ("--pool-share-batch-size", "--pool-share-batch-wait-ms",
+                     "--pool-max-queued-share-verifications"):
+            self.assertLessEqual(command.count(flag), 1)
+            values.append(command[command.index(flag) + 1] if flag in command else None)
+        return tuple(values)
+
+    def test_share_checks_are_grouped_by_default(self):
+        self.assertEqual(self.share_check_arguments(), ("8", "10", "64"))
+        self.config["replay_gpus"] = ["GPU-11111111-2222-3333-4444-555555555555",
+                                      "GPU-66666666-7777-8888-9999-aaaaaaaaaaaa"]
+        self.assertEqual(self.share_check_arguments(), ("8", "10", "64"))
+        del self.config["replay_gpus"]
+        self.config["serial_gpu"] = False
+        self.assertEqual(self.share_check_arguments(), ("8", "10", "64"))
+        self.config["serial_gpu"] = True
+        self.assertEqual(self.share_check_arguments(), ("64", "10", "64"))
+
+    def test_configured_share_batching_replaces_the_defaults(self):
+        self.config["share_batch_size"] = 16
+        self.assertEqual(self.share_check_arguments(), ("16", "10", "64"))
+        self.config["share_batch_wait_ms"] = 250
+        self.assertEqual(self.share_check_arguments(), ("16", "250", "64"))
+        del self.config["share_batch_size"]
+        self.assertEqual(self.share_check_arguments(), ("8", "250", "64"))
+        self.config["serial_gpu"] = True
+        self.assertEqual(self.share_check_arguments(), ("64", "250", "64"))
+        self.config["share_batch_size"] = 4
+        self.assertEqual(self.share_check_arguments(), ("4", "250", "64"))
+
+    def test_share_batch_size_one_keeps_one_at_a_time_checks(self):
+        self.config["share_batch_size"] = 1
+        self.assertEqual(self.share_check_arguments(), ("1", None, "64"))
+        self.config["serial_gpu"] = True
+        self.assertEqual(self.share_check_arguments(), ("1", None, "64"))
+        self.config["share_batch_wait_ms"] = 50
+        self.assertEqual(self.share_check_arguments(), ("1", "50", "64"))
+
+    def test_cpu_share_checks_get_no_batching_defaults(self):
+        cpu = {"ARIA_POOL_CPU_SHARES": "1x14"}
+        self.assertEqual(self.share_check_arguments(cpu), (None, None, "64"))
+        self.config["serial_gpu"] = True
+        self.assertEqual(self.share_check_arguments(cpu), (None, None, "64"))
+        self.config["share_batch_size"] = 8
+        self.assertEqual(self.share_check_arguments(cpu), ("8", None, "64"))
+        self.config["share_batch_wait_ms"] = 50
+        self.assertEqual(self.share_check_arguments(cpu), ("8", "50", "64"))
+
     def test_optional_share_batching_becomes_pool_share_batch_flags(self):
         config, _, _ = self.preflight()
-        with mock.patch.object(pool, "CONFIG_BASE", self.config_base):
+        with mock.patch.object(pool, "CONFIG_BASE", self.config_base), \
+             mock.patch.dict(pool.os.environ):
+            pool.os.environ.pop("ARIA_POOL_CPU_SHARES", None)
             command = pool.build_command(self.root, self.state, self.credential_base, config)
-        self.assertNotIn("--pool-share-batch-size", command)
-        self.assertNotIn("--pool-share-batch-wait-ms", command)
+        self.assertEqual(command[command.index("--pool-share-batch-size") + 1], "8")
+        self.assertEqual(command[command.index("--pool-share-batch-wait-ms") + 1], "10")
         self.config["share_batch_size"] = 8
         self.config["share_batch_wait_ms"] = 50
         self.save_config()

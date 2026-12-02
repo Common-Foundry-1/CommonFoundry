@@ -316,7 +316,7 @@ coverage, independent interoperability testing, and external review.
 
 Share replay has a separate bounded admission gate. The defaults run one
 verification at a time and queue eight authenticated shares for up to five
-seconds; overflow returns `share_verifier_busy` so miners can retry. Each
+seconds; overflow returns `verifier_busy` so miners can retry. Each
 session can burst eight submissions and then refills at four per second. The
 pool accepts eight connections per source by default (configurable up to 16),
 and four objective protocol or authentication failures inside one minute apply
@@ -334,7 +334,7 @@ oldest share has waited `--pool-share-batch-wait-ms` (default 100, at most
 1000). Each share still gets its own exact work digest, and a share that meets
 the chain target is replayed in full and proved exactly as before. While
 batching is on, up to N plus `--pool-max-queued-share-verifications` shares
-may wait; beyond that the pool answers `share_verifier_busy`. Batching is
+may wait; beyond that the pool answers `verifier_busy`. Batching is
 local to the pool: miners, the protocol and consensus are unchanged. With the
 fused replay worker a batch of 8 checked about 35 shares per second on an
 RTX 4090 against about 8 one at a time, and about 15 on an RTX 5070 Ti against

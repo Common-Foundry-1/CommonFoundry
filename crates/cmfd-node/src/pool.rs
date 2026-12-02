@@ -4693,14 +4693,14 @@ fn process_share(
     let evaluation = match &shared.share_batcher {
         Some(batcher) => {
             let Some(evaluation) = batcher.submit(&shared.stop, Arc::clone(&active), nonce)? else {
-                return retryable_result(shared, session_id, job_id, nonce, "share_verifier_busy");
+                return retryable_result(shared, session_id, job_id, nonce, "verifier_busy");
             };
             verified_production_v4_share(&active.mining.template, evaluation)?
         }
         None => {
             let Some(_verification_permit) = shared.share_verification.acquire(&shared.stop)?
             else {
-                return retryable_result(shared, session_id, job_id, nonce, "share_verifier_busy");
+                return retryable_result(shared, session_id, job_id, nonce, "verifier_busy");
             };
             evaluate_pool_share(shared, &active, nonce)?
         }
@@ -8398,14 +8398,158 @@ mod tests {
             .map(|worker| worker.join().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(results.len(), DEFAULT_POOL_CONNECTIONS_PER_SOURCE);
-        assert!(results.iter().all(|result| {
-            matches!(
-                result.code.as_str(),
-                "share_accepted" | "share_verifier_busy"
-            )
-        }));
+        assert!(
+            results.iter().all(|result| {
+                matches!(result.code.as_str(), "share_accepted" | "verifier_busy")
+            })
+        );
         let snapshot = server.ledger_snapshot().unwrap();
         assert_eq!(snapshot.sessions.len(), DEFAULT_POOL_CONNECTIONS_PER_SOURCE);
+        server.stop().unwrap();
+    }
+
+    fn server_with_config(
+        label: &str,
+        configure: impl FnOnce(&mut PoolServerConfig),
+    ) -> (TestRoot, PoolServerHandle, [u8; 32]) {
+        let root = TestRoot::new(label);
+        let node = Arc::new(Mutex::new(
+            Node::open_with_profile(root.path().join("node"), crate::DEVNET_PROFILE).unwrap(),
+        ));
+        let (certificate, key, pin) = certificate(&root);
+        let mut config = PoolServerConfig::devnet(
+            "127.0.0.1:0".parse().unwrap(),
+            fs::read(certificate).unwrap(),
+            fs::read(key).unwrap(),
+            default_miner_destination(),
+        );
+        configure(&mut config);
+        let server = spawn_pool_server(node, config).unwrap();
+        (root, server, pin)
+    }
+
+    #[test]
+    fn a_share_refused_while_the_checker_is_full_is_accepted_on_retry() {
+        // One check at a time and no queue: a held permit fills the checker.
+        let (_root, server, pin) = server_with_config("checker-full-retry", |config| {
+            config.max_queued_share_verifications = 0;
+        });
+        let mut client = client(server.local_addr(), pin, "retry");
+        let job_id = client.current_job().job_id;
+        let work = client.current_work().unwrap();
+        let nonce = find_share_from(&work, client.current_nonce_origin(), false);
+
+        let permit = server
+            .shared
+            .share_verification
+            .acquire(&server.shared.stop)
+            .unwrap()
+            .unwrap();
+        let busy = client.submit_share(job_id, nonce).unwrap();
+        assert_eq!(busy.code, "verifier_busy");
+        assert!(!busy.accepted && !busy.block_accepted);
+        // The refused share left no trace: not counted and not remembered.
+        assert_eq!(busy.session.accepted_shares, 0);
+        assert_eq!(busy.session.rejected_shares, 0);
+        let active = Arc::clone(&server.shared.state.lock().unwrap().current);
+        assert!(!active.seen_nonces.lock().unwrap().contains(&nonce));
+
+        drop(permit);
+        let retried = client.submit_share(job_id, nonce).unwrap();
+        assert_eq!(retried.code, "share_accepted");
+        assert!(retried.accepted);
+        assert_eq!(retried.session.accepted_shares, 1);
+        assert_eq!(retried.session.rejected_shares, 0);
+        server.stop().unwrap();
+    }
+
+    /// Holds every check until released (ten seconds at most, so a failed
+    /// test still stops), then answers with a digest that exactly meets the
+    /// share target.
+    #[derive(Debug)]
+    struct HeldShareVerifier {
+        hold: AtomicBool,
+        started: AtomicUsize,
+    }
+
+    impl ProductionV4PoolShareVerifier for HeldShareVerifier {
+        fn evaluate(
+            &self,
+            _template: &crate::BlockTemplate,
+            _nonce: u64,
+            share_target: [u8; 32],
+        ) -> Result<ProductionV4PoolShareEvaluation, PoolError> {
+            self.started.fetch_add(1, Ordering::AcqRel);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while self.hold.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(ProductionV4PoolShareEvaluation {
+                work_digest: share_target,
+                chain_proof: None,
+                replay: None,
+            })
+        }
+    }
+
+    #[test]
+    fn a_share_refused_while_the_batch_queue_is_full_is_accepted_on_retry() {
+        let verifier = Arc::new(HeldShareVerifier {
+            hold: AtomicBool::new(true),
+            started: AtomicUsize::new(0),
+        });
+        // Batches of two and no extra queue: room for two waiting shares.
+        let (_root, server, pin) = server_with_config("batch-full-retry", |config| {
+            config.production_v4_share_verifier = Some(Arc::clone(&verifier) as _);
+            config.share_batch_size = 2;
+            config.share_batch_wait = Duration::from_millis(10);
+            config.max_queued_share_verifications = 0;
+        });
+        let mut client = client(server.local_addr(), pin, "retry");
+        let job = client.current_job().clone();
+        assert!(job.share_target > job.challenge.target);
+        let active = Arc::clone(&server.shared.state.lock().unwrap().current);
+        let batcher = server.shared.share_batcher.as_ref().unwrap();
+        let wait_for_started = |count| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while verifier.started.load(Ordering::Acquire) < count {
+                assert!(Instant::now() < deadline, "share checks did not start");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let queue_two = |first_nonce: u64| {
+            let mut queue = batcher.queue.lock().unwrap();
+            for nonce in [first_nonce, first_nonce + 1] {
+                queue.push_back(BatchedShare {
+                    payload: Arc::clone(&active),
+                    nonce,
+                    queued_at: Instant::now(),
+                    reply: std::sync::mpsc::sync_channel(1).0,
+                });
+            }
+            drop(queue);
+            batcher.wake();
+        };
+        // The batch thread takes the first two shares and is held on them;
+        // the next two then fill the queue.
+        queue_two(1);
+        wait_for_started(1);
+        queue_two(3);
+
+        let nonce = 5;
+        let busy = client.submit_share(job.job_id, nonce).unwrap();
+        assert_eq!(busy.code, "verifier_busy");
+        assert!(!busy.accepted && !busy.block_accepted);
+        assert_eq!(busy.session.rejected_shares, 0);
+        assert!(!active.seen_nonces.lock().unwrap().contains(&nonce));
+
+        // Once the four waiting shares are checked the queue has room again.
+        verifier.hold.store(false, Ordering::Release);
+        wait_for_started(4);
+        let retried = client.submit_share(job.job_id, nonce).unwrap();
+        assert_eq!(retried.code, "share_accepted");
+        assert!(retried.accepted);
+        assert_eq!(retried.session.accepted_shares, 1);
         server.stop().unwrap();
     }
 

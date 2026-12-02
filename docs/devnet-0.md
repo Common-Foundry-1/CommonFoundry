@@ -321,10 +321,6 @@ session can burst eight submissions and then refills at four per second. The
 pool accepts eight connections per source by default (configurable up to 16),
 and four objective protocol or authentication failures inside one minute apply
 one minute of source backoff. The source table is capped at 1,024 entries.
-A connection is closed after 16 shares answered `low_difficulty_share` (or
-`nonce_out_of_range`) with no accepted share between them, and the miner
-reconnects; a miner seen reconnecting about every 16 shares with those
-reject reasons is producing wrong results and should be checked.
 Operators can tune the verifier admission bounds with
 `--pool-max-connections-per-source`,
 `--pool-max-concurrent-share-verifications` and

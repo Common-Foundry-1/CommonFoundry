@@ -132,9 +132,6 @@ const POOL_SHARE_BATCH_POLL: Duration = Duration::from_millis(200);
 const POOL_SHARE_BATCH_RETRY_WINDOW: Duration = Duration::from_secs(60);
 const POOL_SHARE_RATE_BURST: u32 = 8;
 const POOL_SHARE_RATE_INTERVAL: Duration = Duration::from_millis(250);
-/// A session is closed when this many of its share results in a row are
-/// rejections that count toward the run.
-const POOL_MAX_CONSECUTIVE_REJECTED_SHARES: u32 = 16;
 /// Accepted shares a measuring window needs before its share rate is used.
 const POOL_VARDIFF_MIN_WINDOW_SHARES: u32 = 8;
 /// Target share intervals after which a window with fewer shares is used.
@@ -4746,7 +4743,6 @@ fn handle_connection(
 
     let mut message_count = 0_u64;
     let mut share_rate = ShareRateLimiter::new(Instant::now());
-    let mut rejected_share_run = 0_u32;
     let mut frame_reader = FrameReadState::default();
     while !shared.stop.load(Ordering::Acquire) {
         let message = match read_frame_stateful::<_, ClientMessage>(&mut stream, &mut frame_reader)
@@ -4830,13 +4826,6 @@ fn handle_connection(
         } else {
             retryable_result(&shared, session_id, job_id, nonce, "share_rate_limited")?
         };
-        // An accepted share ends the run; stale, duplicate, busy and
-        // rate-limited answers leave it as it is.
-        rejected_share_run = match result.code.as_str() {
-            _ if result.accepted => 0,
-            "low_difficulty_share" | "nonce_out_of_range" => rejected_share_run.saturating_add(1),
-            _ => rejected_share_run,
-        };
         let after = session_job(&shared, session_id)?;
         if pool_job_fingerprint(&shared, after.challenge.height) != session_fingerprint {
             return Ok(());
@@ -4846,14 +4835,6 @@ fn handle_connection(
             write_frame(&mut stream, &ServerMessage::Job { job: after })?;
         }
         write_frame(&mut stream, &ServerMessage::ShareResult { result })?;
-        if rejected_share_run >= POOL_MAX_CONSECUTIVE_REJECTED_SHARES {
-            tracing::info!(
-                session = session_id,
-                peer = %peer,
-                "closing the miner session after repeated rejected shares"
-            );
-            return Ok(());
-        }
     }
     Ok(())
 }
@@ -9310,165 +9291,6 @@ mod tests {
         }
     }
 
-    /// A nonce whose work does not meet the job's share target.
-    fn low_difficulty_nonce(work: &PoolMiningWork) -> u64 {
-        (0_u64..)
-            .find(|candidate| {
-                matches!(
-                    work.search_range(*candidate, 1, || false).unwrap(),
-                    PoolWorkSearchResult::Exhausted { .. }
-                )
-            })
-            .unwrap()
-    }
-
-    fn submit_low_difficulty_shares(
-        client: &mut PoolClient,
-        job_id: [u8; 32],
-        nonce: u64,
-        count: u32,
-    ) {
-        for _ in 0..count {
-            let result = submit_share_past_rate_limit(client, job_id, nonce);
-            assert_eq!(result.code, "low_difficulty_share");
-            assert!(!result.accepted);
-        }
-    }
-
-    fn assert_session_closed_by_pool(client: &mut PoolClient, job_id: [u8; 32], nonce: u64) {
-        assert!(matches!(
-            client.submit_share(job_id, nonce).unwrap_err(),
-            PoolError::ConnectionClosed | PoolError::Io(_)
-        ));
-    }
-
-    #[test]
-    fn a_session_is_closed_after_sixteen_consecutive_low_difficulty_shares() {
-        let (_root, server, _node, pin) = server("rejected-run-close");
-        let mut miner = client(server.local_addr(), pin, "worker-a");
-        let job_id = miner.current_job().job_id;
-        let nonce = low_difficulty_nonce(&miner.current_work().unwrap());
-
-        // Fifteen in a row keep the session: the sixteenth is still answered.
-        submit_low_difficulty_shares(
-            &mut miner,
-            job_id,
-            nonce,
-            POOL_MAX_CONSECUTIVE_REJECTED_SHARES - 1,
-        );
-        let last = submit_share_past_rate_limit(&mut miner, job_id, nonce);
-        assert_eq!(last.code, "low_difficulty_share");
-        assert!(!last.accepted && !last.block_accepted);
-        assert_eq!(
-            last.session.rejected_shares,
-            u64::from(POOL_MAX_CONSECUTIVE_REJECTED_SHARES)
-        );
-        assert_session_closed_by_pool(&mut miner, job_id, nonce);
-
-        // The close is not a failure of the source address.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while server.shared.active_connections.load(Ordering::Acquire) != 0 {
-            assert!(Instant::now() < deadline, "the session was not closed");
-            thread::sleep(Duration::from_millis(10));
-        }
-        {
-            let admission = server.shared.source_admission.state.lock().unwrap();
-            let record = &admission.sources[&server.local_addr().ip()];
-            assert_eq!(record.failures, 0);
-            assert!(record.failure_window_started.is_none());
-            assert!(record.banned_until.is_none());
-        }
-
-        // A new connection of the same worker starts a new count.
-        let mut miner = client(server.local_addr(), pin, "worker-a");
-        let job_id = miner.current_job().job_id;
-        submit_low_difficulty_shares(&mut miner, job_id, nonce, 2);
-        server.stop().unwrap();
-    }
-
-    #[test]
-    fn an_accepted_share_restarts_the_count_of_rejected_shares() {
-        let (_root, server, _node, pin) = server("rejected-run-reset");
-        let mut miner = client(server.local_addr(), pin, "worker-a");
-        let job_id = miner.current_job().job_id;
-        let work = miner.current_work().unwrap();
-        let low = low_difficulty_nonce(&work);
-        let share = find_share_from(&work, miner.current_nonce_origin(), false);
-
-        submit_low_difficulty_shares(
-            &mut miner,
-            job_id,
-            low,
-            POOL_MAX_CONSECUTIVE_REJECTED_SHARES - 1,
-        );
-        let accepted = submit_share_past_rate_limit(&mut miner, job_id, share);
-        assert_eq!(accepted.code, "share_accepted");
-        // Without the accepted share the first of these would be the sixteenth.
-        submit_low_difficulty_shares(
-            &mut miner,
-            job_id,
-            low,
-            POOL_MAX_CONSECUTIVE_REJECTED_SHARES - 1,
-        );
-        let last = submit_share_past_rate_limit(&mut miner, job_id, low);
-        assert_eq!(last.code, "low_difficulty_share");
-        assert_session_closed_by_pool(&mut miner, job_id, low);
-        server.stop().unwrap();
-    }
-
-    #[test]
-    fn other_share_answers_neither_count_nor_restart_the_rejected_share_count() {
-        // One check at a time and no queue: a held permit fills the checker.
-        let (_root, server, pin) = server_with_config("rejected-run-other-codes", |config| {
-            config.max_queued_share_verifications = 0;
-        });
-        let mut miner = client(server.local_addr(), pin, "worker-a");
-        let job_id = miner.current_job().job_id;
-        let work = miner.current_work().unwrap();
-        let low = low_difficulty_nonce(&work);
-        let share = find_share_from(&work, miner.current_nonce_origin(), false);
-
-        let accepted = submit_share_past_rate_limit(&mut miner, job_id, share);
-        assert_eq!(accepted.code, "share_accepted");
-        submit_low_difficulty_shares(
-            &mut miner,
-            job_id,
-            low,
-            POOL_MAX_CONSECUTIVE_REJECTED_SHARES - 1,
-        );
-
-        let duplicate = submit_share_past_rate_limit(&mut miner, job_id, share);
-        assert_eq!(duplicate.code, "duplicate_share");
-        let stale = submit_share_past_rate_limit(&mut miner, [0xee; 32], low);
-        assert_eq!(stale.code, "stale_job");
-        let permit = server
-            .shared
-            .share_verification
-            .acquire(&server.shared.stop)
-            .unwrap()
-            .unwrap();
-        let busy = submit_share_past_rate_limit(&mut miner, job_id, low);
-        assert_eq!(busy.code, "verifier_busy");
-        drop(permit);
-        let mut rate_limited = false;
-        for _ in 0..4 * POOL_SHARE_RATE_BURST {
-            let result = miner.submit_share([0xee; 32], low).unwrap();
-            if result.code == "share_rate_limited" {
-                rate_limited = true;
-                break;
-            }
-            assert_eq!(result.code, "stale_job");
-        }
-        assert!(rate_limited);
-
-        // None of those answers counted or restarted the count: the session
-        // is still open, and the next low-difficulty share is the sixteenth.
-        let last = submit_share_past_rate_limit(&mut miner, job_id, low);
-        assert_eq!(last.code, "low_difficulty_share");
-        assert_session_closed_by_pool(&mut miner, job_id, low);
-        server.stop().unwrap();
-    }
-
     #[test]
     fn dashboard_reports_worker_rate_stales_and_rolling_earnings() {
         let (_root, server, _node, pin) = server("dashboard-miner-telemetry");
@@ -11377,52 +11199,6 @@ mod tests {
         let next = pushed_job(&mut raised);
         assert_eq!(next, current_job(&server.shared).unwrap());
         assert!(server.shared.state.lock().unwrap().session_jobs.is_empty());
-        server.stop().unwrap();
-    }
-
-    #[test]
-    fn a_session_is_closed_after_sixteen_shares_outside_its_nonce_range() {
-        let (_root, server, pin) = vardiff_server("vardiff-range-close", |_| {});
-        let mut raised = client(server.local_addr(), pin, "raised");
-        let mut floor = client(server.local_addr(), pin, "floor");
-        let own_job = raise_session(&server, &mut raised, 1);
-        let pool_job = pushed_job(&mut floor);
-        let origin = raised.current_nonce_origin();
-        let low = find_nonce(&pool_job, floor.current_nonce_origin(), |digest| {
-            digest > pool_job.share_target
-        });
-
-        // Low-difficulty shares and shares outside the range count together.
-        for nonce in 0..8 {
-            assert_eq!(
-                submit_for_code(&mut floor, pool_job.job_id, origin + nonce),
-                "nonce_out_of_range"
-            );
-        }
-        for _ in 0..7 {
-            assert_eq!(
-                submit_for_code(&mut floor, pool_job.job_id, low),
-                "low_difficulty_share"
-            );
-        }
-        let last = submit_share_past_rate_limit(&mut floor, pool_job.job_id, origin);
-        assert_eq!(last.code, "nonce_out_of_range");
-        assert!(!last.accepted && !last.block_accepted);
-        assert_eq!(last.session.rejected_shares, 16);
-        assert_session_closed_by_pool(&mut floor, pool_job.job_id, origin);
-
-        // The raised session is closed the same way.
-        for nonce in 1..=POOL_MAX_CONSECUTIVE_REJECTED_SHARES {
-            assert_eq!(
-                submit_for_code(
-                    &mut raised,
-                    own_job.job_id,
-                    origin.wrapping_sub(u64::from(nonce))
-                ),
-                "nonce_out_of_range"
-            );
-        }
-        assert_session_closed_by_pool(&mut raised, own_job.job_id, origin);
         server.stop().unwrap();
     }
 

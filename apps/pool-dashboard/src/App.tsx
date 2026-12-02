@@ -370,7 +370,7 @@ export function App() {
                       <SortableHead label="Work rate" sortKey="reported_work_rate_fw_per_second" active={workerSort} ascending={sortAscending} onSort={selectSort} numeric />
                       <SortableHead label="Average" sortKey="reported_average_work_rate_fw_per_second" active={workerSort} ascending={sortAscending} onSort={selectSort} numeric />
                       <SortableHead label="Accepted" sortKey="accepted_shares" active={workerSort} ascending={sortAscending} onSort={selectSort} numeric />
-                      {vardiffShareSeconds !== null ? <th className="numeric">Share diff</th> : null}
+                      {vardiffShareSeconds !== null ? <th className="numeric">Share work</th> : null}
                       <SortableHead label="Stale" sortKey="stale_shares" active={workerSort} ascending={sortAscending} onSort={selectSort} numeric />
                       <SortableHead label="Rejected" sortKey="rejected_shares" active={workerSort} ascending={sortAscending} onSort={selectSort} numeric />
                       <SortableHead label="Low diff" sortKey="low_difficulty_shares" active={workerSort} ascending={sortAscending} onSort={selectSort} numeric />

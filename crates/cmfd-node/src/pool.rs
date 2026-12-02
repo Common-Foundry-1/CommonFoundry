@@ -148,6 +148,10 @@ const POOL_VARDIFF_MAX_STEP: u32 = 2;
 const POOL_VARDIFF_ELIGIBLE_RUN: u32 = 16;
 /// A session's share work stays at or below the block's work divided by this.
 const POOL_VARDIFF_MIN_SHARES_PER_BLOCK: u32 = 32;
+/// Sessions whose share difficulty is measured at one time.
+const POOL_MAX_VARDIFF_SESSIONS: usize = 4_096;
+/// Nonces in a session's own range, counted from its nonce origin for a job.
+const POOL_SESSION_NONCE_RANGE: u64 = 1 << 32;
 const POOL_SOURCE_FAILURE_LIMIT: u32 = 4;
 const POOL_SOURCE_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const POOL_SOURCE_BAN_DURATION: Duration = Duration::from_secs(60);
@@ -1128,9 +1132,27 @@ struct ActiveJob {
     seen_nonces: Mutex<HashSet<u64>>,
 }
 
+/// The job of a session whose share difficulty is above the pool's minimum,
+/// for the current block.
+#[derive(Clone, Copy)]
+struct SessionJob {
+    job_id: [u8; 32],
+    share_target: [u8; 32],
+    /// Share difficulty level of `share_target`.
+    k: u32,
+    /// First nonce of the session's range; no two session jobs share a nonce.
+    origin: u64,
+}
+
 struct ServerState {
     current: Arc<ActiveJob>,
     next_job_sequence: u64,
+    /// Share difficulty measurement of sessions that had a share accepted.
+    /// Empty when the pool keeps one share difficulty for every connection.
+    vardiff: HashMap<u64, SessionVardiff>,
+    /// Jobs of the sessions above the minimum share difficulty, for the
+    /// current block only.
+    session_jobs: HashMap<u64, SessionJob>,
 }
 
 #[derive(Clone, Default)]
@@ -3280,7 +3302,6 @@ impl ShareRateLimiter {
 
 /// Share difficulty measurement for one session. Level `k` asks for shares
 /// with `2^k` times the work of the pool's minimum share target.
-#[allow(dead_code)] // Used once sessions get their own jobs.
 struct SessionVardiff {
     k: u32,
     window_started: Instant,
@@ -3297,7 +3318,6 @@ struct SessionVardiff {
     last_seen: Instant,
 }
 
-#[allow(dead_code)] // Used once sessions get their own jobs.
 impl SessionVardiff {
     fn new(now: Instant, decided_for: [u8; 32]) -> Self {
         Self {
@@ -3514,7 +3534,6 @@ struct SharedServer {
     payout_policy: Option<PoolPayoutPolicy>,
     pplns_policy: Option<PoolPplnsPolicy>,
     /// Zero keeps one share difficulty for every connection.
-    #[allow(dead_code)] // Read once sessions get their own jobs.
     vardiff_share_seconds: u64,
     bonus_policy: Option<PoolBonusPolicy>,
     max_connections: usize,
@@ -4165,6 +4184,8 @@ pub fn spawn_pool_server(
         state: Mutex::new(ServerState {
             current: first,
             next_job_sequence: 1,
+            vardiff: HashMap::new(),
+            session_jobs: HashMap::new(),
         }),
         ledger,
         stop: AtomicBool::new(false),
@@ -4652,8 +4673,10 @@ fn handle_connection(
     let _session_guard = SessionGuard {
         ledger: &shared.ledger,
         worker_telemetry: &shared.worker_telemetry,
+        vardiff: (shared.vardiff_share_seconds != 0).then_some(&shared.state),
         session_id,
     };
+    vardiff_session_connected(&shared, session_id)?;
     write_frame(
         &mut stream,
         &ServerMessage::HelloAck {
@@ -4665,7 +4688,7 @@ fn handle_connection(
             persistence: ledger_persistence(&shared.ledger).to_owned(),
         },
     )?;
-    let initial_job = current_job(&shared)?;
+    let initial_job = session_job(&shared, session_id)?;
     if pool_job_fingerprint(&shared, initial_job.challenge.height) != session_fingerprint {
         return Ok(());
     }
@@ -4686,7 +4709,7 @@ fn handle_connection(
                 // The listener rotates the job as soon as the tip changes.
                 // Push the replacement now so miners stop searching a stale
                 // parent instead of learning about it only with their next share.
-                let job = current_job(&shared)?;
+                let job = session_job(&shared, session_id)?;
                 if pool_job_fingerprint(&shared, job.challenge.height) != session_fingerprint {
                     return Ok(());
                 }
@@ -4735,7 +4758,7 @@ fn handle_connection(
         // The tip may have changed while this session was blocked waiting for
         // its next frame. Rotate again immediately before classifying work.
         rotate_if_tip_changed(&shared)?;
-        let before = current_job(&shared)?;
+        let before = session_job(&shared, session_id)?;
         if pool_job_fingerprint(&shared, before.challenge.height) != session_fingerprint {
             return Ok(());
         }
@@ -4763,10 +4786,10 @@ fn handle_connection(
         // rate-limited answers leave it as it is.
         rejected_share_run = match result.code.as_str() {
             _ if result.accepted => 0,
-            "low_difficulty_share" => rejected_share_run.saturating_add(1),
+            "low_difficulty_share" | "nonce_out_of_range" => rejected_share_run.saturating_add(1),
             _ => rejected_share_run,
         };
-        let after = current_job(&shared)?;
+        let after = session_job(&shared, session_id)?;
         if pool_job_fingerprint(&shared, after.challenge.height) != session_fingerprint {
             return Ok(());
         }
@@ -4794,11 +4817,22 @@ fn checked_pool_deadline(now: Instant, duration: Duration) -> Result<Instant, Po
 struct SessionGuard<'a> {
     ledger: &'a DurableLedger,
     worker_telemetry: &'a Mutex<HashMap<u64, WorkerTelemetry>>,
+    /// The pool state, when the pool sets share difficulty per connection.
+    vardiff: Option<&'a Mutex<ServerState>>,
     session_id: u64,
 }
 
 impl Drop for SessionGuard<'_> {
     fn drop(&mut self) {
+        // Before the ledger lets a new connection take over this session, so
+        // that connection's mark is the later one.
+        if let Some(state) = self.vardiff
+            && let Ok(mut state) = state.lock()
+            && let Some(session) = state.vardiff.get_mut(&self.session_id)
+        {
+            session.connected = false;
+            session.last_seen = Instant::now();
+        }
         let _ = self.ledger.transaction(|ledger| {
             if let Some(session) = ledger.sessions.get_mut(&self.session_id) {
                 session.connected = false;
@@ -4864,20 +4898,64 @@ fn process_share(
     nonce: u64,
 ) -> Result<PoolShareResult, PoolError> {
     let processing_started = Instant::now();
-    let active = {
-        let state = shared
+    // The session's own job for this block, when it has one, and whether the
+    // nonce is outside the range the session may submit for its job.
+    let (active, own_job, nonce_out_of_range) = {
+        let mut state = shared
             .state
             .lock()
             .map_err(|_| PoolError::SharedStatePoisoned)?;
-        Arc::clone(&state.current)
+        let active = Arc::clone(&state.current);
+        let mut own_job = None;
+        let mut nonce_out_of_range = false;
+        if shared.vardiff_share_seconds != 0 {
+            own_job = state.session_jobs.get(&session_id).copied();
+            match own_job {
+                // A session with its own job submits only nonces of its own
+                // range. One that does not returns to the minimum share
+                // difficulty with the next block.
+                Some(job) => {
+                    nonce_out_of_range =
+                        job_id == job.job_id && !nonce_in_session_range(job.origin, nonce);
+                    if nonce_out_of_range && let Some(session) = state.vardiff.get_mut(&session_id)
+                    {
+                        session.k = 0;
+                        session.in_range_run = 0;
+                    }
+                }
+                // Every other session leaves those ranges alone.
+                None => {
+                    nonce_out_of_range = job_id == active.wire.job_id
+                        && state
+                            .session_jobs
+                            .values()
+                            .any(|job| nonce_in_session_range(job.origin, nonce));
+                }
+            }
+        }
+        (active, own_job, nonce_out_of_range)
     };
-    if job_id != active.wire.job_id {
+    let (expected_job_id, share_target, share_weight) = match own_job {
+        Some(job) => (
+            job.job_id,
+            job.share_target,
+            1_u64.checked_shl(job.k).unwrap_or(u64::MAX),
+        ),
+        None => (active.wire.job_id, active.wire.share_target, 1),
+    };
+    if job_id != expected_job_id {
         return rejected_result(shared, session_id, job_id, nonce, "stale_job");
     }
+    if nonce_out_of_range {
+        return rejected_result(shared, session_id, job_id, nonce, "nonce_out_of_range");
+    }
+    // The check is the same for every session: it runs on the pool's job for
+    // the block, and its digest is then compared with the session's target.
     let evaluation_started = Instant::now();
     let evaluation = match &shared.share_batcher {
         Some(batcher) => {
             let Some(evaluation) = batcher.submit(&shared.stop, Arc::clone(&active), nonce)? else {
+                note_vardiff_busy(shared, session_id)?;
                 return retryable_result(shared, session_id, job_id, nonce, "verifier_busy");
             };
             verified_production_v4_share(&active.mining.template, evaluation)?
@@ -4885,13 +4963,14 @@ fn process_share(
         None => {
             let Some(_verification_permit) = shared.share_verification.acquire(&shared.stop)?
             else {
+                note_vardiff_busy(shared, session_id)?;
                 return retryable_result(shared, session_id, job_id, nonce, "verifier_busy");
             };
             evaluate_pool_share(shared, &active, nonce)?
         }
     };
     let share_evaluation_seconds = evaluation_started.elapsed().as_secs_f64();
-    if evaluation.work_digest > active.wire.share_target {
+    if evaluation.work_digest > share_target {
         return rejected_result(shared, session_id, job_id, nonce, "low_difficulty_share");
     }
     let block = if let Some(proof) = &evaluation.chain_proof {
@@ -4967,9 +5046,12 @@ fn process_share(
             session_id,
             shared.test_credit_atoms_per_share,
             shared.pplns_policy,
-            active.wire.share_target,
+            share_target,
         )?;
-        shared.round_accepted_shares.fetch_add(1, Ordering::AcqRel);
+        shared
+            .round_accepted_shares
+            .fetch_add(share_weight, Ordering::AcqRel);
+        record_vardiff_share(shared, session_id, &active, own_job, nonce)?;
         return Ok(PoolShareResult {
             job_id,
             nonce,
@@ -4990,7 +5072,7 @@ fn process_share(
             .first()
             .ok_or_else(|| PoolError::LedgerCorrupt("pool block has no miner reward".to_owned()))?
             .value,
-        share_target: active.wire.share_target,
+        share_target,
         block_target: active.wire.challenge.target,
     };
     reserve_pending_pool_block(
@@ -5030,6 +5112,7 @@ fn process_share(
                 shared.round_accepted_shares.store(0, Ordering::Release);
                 reconcile_pool_blocks_without_funding(shared, false)?;
                 let session = pool_block_session_snapshot(&shared.ledger, block_credit.block_id)?;
+                record_vardiff_share(shared, session_id, &active, own_job, nonce)?;
                 rotate_if_tip_changed(shared)?;
                 return Ok(PoolShareResult {
                     job_id,
@@ -5097,6 +5180,7 @@ fn process_share(
         shared.bonus_rate_bps(),
     )?;
     let node_submission_seconds = node_submission_started.elapsed().as_secs_f64();
+    record_vardiff_share(shared, session_id, &active, own_job, nonce)?;
     rotate_if_tip_changed(shared)?;
     crate::pool_timing::AcceptanceTiming {
         network_id: shared.network_id,
@@ -5327,6 +5411,8 @@ fn rotate_if_tip_changed(shared: &Arc<SharedServer>) -> Result<bool, PoolError> 
                 mining,
                 seen_nonces: Mutex::new(HashSet::new()),
             });
+            // Session jobs belong to the block they were made for.
+            state.session_jobs.clear();
             true
         }
     };
@@ -6131,6 +6217,177 @@ fn current_job(shared: &SharedServer) -> Result<PoolJob, PoolError> {
         .clone())
 }
 
+/// Whether `nonce` is in the session nonce range that starts at `origin`. The
+/// range wraps past the largest nonce.
+fn nonce_in_session_range(origin: u64, nonce: u64) -> bool {
+    nonce.wrapping_sub(origin) < POOL_SESSION_NONCE_RANGE
+}
+
+/// The job `session_id` works on. That is the pool's current job unless the
+/// pool sets share difficulty per connection and the session's level is above
+/// the minimum; such a session gets its own job id and share target for the
+/// same block, and its own nonce range.
+///
+/// A session's level is decided once per block, with the first job built for
+/// it after the tip changed. Later calls for the block return the same job, so
+/// a share target never changes inside a block and a session that reconnects
+/// continues with the job it had.
+fn session_job(shared: &SharedServer, session_id: u64) -> Result<PoolJob, PoolError> {
+    let mut state = shared
+        .state
+        .lock()
+        .map_err(|_| PoolError::SharedStatePoisoned)?;
+    let mut job = state.current.wire.clone();
+    if shared.vardiff_share_seconds == 0 {
+        return Ok(job);
+    }
+    let state = &mut *state;
+    if !state.session_jobs.contains_key(&session_id)
+        && let Some(session) = state.vardiff.get_mut(&session_id)
+        && session.decided_for != job.job_id
+    {
+        let k = session.retarget(
+            Instant::now(),
+            shared.vardiff_share_seconds,
+            target_work(job.share_target)?,
+            vardiff_k_max(job.share_target, job.challenge.target)?,
+            session.eligible(),
+        );
+        session.decided_for = job.job_id;
+        if k > 0 {
+            let share_target = vardiff_target(job.share_target, k);
+            let sequence = state.next_job_sequence;
+            state.next_job_sequence = state.next_job_sequence.wrapping_add(1);
+            // Minted like the pool's job, with the session's target. The job
+            // id sets the session's nonce origin; another id is drawn until
+            // the range from that origin shares no nonce with another
+            // session's range.
+            let (job_id, origin) = loop {
+                let job_id = make_job_id(
+                    shared.startup_nonce,
+                    random_nonce()?,
+                    sequence,
+                    &job.challenge,
+                    share_target,
+                );
+                let origin = pool_nonce_origin(job_id, session_id);
+                if !state.session_jobs.values().any(|other| {
+                    nonce_in_session_range(other.origin, origin)
+                        || nonce_in_session_range(origin, other.origin)
+                }) {
+                    break (job_id, origin);
+                }
+            };
+            state.session_jobs.insert(
+                session_id,
+                SessionJob {
+                    job_id,
+                    share_target,
+                    k,
+                    origin,
+                },
+            );
+        }
+    }
+    if let Some(session) = state.session_jobs.get(&session_id) {
+        job.job_id = session.job_id;
+        job.share_target = session.share_target;
+    }
+    Ok(job)
+}
+
+/// Marks a returning session's share difficulty measurement as connected. A
+/// session that was away for longer than the share interval keeps its level
+/// and is measured from now on.
+fn vardiff_session_connected(shared: &SharedServer, session_id: u64) -> Result<(), PoolError> {
+    if shared.vardiff_share_seconds == 0 {
+        return Ok(());
+    }
+    let now = Instant::now();
+    let mut state = shared
+        .state
+        .lock()
+        .map_err(|_| PoolError::SharedStatePoisoned)?;
+    if let Some(session) = state.vardiff.get_mut(&session_id) {
+        session.connected = true;
+        if now.saturating_duration_since(session.last_seen)
+            > Duration::from_secs(shared.vardiff_share_seconds)
+        {
+            session.restart_window(now);
+        }
+    }
+    Ok(())
+}
+
+/// Records that a share of the session was answered as busy.
+fn note_vardiff_busy(shared: &SharedServer, session_id: u64) -> Result<(), PoolError> {
+    if shared.vardiff_share_seconds == 0 {
+        return Ok(());
+    }
+    let mut state = shared
+        .state
+        .lock()
+        .map_err(|_| PoolError::SharedStatePoisoned)?;
+    if let Some(session) = state.vardiff.get_mut(&session_id) {
+        session.note_busy();
+    }
+    Ok(())
+}
+
+/// Counts an accepted share toward its session's share difficulty
+/// measurement. `own_job` is the session's own job for the block, when it
+/// has one.
+///
+/// A session is measured from its first accepted share. When
+/// `POOL_MAX_VARDIFF_SESSIONS` are measured already, the one that has been
+/// disconnected the longest makes room; when all of them are connected the
+/// new session is not measured and stays at the minimum share difficulty.
+fn record_vardiff_share(
+    shared: &SharedServer,
+    session_id: u64,
+    active: &ActiveJob,
+    own_job: Option<SessionJob>,
+    nonce: u64,
+) -> Result<(), PoolError> {
+    if shared.vardiff_share_seconds == 0 {
+        return Ok(());
+    }
+    let (share_target, origin) = match own_job {
+        Some(job) => (job.share_target, job.origin),
+        None => (
+            active.wire.share_target,
+            pool_nonce_origin(active.wire.job_id, session_id),
+        ),
+    };
+    let work = target_work(share_target)?;
+    let now = Instant::now();
+    let mut state = shared
+        .state
+        .lock()
+        .map_err(|_| PoolError::SharedStatePoisoned)?;
+    if !state.vardiff.contains_key(&session_id) {
+        if state.vardiff.len() >= POOL_MAX_VARDIFF_SESSIONS {
+            let Some(longest_away) = state
+                .vardiff
+                .iter()
+                .filter(|(_, session)| !session.connected)
+                .min_by_key(|(_, session)| session.last_seen)
+                .map(|(id, _)| *id)
+            else {
+                return Ok(());
+            };
+            state.vardiff.remove(&longest_away);
+        }
+        state
+            .vardiff
+            .insert(session_id, SessionVardiff::new(now, active.wire.job_id));
+    }
+    if let Some(session) = state.vardiff.get_mut(&session_id) {
+        session.record_share(now, work, nonce_in_session_range(origin, nonce));
+    }
+    Ok(())
+}
+
 /// Use the identity of the job being offered on the pool wire. The upgraded
 /// node and ledger keep the fork identity, but pre-activation mining jobs still
 /// use the predecessor rules and must remain reachable by existing miners.
@@ -6446,7 +6703,6 @@ fn vardiff_target(target: [u8; 32], k: u32) -> [u8; 32] {
 /// Highest share difficulty level a session may have for a block: the largest
 /// `k` whose share work stays at or below 1/32 of the block's work and whose
 /// target is not harder than the chain target; zero when no level qualifies.
-#[allow(dead_code)] // Used once sessions get their own jobs.
 fn vardiff_k_max(floor_target: [u8; 32], chain_target: [u8; 32]) -> Result<u32, PoolError> {
     let floor_work = target_work(floor_target)?;
     let limit = target_work(chain_target)? / U512::from(POOL_VARDIFF_MIN_SHARES_PER_BLOCK);
@@ -10295,6 +10551,1171 @@ mod tests {
         assert_eq!(vardiff_target(floor, 0), floor);
         assert_eq!(vardiff_target([0xff; 32], 8)[..2], [0x00, 0xff]);
         assert_eq!(vardiff_target([0xff; 32], 256), [0; 32]);
+    }
+
+    /// A devnet pool that sets share difficulty per connection. Its minimum
+    /// share target leaves two levels below a devnet block.
+    fn vardiff_server(
+        label: &str,
+        configure: impl FnOnce(&mut PoolServerConfig),
+    ) -> (TestRoot, PoolServerHandle, [u8; 32]) {
+        let (root, server, pin) = server_with_config(label, |config| {
+            config.share_target = target_with_leading_zero_bits(1);
+            config.pplns_policy = Some(PoolPplnsPolicy::default());
+            config.vardiff_share_seconds = VARDIFF_SECONDS;
+            configure(config);
+        });
+        let job = current_job(&server.shared).unwrap();
+        assert_eq!(job.share_target, target_with_leading_zero_bits(1));
+        assert_eq!(
+            vardiff_k_max(job.share_target, job.challenge.target).unwrap(),
+            2
+        );
+        (root, server, pin)
+    }
+
+    /// The bytes of the job message that carries `job`.
+    fn job_message(job: &PoolJob) -> Vec<u8> {
+        serde_json::to_vec(&ServerMessage::Job { job: job.clone() }).unwrap()
+    }
+
+    /// The first nonce from `start` on, wrapping, whose work digest for
+    /// `job`'s block passes `wanted`.
+    fn find_nonce(job: &PoolJob, start: u64, wanted: impl Fn([u8; 32]) -> bool) -> u64 {
+        let mut every_nonce = job.clone();
+        every_nonce.share_target = [0xff; 32];
+        let work = PoolMiningWork::from_job(every_nonce).unwrap();
+        let mut nonce = start;
+        loop {
+            match work.search_range(nonce, 1, || false).unwrap() {
+                PoolWorkSearchResult::Found { work_digest, .. } if wanted(work_digest) => {
+                    return nonce;
+                }
+                _ => nonce = nonce.wrapping_add(1),
+            }
+        }
+    }
+
+    /// A nonce from `start` on that is a share at `target` and not a block.
+    fn find_share_at(job: &PoolJob, start: u64, target: [u8; 32]) -> u64 {
+        find_nonce(job, start, |digest| {
+            digest <= target && digest > job.challenge.target
+        })
+    }
+
+    /// A nonce from `start` on that is a share at `easy` and not at `hard`.
+    fn find_share_between(job: &PoolJob, start: u64, easy: [u8; 32], hard: [u8; 32]) -> u64 {
+        find_nonce(job, start, |digest| digest <= easy && digest > hard)
+    }
+
+    /// Mines a block on the pool's node, which changes the tip.
+    fn change_tip(server: &PoolServerHandle) {
+        server
+            .shared
+            .node
+            .lock()
+            .unwrap()
+            .mine_once(
+                default_miner_destination(),
+                unix_time_seconds().unwrap(),
+                10_000,
+            )
+            .unwrap();
+    }
+
+    /// Waits for the next job the pool pushes to `client`.
+    fn pushed_job(client: &mut PoolClient) -> PoolJob {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "no job was pushed");
+            match client.receive() {
+                Ok(PoolClientEvent::Job(job)) => return job,
+                Ok(PoolClientEvent::ShareResult(_)) => panic!("unsolicited share result"),
+                Err(PoolError::Io(error)) if is_timeout(&error) => {}
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
+    /// Asserts that the pool sends nothing to an idle `client`.
+    fn assert_nothing_is_pushed(client: &mut PoolClient) {
+        let until = Instant::now() + 4 * POOL_READ_TIMEOUT;
+        while Instant::now() < until {
+            match client.receive() {
+                Err(PoolError::Io(error)) if is_timeout(&error) => {}
+                Ok(event) => panic!("unexpected {event:?}"),
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
+    /// Submits a share and returns the first message the pool answers with.
+    fn submit_share_for_first_message(
+        client: &mut PoolClient,
+        job_id: [u8; 32],
+        nonce: u64,
+    ) -> PoolClientEvent {
+        write_frame(
+            &mut client.stream,
+            &ClientMessage::SubmitShare { job_id, nonce },
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "the share was not answered");
+            match client.receive() {
+                Ok(event) => return event,
+                Err(PoolError::Io(error)) if is_timeout(&error) => {}
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
+    fn submit_for_code(client: &mut PoolClient, job_id: [u8; 32], nonce: u64) -> String {
+        submit_share_past_rate_limit(client, job_id, nonce).code
+    }
+
+    fn measured_session<T>(
+        server: &PoolServerHandle,
+        session_id: u64,
+        read: impl FnOnce(&mut SessionVardiff) -> T,
+    ) -> T {
+        read(
+            server
+                .shared
+                .state
+                .lock()
+                .unwrap()
+                .vardiff
+                .get_mut(&session_id)
+                .expect("the session is measured"),
+        )
+    }
+
+    fn session_job_of(server: &PoolServerHandle, session_id: u64) -> Option<SessionJob> {
+        server
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .session_jobs
+            .get(&session_id)
+            .copied()
+    }
+
+    /// The work of each PPLNS share record of `session_id`, oldest first.
+    fn pplns_share_work(server: &PoolServerHandle, session_id: u64) -> Vec<U512> {
+        server
+            .shared
+            .ledger
+            .state
+            .lock()
+            .unwrap()
+            .pplns_shares
+            .iter()
+            .filter(|share| share.session_id == session_id)
+            .map(|share| decode_work(&share.work, "PPLNS share work").unwrap())
+            .collect()
+    }
+
+    /// Raises `client`'s session to level `k`: it has a share accepted at the
+    /// minimum, its level is set, and the tip changes. Returns the session's
+    /// job for the new block. Other clients are pushed the pool's new job.
+    fn raise_session(server: &PoolServerHandle, client: &mut PoolClient, k: u32) -> PoolJob {
+        let floor = client.current_job().clone();
+        assert_eq!(floor, current_job(&server.shared).unwrap());
+        let mut nonce = client.current_nonce_origin();
+        loop {
+            nonce = find_share_at(&floor, nonce, floor.share_target);
+            match submit_for_code(client, floor.job_id, nonce).as_str() {
+                "share_accepted" => break,
+                "duplicate_share" => nonce += 1,
+                code => panic!("{code}"),
+            }
+        }
+        measured_session(server, client.session_id(), |session| {
+            session.k = k;
+            session.in_range_run = POOL_VARDIFF_ELIGIBLE_RUN;
+        });
+        change_tip(server);
+        let job = pushed_job(client);
+        let pool_job = current_job(&server.shared).unwrap();
+        assert_eq!(job.challenge, pool_job.challenge);
+        assert_eq!(job.share_target, vardiff_target(pool_job.share_target, k));
+        assert_ne!(job.job_id, pool_job.job_id);
+        let own = session_job_of(server, client.session_id()).unwrap();
+        assert_eq!(
+            (own.job_id, own.share_target, own.k),
+            (job.job_id, job.share_target, k)
+        );
+        assert_eq!(own.origin, client.current_nonce_origin());
+        job
+    }
+
+    fn wait_for_connections(server: &PoolServerHandle, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.shared.active_connections.load(Ordering::Acquire) != count {
+            assert!(Instant::now() < deadline, "connections did not settle");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn session_nonce_ranges_wrap_past_the_largest_nonce() {
+        let origin = 77_u64;
+        assert!(nonce_in_session_range(origin, origin));
+        assert!(nonce_in_session_range(
+            origin,
+            origin + POOL_SESSION_NONCE_RANGE - 1
+        ));
+        assert!(!nonce_in_session_range(
+            origin,
+            origin + POOL_SESSION_NONCE_RANGE
+        ));
+        assert!(!nonce_in_session_range(origin, origin - 1));
+        assert!(!nonce_in_session_range(origin, u64::MAX));
+
+        let origin = u64::MAX - 5;
+        for nonce in [origin, u64::MAX, 0, POOL_SESSION_NONCE_RANGE - 7] {
+            assert!(nonce_in_session_range(origin, nonce), "{nonce}");
+        }
+        for nonce in [origin - 1, POOL_SESSION_NONCE_RANGE - 6, u64::MAX / 2] {
+            assert!(!nonce_in_session_range(origin, nonce), "{nonce}");
+        }
+    }
+
+    #[test]
+    fn every_session_gets_the_pool_job_while_share_difficulty_is_not_per_connection() {
+        for pplns in [false, true] {
+            let (_root, server, pin) = server_with_config("vardiff-off", |config| {
+                config.share_target = target_with_leading_zero_bits(1);
+                config.pplns_policy = pplns.then(PoolPplnsPolicy::default);
+            });
+            assert_eq!(server.shared.vardiff_share_seconds, 0);
+            let floor_work = U512::from(2_u64);
+            let mut first = client(server.local_addr(), pin, "worker-1");
+            let mut second = client(server.local_addr(), pin, "worker-2");
+            let assert_no_session_state = || {
+                let state = server.shared.state.lock().unwrap();
+                assert!(state.vardiff.is_empty());
+                assert!(state.session_jobs.is_empty());
+            };
+
+            let mut accepted = 0;
+            for block in 0..2 {
+                // Both sessions get the same bytes: the pool's job.
+                let job = current_job(&server.shared).unwrap();
+                assert_eq!(job_message(first.current_job()), job_message(&job));
+                assert_eq!(job_message(second.current_job()), job_message(&job));
+
+                // A share is accepted wherever its nonce is, a nonce is
+                // accepted once, and the target is the pool's.
+                let own = find_share_at(&job, first.current_nonce_origin(), job.share_target);
+                let other = find_share_at(&job, second.current_nonce_origin(), job.share_target);
+                let low = find_nonce(&job, own, |digest| digest > job.share_target);
+                assert_eq!(
+                    submit_for_code(&mut first, job.job_id, own),
+                    "share_accepted"
+                );
+                assert_eq!(
+                    submit_for_code(&mut first, job.job_id, other),
+                    "share_accepted"
+                );
+                assert_eq!(
+                    submit_for_code(&mut second, job.job_id, other),
+                    "duplicate_share"
+                );
+                assert_eq!(
+                    submit_for_code(&mut second, job.job_id, low),
+                    "low_difficulty_share"
+                );
+                accepted += 2;
+                assert_eq!(
+                    server.shared.round_accepted_shares.load(Ordering::Acquire),
+                    accepted
+                );
+                assert_no_session_state();
+
+                if block == 0 {
+                    change_tip(&server);
+                    assert_ne!(pushed_job(&mut first).job_id, job.job_id);
+                    pushed_job(&mut second);
+                    assert_no_session_state();
+                }
+            }
+            if pplns {
+                assert_eq!(
+                    pplns_share_work(&server, first.session_id()),
+                    vec![floor_work; 4]
+                );
+            }
+
+            // Reconnecting changes nothing either.
+            let session_id = first.session_id();
+            drop(first);
+            wait_for_connections(&server, 1);
+            let first = client(server.local_addr(), pin, "worker-1");
+            assert_eq!(first.session_id(), session_id);
+            assert_eq!(
+                job_message(first.current_job()),
+                job_message(&current_job(&server.shared).unwrap())
+            );
+            assert_no_session_state();
+            server.stop().unwrap();
+        }
+    }
+
+    #[test]
+    fn share_difficulty_is_measured_from_a_sessions_first_accepted_share() {
+        let (_root, server, pin) = vardiff_server("vardiff-measured-sessions", |_| {});
+        let job = current_job(&server.shared).unwrap();
+        let measured = || server.shared.state.lock().unwrap().vardiff.len();
+
+        // Connecting, disconnecting and rejected shares measure nothing.
+        let mut idle = client(server.local_addr(), pin, "idle");
+        assert_eq!(job_message(idle.current_job()), job_message(&job));
+        let low = find_nonce(&job, idle.current_nonce_origin(), |digest| {
+            digest > job.share_target
+        });
+        assert_eq!(
+            submit_for_code(&mut idle, job.job_id, low),
+            "low_difficulty_share"
+        );
+        assert_eq!(submit_for_code(&mut idle, [0xee; 32], low), "stale_job");
+        drop(idle);
+        wait_for_connections(&server, 0);
+        assert_eq!(measured(), 0);
+
+        // The first accepted share starts a session's measurement at the
+        // minimum share difficulty.
+        let mut first = client(server.local_addr(), pin, "worker-1");
+        let nonce = find_share_at(&job, first.current_nonce_origin(), job.share_target);
+        assert_eq!(
+            submit_for_code(&mut first, job.job_id, nonce),
+            "share_accepted"
+        );
+        assert_eq!(measured(), 1);
+        measured_session(&server, first.session_id(), |session| {
+            assert_eq!(session.k, 0);
+            assert_eq!(session.decided_for, job.job_id);
+            assert!(session.connected);
+            assert_eq!(session.window_shares, 1);
+            assert_eq!(session.window_work, 2.0);
+            assert_eq!(session.in_range_run, 1);
+        });
+        assert!(server.shared.state.lock().unwrap().session_jobs.is_empty());
+
+        // Another session starts from nothing, whatever the first one has.
+        raise_session(&server, &mut first, 2);
+        let mut second = client(server.local_addr(), pin, "worker-2");
+        assert_ne!(second.session_id(), first.session_id());
+        let job = current_job(&server.shared).unwrap();
+        assert_eq!(job_message(second.current_job()), job_message(&job));
+        assert_eq!(measured(), 1);
+
+        // With every place taken by a connected session a new session is not
+        // measured and stays at the minimum.
+        let now = Instant::now();
+        {
+            let mut state = server.shared.state.lock().unwrap();
+            for id in 0..POOL_MAX_VARDIFF_SESSIONS as u64 - 1 {
+                state
+                    .vardiff
+                    .insert(1_000_000 + id, SessionVardiff::new(now, [0; 32]));
+            }
+            assert_eq!(state.vardiff.len(), POOL_MAX_VARDIFF_SESSIONS);
+        }
+        let nonce = find_share_at(&job, second.current_nonce_origin(), job.share_target);
+        assert_eq!(
+            submit_for_code(&mut second, job.job_id, nonce),
+            "share_accepted"
+        );
+        {
+            let state = server.shared.state.lock().unwrap();
+            assert_eq!(state.vardiff.len(), POOL_MAX_VARDIFF_SESSIONS);
+            assert!(!state.vardiff.contains_key(&second.session_id()));
+        }
+
+        // Only the session that has been disconnected the longest makes room.
+        {
+            let mut state = server.shared.state.lock().unwrap();
+            for (id, away_seconds) in [(1_000_007, 5), (1_000_008, 9), (1_000_009, 7)] {
+                let session = state.vardiff.get_mut(&id).unwrap();
+                session.connected = false;
+                session.last_seen = now - Duration::from_secs(away_seconds);
+            }
+        }
+        let nonce = find_share_at(&job, nonce + 1, job.share_target);
+        assert_eq!(
+            submit_for_code(&mut second, job.job_id, nonce),
+            "share_accepted"
+        );
+        {
+            let state = server.shared.state.lock().unwrap();
+            assert_eq!(state.vardiff.len(), POOL_MAX_VARDIFF_SESSIONS);
+            assert!(state.vardiff.contains_key(&second.session_id()));
+            assert!(!state.vardiff.contains_key(&1_000_008));
+            assert!(state.vardiff.contains_key(&1_000_007));
+            assert!(state.vardiff.contains_key(&1_000_009));
+            assert!(state.vardiff.contains_key(&first.session_id()));
+            assert_eq!(
+                state
+                    .vardiff
+                    .values()
+                    .filter(|session| !session.connected)
+                    .count(),
+                2
+            );
+        }
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn a_sessions_share_difficulty_changes_only_with_the_tip() {
+        let (_root, server, pin) = vardiff_server("vardiff-tip-change-only", |_| {});
+        let mut miner = client(server.local_addr(), pin, "worker-1");
+        let job = miner.current_job().clone();
+        // Without a higher level a session's job message is the pool's.
+        assert_eq!(
+            job_message(&job),
+            job_message(&current_job(&server.shared).unwrap())
+        );
+
+        // Sixteen shares in the session's own nonce range.
+        let mut nonce = miner.current_nonce_origin();
+        for _ in 0..POOL_VARDIFF_ELIGIBLE_RUN {
+            nonce = find_share_at(&job, nonce, job.share_target);
+            assert_eq!(
+                submit_for_code(&mut miner, job.job_id, nonce),
+                "share_accepted"
+            );
+            nonce += 1;
+        }
+        // Make them the shares of the last 31 seconds: many times the aim of
+        // one share every 30 seconds.
+        measured_session(&server, miner.session_id(), |session| {
+            assert!(session.eligible());
+            session.window_started -= Duration::from_secs(31);
+        });
+
+        // Nothing changes inside the block, however long it lasts: no job is
+        // pushed, and a share is answered without a new job before it.
+        assert_nothing_is_pushed(&mut miner);
+        nonce = find_share_at(&job, nonce, job.share_target);
+        match submit_share_for_first_message(&mut miner, job.job_id, nonce) {
+            PoolClientEvent::ShareResult(result) => assert_eq!(result.code, "share_accepted"),
+            PoolClientEvent::Job(_) => panic!("a job was sent inside the block"),
+        }
+        assert!(session_job_of(&server, miner.session_id()).is_none());
+        assert_eq!(measured_session(&server, miner.session_id(), |s| s.k), 0);
+
+        // The next block comes with a harder target and the session's own job.
+        change_tip(&server);
+        let raised = pushed_job(&mut miner);
+        let pool_job = current_job(&server.shared).unwrap();
+        assert_eq!(raised.challenge, pool_job.challenge);
+        assert_ne!(raised.job_id, pool_job.job_id);
+        assert_eq!(
+            raised.share_target,
+            vardiff_target(pool_job.share_target, 2)
+        );
+        let own = session_job_of(&server, miner.session_id()).unwrap();
+        assert_eq!(own.job_id, raised.job_id);
+        assert_eq!(
+            own.origin,
+            pool_nonce_origin(raised.job_id, miner.session_id())
+        );
+        measured_session(&server, miner.session_id(), |session| {
+            assert_eq!(session.k, 2);
+            assert_eq!(session.decided_for, pool_job.job_id);
+            assert_eq!(session.window_shares, 0);
+        });
+
+        // That job stays for the whole block too.
+        assert_nothing_is_pushed(&mut miner);
+        let nonce = find_share_at(&raised, miner.current_nonce_origin(), raised.share_target);
+        match submit_share_for_first_message(&mut miner, raised.job_id, nonce) {
+            PoolClientEvent::ShareResult(result) => assert_eq!(result.code, "share_accepted"),
+            PoolClientEvent::Job(_) => panic!("a job was sent inside the block"),
+        }
+        assert_eq!(miner.current_job(), &raised);
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn a_nonce_is_credited_at_one_share_difficulty_only() {
+        let (_root, server, pin) = vardiff_server("vardiff-one-credit", |_| {});
+        let mut raised = client(server.local_addr(), pin, "raised");
+        let mut floor = client(server.local_addr(), pin, "floor");
+        let own_job = raise_session(&server, &mut raised, 2);
+        let pool_job = pushed_job(&mut floor);
+        assert_eq!(pool_job, current_job(&server.shared).unwrap());
+        let (hard, easy) = (own_job.share_target, pool_job.share_target);
+        let origin = raised.current_nonce_origin();
+        let floor_work = target_work(easy).unwrap();
+        let credited = |session_id| pplns_share_work(&server, session_id);
+        // The share that started the raised session's measurement.
+        assert_eq!(credited(raised.session_id()), vec![floor_work]);
+
+        // In the raised session's range and a share at its target: credited
+        // there, at its work, whichever session submits it first.
+        let first = find_share_at(&pool_job, origin, hard);
+        assert_eq!(
+            submit_for_code(&mut floor, pool_job.job_id, first),
+            "nonce_out_of_range"
+        );
+        assert_eq!(
+            submit_for_code(&mut raised, own_job.job_id, first),
+            "share_accepted"
+        );
+        assert_eq!(
+            submit_for_code(&mut floor, pool_job.job_id, first),
+            "nonce_out_of_range"
+        );
+        let second = find_share_at(&pool_job, first + 1, hard);
+        assert_eq!(
+            submit_for_code(&mut raised, own_job.job_id, second),
+            "share_accepted"
+        );
+        assert_eq!(
+            submit_for_code(&mut floor, pool_job.job_id, second),
+            "nonce_out_of_range"
+        );
+        assert_eq!(
+            submit_for_code(&mut raised, own_job.job_id, second),
+            "duplicate_share"
+        );
+        // Neither session may use the other's job id for it.
+        assert_eq!(
+            submit_for_code(&mut floor, own_job.job_id, second),
+            "stale_job"
+        );
+        assert_eq!(
+            submit_for_code(&mut raised, pool_job.job_id, second),
+            "stale_job"
+        );
+
+        // In that range and a share at the minimum only: credited nowhere.
+        let easy_only = find_share_between(&pool_job, second + 1, easy, hard);
+        assert_eq!(
+            submit_for_code(&mut raised, own_job.job_id, easy_only),
+            "low_difficulty_share"
+        );
+        assert_eq!(
+            submit_for_code(&mut floor, pool_job.job_id, easy_only),
+            "nonce_out_of_range"
+        );
+        assert_eq!(
+            credited(raised.session_id()),
+            vec![floor_work, floor_work << 2_u32, floor_work << 2_u32]
+        );
+        assert!(credited(floor.session_id()).is_empty());
+
+        // Outside every session range and a share at the harder target:
+        // credited at the minimum only, whichever session submits it first.
+        let outside = floor.current_nonce_origin();
+        let third = find_share_at(&pool_job, outside, hard);
+        let fourth = find_share_at(&pool_job, third + 1, hard);
+        assert!(!nonce_in_session_range(origin, third));
+        assert!(!nonce_in_session_range(origin, fourth));
+        assert_eq!(
+            submit_for_code(&mut floor, pool_job.job_id, third),
+            "share_accepted"
+        );
+        assert_eq!(
+            submit_for_code(&mut raised, own_job.job_id, third),
+            "nonce_out_of_range"
+        );
+        assert_eq!(
+            submit_for_code(&mut raised, own_job.job_id, fourth),
+            "nonce_out_of_range"
+        );
+        assert_eq!(
+            submit_for_code(&mut floor, pool_job.job_id, fourth),
+            "share_accepted"
+        );
+        assert_eq!(
+            credited(raised.session_id()),
+            vec![floor_work, floor_work << 2_u32, floor_work << 2_u32]
+        );
+        assert_eq!(credited(floor.session_id()), vec![floor_work; 2]);
+        assert_eq!(
+            server
+                .shared
+                .ledger
+                .state
+                .lock()
+                .unwrap()
+                .pplns_shares
+                .len(),
+            5
+        );
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn a_share_outside_the_session_nonce_range_is_refused_before_it_is_checked() {
+        // One check at a time and no queue: a held permit fills the checker.
+        let (_root, server, pin) = vardiff_server("vardiff-range-before-check", |config| {
+            config.max_queued_share_verifications = 0;
+        });
+        let mut raised = client(server.local_addr(), pin, "raised");
+        let mut floor = client(server.local_addr(), pin, "floor");
+        let pool_job = current_job(&server.shared).unwrap();
+        let nonce = find_share_at(
+            &pool_job,
+            raised.current_nonce_origin(),
+            pool_job.share_target,
+        );
+        assert_eq!(
+            submit_for_code(&mut raised, pool_job.job_id, nonce),
+            "share_accepted"
+        );
+
+        // Give the session a job whose nonce range wraps past the largest
+        // nonce.
+        let origin = u64::MAX - 5;
+        let own = SessionJob {
+            job_id: random_nonce().unwrap(),
+            share_target: vardiff_target(pool_job.share_target, 1),
+            k: 1,
+            origin,
+        };
+        {
+            let mut state = server.shared.state.lock().unwrap();
+            state.session_jobs.insert(raised.session_id(), own);
+            let session = state.vardiff.get_mut(&raised.session_id()).unwrap();
+            session.k = 1;
+            session.in_range_run = POOL_VARDIFF_ELIGIBLE_RUN;
+        }
+        let own_job = pushed_job(&mut raised);
+        assert_eq!(
+            (own_job.job_id, own_job.share_target),
+            (own.job_id, own.share_target)
+        );
+        let last_in_range = POOL_SESSION_NONCE_RANGE - 7;
+
+        let permit = server
+            .shared
+            .share_verification
+            .acquire(&server.shared.stop)
+            .unwrap()
+            .unwrap();
+        // With the checker full, a share that reaches it is answered as busy.
+        // A share outside the session's range never reaches it, and neither
+        // does another session's share inside that range.
+        for nonce in [origin, u64::MAX, 0, last_in_range] {
+            assert_eq!(
+                submit_for_code(&mut raised, own.job_id, nonce),
+                "verifier_busy",
+                "{nonce}"
+            );
+            assert_eq!(
+                submit_for_code(&mut floor, pool_job.job_id, nonce),
+                "nonce_out_of_range",
+                "{nonce}"
+            );
+        }
+        // The busy answers are noted for the session they went to.
+        assert!(measured_session(&server, raised.session_id(), |s| s.window_busy));
+        assert_eq!(measured_session(&server, raised.session_id(), |s| s.k), 1);
+        for nonce in [origin - 1, last_in_range + 1] {
+            assert_eq!(
+                submit_for_code(&mut floor, pool_job.job_id, nonce),
+                "verifier_busy",
+                "{nonce}"
+            );
+        }
+        for nonce in [origin - 1, last_in_range + 1] {
+            assert_eq!(
+                submit_for_code(&mut raised, own.job_id, nonce),
+                "nonce_out_of_range",
+                "{nonce}"
+            );
+        }
+        drop(permit);
+
+        // The session returns to the minimum with the next block; its job
+        // for this block stays, and a share in its range is still accepted.
+        measured_session(&server, raised.session_id(), |session| {
+            assert_eq!(session.k, 0);
+            assert_eq!(session.in_range_run, 0);
+        });
+        assert_eq!(raised.current_job(), &own_job);
+        let wrapped = find_share_at(&pool_job, 0, own.share_target);
+        assert!(wrapped < last_in_range);
+        assert_eq!(
+            submit_for_code(&mut raised, own.job_id, wrapped),
+            "share_accepted"
+        );
+        assert_eq!(
+            pplns_share_work(&server, raised.session_id()),
+            vec![U512::from(2_u64), U512::from(4_u64)]
+        );
+        // None of the refused shares was remembered as submitted.
+        let active = Arc::clone(&server.shared.state.lock().unwrap().current);
+        assert_eq!(active.seen_nonces.lock().unwrap().len(), 2);
+
+        change_tip(&server);
+        let next = pushed_job(&mut raised);
+        assert_eq!(next, current_job(&server.shared).unwrap());
+        assert!(server.shared.state.lock().unwrap().session_jobs.is_empty());
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn a_session_is_closed_after_sixteen_shares_outside_its_nonce_range() {
+        let (_root, server, pin) = vardiff_server("vardiff-range-close", |_| {});
+        let mut raised = client(server.local_addr(), pin, "raised");
+        let mut floor = client(server.local_addr(), pin, "floor");
+        let own_job = raise_session(&server, &mut raised, 1);
+        let pool_job = pushed_job(&mut floor);
+        let origin = raised.current_nonce_origin();
+        let low = find_nonce(&pool_job, floor.current_nonce_origin(), |digest| {
+            digest > pool_job.share_target
+        });
+
+        // Low-difficulty shares and shares outside the range count together.
+        for nonce in 0..8 {
+            assert_eq!(
+                submit_for_code(&mut floor, pool_job.job_id, origin + nonce),
+                "nonce_out_of_range"
+            );
+        }
+        for _ in 0..7 {
+            assert_eq!(
+                submit_for_code(&mut floor, pool_job.job_id, low),
+                "low_difficulty_share"
+            );
+        }
+        let last = submit_share_past_rate_limit(&mut floor, pool_job.job_id, origin);
+        assert_eq!(last.code, "nonce_out_of_range");
+        assert!(!last.accepted && !last.block_accepted);
+        assert_eq!(last.session.rejected_shares, 16);
+        assert_session_closed_by_pool(&mut floor, pool_job.job_id, origin);
+
+        // The raised session is closed the same way.
+        for nonce in 1..=POOL_MAX_CONSECUTIVE_REJECTED_SHARES {
+            assert_eq!(
+                submit_for_code(
+                    &mut raised,
+                    own_job.job_id,
+                    origin.wrapping_sub(u64::from(nonce))
+                ),
+                "nonce_out_of_range"
+            );
+        }
+        assert_session_closed_by_pool(&mut raised, own_job.job_id, origin);
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn a_raised_session_is_credited_with_the_work_of_its_share_difficulty() {
+        let (_root, server, pin) = vardiff_server("vardiff-session-credit", |_| {});
+        let mut raised = client(server.local_addr(), pin, "raised");
+        let own_job = raise_session(&server, &mut raised, 2);
+        let pool_job = current_job(&server.shared).unwrap();
+        let (hard, easy) = (own_job.share_target, pool_job.share_target);
+        let origin = raised.current_nonce_origin();
+        let floor_work = target_work(easy).unwrap();
+        let session_id = raised.session_id();
+        let round = || server.shared.round_accepted_shares.load(Ordering::Acquire);
+        assert_eq!(round(), 1);
+
+        // A share at the minimum only is not a share of this session.
+        let easy_only = find_share_between(&pool_job, origin, easy, hard);
+        let result = submit_share_past_rate_limit(&mut raised, own_job.job_id, easy_only);
+        assert_eq!(result.code, "low_difficulty_share");
+        assert_eq!(result.session.accepted_shares, 1);
+        assert_eq!(round(), 1);
+
+        // A share at the session's target counts with four times the work.
+        let share = find_share_at(&pool_job, origin, hard);
+        let result = submit_share_past_rate_limit(&mut raised, own_job.job_id, share);
+        assert_eq!(result.code, "share_accepted");
+        assert_eq!(result.session.accepted_shares, 2);
+        assert_eq!(
+            pplns_share_work(&server, session_id),
+            vec![floor_work, floor_work << 2_u32]
+        );
+        assert_eq!(round(), 1 + 4);
+        measured_session(&server, session_id, |session| {
+            assert_eq!(session.window_shares, 2);
+            assert_eq!(session.window_work, 2.0 + 8.0);
+            assert_eq!(session.in_range_run, POOL_VARDIFF_ELIGIBLE_RUN + 1);
+        });
+
+        // A block found by the session is accepted, and the session is
+        // credited for it with the same work.
+        let block = find_nonce(&pool_job, origin, |digest| {
+            digest <= pool_job.challenge.target
+        });
+        let result = submit_share_past_rate_limit(&mut raised, own_job.job_id, block);
+        assert_eq!(result.code, "block_accepted");
+        assert!(result.accepted && result.block_accepted);
+        assert_eq!(
+            pplns_share_work(&server, session_id),
+            vec![floor_work, floor_work << 2_u32, floor_work << 2_u32]
+        );
+        {
+            let ledger = server.shared.ledger.state.lock().unwrap();
+            assert_eq!(ledger.pplns_blocks.len(), 1);
+            let block = ledger.pplns_blocks.values().next().unwrap();
+            assert_eq!(
+                decode_work(&block.share_work, "block share work").unwrap(),
+                floor_work << 2_u32
+            );
+        }
+        assert_eq!(round(), 0);
+        assert_eq!(
+            measured_session(&server, session_id, |session| session.window_shares),
+            3
+        );
+
+        // The next block's job, sent ahead of the share's answer, is again
+        // the session's own.
+        let next = raised.current_job().clone();
+        let pool_job = current_job(&server.shared).unwrap();
+        assert_eq!(next.challenge, pool_job.challenge);
+        assert_eq!(next.share_target, vardiff_target(pool_job.share_target, 2));
+        assert_ne!(next.job_id, own_job.job_id);
+        assert_ne!(next.job_id, pool_job.job_id);
+        assert_eq!(server.shared.state.lock().unwrap().session_jobs.len(), 1);
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn a_raised_session_keeps_its_job_and_nonce_range_for_the_block_when_it_reconnects() {
+        let (_root, server, pin) = vardiff_server("vardiff-reconnect", |_| {});
+        let mut raised = client(server.local_addr(), pin, "raised");
+        let mut floor = client(server.local_addr(), pin, "floor");
+        let session_id = raised.session_id();
+        let own_job = raise_session(&server, &mut raised, 2);
+        let pool_job = pushed_job(&mut floor);
+        let origin = raised.current_nonce_origin();
+        let first = find_share_at(&pool_job, origin, own_job.share_target);
+        assert_eq!(
+            submit_for_code(&mut raised, own_job.job_id, first),
+            "share_accepted"
+        );
+
+        // While the session is away no other session may use its range.
+        drop(raised);
+        wait_for_connections(&server, 1);
+        measured_session(&server, session_id, |session| {
+            assert!(!session.connected);
+            assert_eq!(session.k, 2);
+        });
+        let second = find_share_at(&pool_job, first + 1, own_job.share_target);
+        assert_eq!(
+            submit_for_code(&mut floor, pool_job.job_id, second),
+            "nonce_out_of_range"
+        );
+
+        // It comes back to the same job, target and measurement.
+        let mut raised = client(server.local_addr(), pin, "raised");
+        assert_eq!(raised.session_id(), session_id);
+        assert_eq!(raised.current_job(), &own_job);
+        assert_eq!(raised.current_nonce_origin(), origin);
+        measured_session(&server, session_id, |session| {
+            assert!(session.connected);
+            assert_eq!(session.k, 2);
+            assert_eq!(session.window_shares, 2);
+        });
+        assert_eq!(
+            submit_for_code(&mut raised, own_job.job_id, second),
+            "share_accepted"
+        );
+        assert_eq!(
+            submit_for_code(&mut raised, own_job.job_id, first),
+            "duplicate_share"
+        );
+
+        // A session that was away for longer than the share interval keeps
+        // its level and is measured anew.
+        drop(raised);
+        wait_for_connections(&server, 1);
+        measured_session(&server, session_id, |session| {
+            assert_eq!(session.window_shares, 3);
+            session.last_seen -= Duration::from_secs(VARDIFF_SECONDS + 1);
+        });
+        let mut raised = client(server.local_addr(), pin, "raised");
+        assert_eq!(raised.current_job(), &own_job);
+        measured_session(&server, session_id, |session| {
+            assert!(session.connected);
+            assert_eq!(session.k, 2);
+            assert_eq!(session.window_shares, 0);
+        });
+
+        // The ranges of a block end with it.
+        measured_session(&server, session_id, |session| session.k = 0);
+        change_tip(&server);
+        assert_eq!(
+            pushed_job(&mut raised),
+            current_job(&server.shared).unwrap()
+        );
+        let pool_job = pushed_job(&mut floor);
+        assert!(server.shared.state.lock().unwrap().session_jobs.is_empty());
+        let in_old_range = find_share_at(&pool_job, origin, pool_job.share_target);
+        assert_eq!(
+            submit_for_code(&mut floor, pool_job.job_id, in_old_range),
+            "share_accepted"
+        );
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn a_session_is_raised_only_after_sixteen_shares_in_its_own_nonce_range() {
+        let (_root, server, pin) = vardiff_server("vardiff-eligibility", |_| {});
+        let mut miner = client(server.local_addr(), pin, "worker-1");
+        let session_id = miner.session_id();
+        let run = || measured_session(&server, session_id, |session| session.in_range_run);
+        // Makes the session's shares those of the last 31 seconds, changes
+        // the tip and returns the session's job for the new block.
+        let next_block = |miner: &mut PoolClient| {
+            measured_session(&server, session_id, |session| {
+                session.window_started = Instant::now() - Duration::from_secs(31);
+            });
+            change_tip(&server);
+            pushed_job(miner)
+        };
+
+        let job = miner.current_job().clone();
+        let origin = miner.current_nonce_origin();
+        let mut nonce = origin;
+        for share in 1..=POOL_VARDIFF_ELIGIBLE_RUN {
+            nonce = find_share_at(&job, nonce, job.share_target);
+            assert_eq!(
+                submit_for_code(&mut miner, job.job_id, nonce),
+                "share_accepted"
+            );
+            assert_eq!(run(), share);
+            nonce += 1;
+        }
+        // A share outside the session's own range is accepted at the
+        // minimum, and the count of shares inside it starts again.
+        let outside = find_share_at(&job, origin.wrapping_sub(1 << 40), job.share_target);
+        assert!(!nonce_in_session_range(origin, outside));
+        assert_eq!(
+            submit_for_code(&mut miner, job.job_id, outside),
+            "share_accepted"
+        );
+        assert_eq!(run(), 0);
+        assert_eq!(
+            pplns_share_work(&server, session_id),
+            vec![U512::from(2_u64); 17]
+        );
+
+        // Seventeen shares in 31 seconds do not raise it now.
+        let job = next_block(&mut miner);
+        assert_eq!(job, current_job(&server.shared).unwrap());
+        assert_eq!(measured_session(&server, session_id, |s| s.k), 0);
+
+        // Nor do fifteen shares in its range of the new job.
+        let origin = miner.current_nonce_origin();
+        let mut nonce = origin;
+        for share in 1..POOL_VARDIFF_ELIGIBLE_RUN {
+            nonce = find_share_at(&job, nonce, job.share_target);
+            assert_eq!(
+                submit_for_code(&mut miner, job.job_id, nonce),
+                "share_accepted"
+            );
+            assert_eq!(run(), share);
+            nonce += 1;
+        }
+        let job = next_block(&mut miner);
+        assert_eq!(job, current_job(&server.shared).unwrap());
+        assert!(server.shared.state.lock().unwrap().session_jobs.is_empty());
+
+        // The sixteenth does, with the next block.
+        let nonce = find_share_at(&job, miner.current_nonce_origin(), job.share_target);
+        assert_eq!(
+            submit_for_code(&mut miner, job.job_id, nonce),
+            "share_accepted"
+        );
+        assert_eq!(run(), POOL_VARDIFF_ELIGIBLE_RUN);
+        let raised = next_block(&mut miner);
+        let pool_job = current_job(&server.shared).unwrap();
+        assert_eq!(
+            raised.share_target,
+            vardiff_target(pool_job.share_target, 2)
+        );
+        assert_ne!(raised.job_id, pool_job.job_id);
+
+        // A share outside its range returns the session to the minimum with
+        // the block after.
+        let origin = miner.current_nonce_origin();
+        assert_eq!(
+            submit_for_code(&mut miner, raised.job_id, origin.wrapping_sub(1)),
+            "nonce_out_of_range"
+        );
+        assert_eq!(run(), 0);
+        assert_eq!(measured_session(&server, session_id, |s| s.k), 0);
+        assert_eq!(miner.current_job(), &raised);
+        let nonce = find_share_at(&pool_job, origin, raised.share_target);
+        assert_eq!(
+            submit_for_code(&mut miner, raised.job_id, nonce),
+            "share_accepted"
+        );
+        assert_eq!(
+            pplns_share_work(&server, session_id).last(),
+            Some(&U512::from(8_u64))
+        );
+        change_tip(&server);
+        assert_eq!(pushed_job(&mut miner), current_job(&server.shared).unwrap());
+        assert!(server.shared.state.lock().unwrap().session_jobs.is_empty());
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn a_nonce_is_accepted_once_in_a_block_whichever_job_it_is_submitted_for() {
+        let (_root, server, pin) = vardiff_server("vardiff-duplicate-across-jobs", |_| {});
+        let mut first = client(server.local_addr(), pin, "worker-1");
+        let mut second = client(server.local_addr(), pin, "worker-2");
+        let pool_job = current_job(&server.shared).unwrap();
+        let hard = vardiff_target(pool_job.share_target, 1);
+        let nonce = find_share_at(&pool_job, first.current_nonce_origin(), hard);
+        assert_eq!(
+            submit_for_code(&mut first, pool_job.job_id, nonce),
+            "share_accepted"
+        );
+
+        // A job of the same block whose nonce range holds that nonce.
+        let own = SessionJob {
+            job_id: random_nonce().unwrap(),
+            share_target: hard,
+            k: 1,
+            origin: nonce - 3,
+        };
+        server
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .session_jobs
+            .insert(second.session_id(), own);
+        assert_eq!(pushed_job(&mut second).job_id, own.job_id);
+        let result = submit_share_past_rate_limit(&mut second, own.job_id, nonce);
+        assert_eq!(result.code, "duplicate_share");
+        assert!(!result.accepted);
+        assert_eq!(
+            server
+                .shared
+                .ledger
+                .state
+                .lock()
+                .unwrap()
+                .pplns_shares
+                .len(),
+            1
+        );
+        assert_eq!(
+            pplns_share_work(&server, first.session_id()),
+            vec![U512::from(2_u64)]
+        );
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn a_raised_sessions_share_is_checked_with_the_pool_target() {
+        // Answers every check with a digest that exactly meets the target the
+        // check was asked about, and counts the checks.
+        let verifier = Arc::new(HeldShareVerifier {
+            hold: AtomicBool::new(false),
+            started: AtomicUsize::new(0),
+        });
+        let (_root, server, pin) = vardiff_server("vardiff-batched-check", |config| {
+            config.production_v4_share_verifier = Some(Arc::clone(&verifier) as _);
+            config.share_batch_size = 2;
+            config.share_batch_wait = Duration::from_millis(10);
+        });
+        let checks = || verifier.started.load(Ordering::Acquire);
+        let mut raised = client(server.local_addr(), pin, "raised");
+        let mut floor = client(server.local_addr(), pin, "floor");
+        let pool_job = current_job(&server.shared).unwrap();
+        let origin = 1_000_u64;
+        let own = SessionJob {
+            job_id: random_nonce().unwrap(),
+            share_target: vardiff_target(pool_job.share_target, 1),
+            k: 1,
+            origin,
+        };
+        server
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .session_jobs
+            .insert(raised.session_id(), own);
+        assert_eq!(pushed_job(&mut raised).job_id, own.job_id);
+
+        // Shares outside a session's range are refused without a check.
+        assert_eq!(
+            submit_for_code(&mut floor, pool_job.job_id, origin),
+            "nonce_out_of_range"
+        );
+        assert_eq!(
+            submit_for_code(&mut raised, own.job_id, origin - 1),
+            "nonce_out_of_range"
+        );
+        assert_eq!(checks(), 0);
+
+        // The raised session's share is checked with the pool's target, as
+        // every share is. A digest that only just meets that target is a
+        // share for the other session and not for the raised one.
+        assert_eq!(
+            submit_for_code(&mut raised, own.job_id, origin),
+            "low_difficulty_share"
+        );
+        assert_eq!(checks(), 1);
+        assert_eq!(
+            submit_for_code(
+                &mut floor,
+                pool_job.job_id,
+                origin + POOL_SESSION_NONCE_RANGE
+            ),
+            "share_accepted"
+        );
+        assert_eq!(checks(), 2);
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn session_jobs_of_a_block_have_separate_nonce_ranges() {
+        let (_root, server, pin) = vardiff_server("vardiff-separate-ranges", |_| {});
+        let mut miners = ["worker-1", "worker-2", "worker-3"]
+            .map(|worker| client(server.local_addr(), pin, worker));
+        let job = current_job(&server.shared).unwrap();
+        for (miner, k) in miners.iter_mut().zip([1, 2, 2]) {
+            let nonce = find_share_at(&job, miner.current_nonce_origin(), job.share_target);
+            assert_eq!(submit_for_code(miner, job.job_id, nonce), "share_accepted");
+            measured_session(&server, miner.session_id(), |session| {
+                session.k = k;
+                session.in_range_run = POOL_VARDIFF_ELIGIBLE_RUN;
+            });
+        }
+        change_tip(&server);
+        let pool_job = current_job(&server.shared).unwrap();
+        let jobs = miners.each_mut().map(pushed_job);
+        for (index, (miner, job)) in miners.iter().zip(&jobs).enumerate() {
+            let own = session_job_of(&server, miner.session_id()).unwrap();
+            assert_eq!(own.job_id, job.job_id);
+            assert_eq!(
+                own.origin,
+                pool_nonce_origin(job.job_id, miner.session_id())
+            );
+            assert_eq!(
+                job.share_target,
+                vardiff_target(pool_job.share_target, own.k)
+            );
+            for (other_miner, other_job) in miners.iter().zip(&jobs).skip(index + 1) {
+                let other = session_job_of(&server, other_miner.session_id()).unwrap();
+                assert_ne!(job.job_id, other_job.job_id);
+                assert!(!nonce_in_session_range(own.origin, other.origin));
+                assert!(!nonce_in_session_range(other.origin, own.origin));
+            }
+        }
+        server.stop().unwrap();
     }
 
     fn batch_result(nonce: u64) -> Result<ProductionV4PoolShareEvaluation, PoolError> {

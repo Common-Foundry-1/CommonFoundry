@@ -16,6 +16,7 @@ UTC, with no premine.
 - **Wallet and node guide:** [packaging/mainnet/USER-GUIDE.md](packaging/mainnet/USER-GUIDE.md).
 - **Pools:** [docs/production-v4-pool.md](docs/production-v4-pool.md) and
   [POOL-SERVICE-SETUP.md](packaging/mainnet/linux/POOL-SERVICE-SETUP.md).
+- **Pool protocol for miner and pool developers:** [docs/mainnet-pool-protocol.md](docs/mainnet-pool-protocol.md).
 - **Exchanges:** the [integration kit](https://github.com/Common-Foundry-1/CommonFoundry/tree/v1.0.16/exchange-kit).
 - **Consensus specification:** [docs/consensus/production-v4-core-spec-v1.md](docs/consensus/production-v4-core-spec-v1.md).
 

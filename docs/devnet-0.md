@@ -10,6 +10,11 @@ compact on the wire, but every validator recomputes all four tiny-model layers.
 This is not a succinct or production proof, and the production v2 profile
 remains disabled.
 
+This page covers the private Devnet-0 harness only. Mainnet runs the
+ProductionV4 profile; its pool protocol, including the address-only hello that
+mainnet pools accept, is specified in
+[mainnet-pool-protocol.md](mainnet-pool-protocol.md).
+
 ## Consensus identity and data directories
 
 Every peer handshake binds the full network ID and immutable consensus
@@ -246,6 +251,11 @@ That one static link pulls pool blocks into the wallet and offers wallet blocks
 back to the pool node; a reciprocal entry is not required.
 
 ### Pool protocol and accounting boundary
+
+This section describes the Devnet-0 reference pool. The message format is the
+same on mainnet, but mainnet pools can also accept a hello without a payout
+signature. See [mainnet-pool-protocol.md](mainnet-pool-protocol.md) for the
+complete wire format and test vectors.
 
 The transport is TLS 1.3 with 4-byte big-endian length-prefixed, bounded JSON
 messages. The wallet authenticates the server by SHA-256 hashing the exact

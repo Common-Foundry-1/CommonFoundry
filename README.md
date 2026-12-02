@@ -13,6 +13,7 @@ UTC, with no premine.
 - **Downloads:** [releases](https://github.com/JustAResearcher/CommonFoundry-Binaries/releases).
   Verify each download against `SHA256SUMS.txt` and its signature.
 - **Explorer:** [explorer.commonfoundry.ai](https://explorer.commonfoundry.ai).
+- **Public API for calculators and listing sites:** [docs/public-api.md](docs/public-api.md).
 - **Wallet and node guide:** [packaging/mainnet/USER-GUIDE.md](packaging/mainnet/USER-GUIDE.md).
 - **Pools:** [docs/production-v4-pool.md](docs/production-v4-pool.md) and
   [POOL-SERVICE-SETUP.md](packaging/mainnet/linux/POOL-SERVICE-SETUP.md).

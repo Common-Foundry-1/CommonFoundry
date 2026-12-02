@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import worker, { formatCmfd, FUND_ADDRESSES, isExplorerApiPath, mintedAtoms, parseRichList, SECURITY_HEADERS } from "./index";
+import worker, { blockReward, formatCmfd, FUND_ADDRESSES, isExplorerApiPath, mintedAtoms, parseRichList, SECURITY_HEADERS } from "./index";
 import { MAINNET_NETWORK_ID, NETWORK_HEADER } from "../shared/network";
 
 function environment(overrides: Partial<Env> = {}): Env {
@@ -421,6 +421,85 @@ describe("rich list", () => {
     const rc = await worker.fetch(new Request("https://explorer.test/api/richlist"), environment({ EXPLORER_NETWORK: "rc", EXPLORER_EXPECTED_NETWORK_ID: "" }));
     expect(rc.status).toBe(404);
     expect((await worker.fetch(new Request("https://explorer.test/api/richlist", { method: "POST" }), environment())).status).toBe(405);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+});
+
+describe("mining figures", () => {
+  const snapshot = {
+    accepted_height: 85674,
+    tip: "0d7af03de7fbf503efc7730f7d4db4d466b9a70355d30b563c2af680023be3c6",
+    expected_target: "0000d3d7e4e90443a789b08fad20f8378e66b294c0f5a5fa961f209eb5af78a8",
+    proof_of_work: "ForgeMatrix-v4 transparent BaseFold",
+    latest_blocks: [{ height: 85674, timestamp: 1796188754 }, { height: 85673, timestamp: 1796188731 }],
+  };
+
+  it("serves the next block's difficulty, implied network rate and reward", async () => {
+    const upstream = origin(snapshot); vi.stubGlobal("fetch", upstream);
+    const response = await worker.fetch(new Request("https://explorer.test/api/mining"), environment());
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=30");
+    const { definition, ...figures } = await response.json() as Record<string, unknown>;
+    expect(figures).toEqual({
+      network: "mainnet",
+      height: 85674,
+      tip: snapshot.tip,
+      last_block_time: 1796188754,
+      algorithm: "ForgeMatrix-v4 transparent BaseFold",
+      target: snapshot.expected_target,
+      difficulty: 79196,
+      network_hashrate: 79196 / 60,
+      hashrate_unit: "FW/s",
+      block_time_seconds: 60,
+      next_block_height: 85675,
+      block_reward: "483.69977168",
+      block_reward_atoms: "48369977168",
+      miner_reward: "338.58984018",
+      miner_reward_atoms: "33858984018",
+    });
+    expect(definition).toContain("floor(2^256 / (target + 1))");
+    // Only the snapshot is read.
+    expect(upstream.mock.calls.map(([url]) => String(url))).toEqual(["https://mainnet-explorer-origin.commonfoundry.ai/v1/explorer"]);
+  });
+
+  it("follows the plan's emission schedule and fund shares", () => {
+    const plan = JSON.parse(readFileSync(new URL("../../../packaging/mainnet/MAINNET-PLAN.json", import.meta.url), "utf8"));
+    const policy = plan.payload.rules.monetary_policy;
+    expect(plan.payload.rules.consensus.target_spacing_seconds).toBe(60);
+    const tailHeight = BigInt(policy.tail_height);
+    const emissionBlocks = tailHeight - 1n;
+    for (const height of [1n, 2n, 85_674n, 1_000_003n, emissionBlocks, tailHeight, tailHeight + 9n]) {
+      const tail = height >= tailHeight;
+      const subsidy = tail ? BigInt(policy.tail_subsidy_atoms)
+        : BigInt(policy.initial_subsidy_atoms) * (emissionBlocks - (height - 1n)) / emissionBlocks;
+      const funds = tail ? 0n
+        : subsidy * BigInt(policy.steward_percent) / 100n + subsidy * BigInt(policy.community_percent) / 100n;
+      expect(blockReward(height)).toEqual({ subsidy, miner: subsidy - funds });
+    }
+    // Mainnet block 85,674 created exactly this coinbase.
+    expect(blockReward(85_674n)).toEqual({ subsidy: 48_369_996_194n, miner: 33_858_997_337n });
+    expect(blockReward(emissionBlocks)).toEqual({ subsidy: 19_025n, miner: 13_318n });
+    expect(blockReward(tailHeight)).toEqual({ subsidy: 500_000_000n, miner: 500_000_000n });
+  });
+
+  it("leaves out the last block time when the newest block is not the tip", async () => {
+    vi.stubGlobal("fetch", origin({ ...snapshot, latest_blocks: [{ height: 85673, timestamp: 1796188731 }] }));
+    const response = await worker.fetch(new Request("https://explorer.test/api/mining"), environment());
+    expect((await response.json() as Record<string, unknown>).last_block_time).toBeNull();
+  });
+
+  it("answers 503 without a usable target, and only on mainnet", async () => {
+    for (const expected_target of [undefined, "0".repeat(64), "zz".repeat(32), "abcd"]) {
+      vi.stubGlobal("fetch", origin({ ...snapshot, expected_target }));
+      const response = await worker.fetch(new Request("https://explorer.test/api/mining"), environment());
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ error: "mining_unavailable" });
+    }
+    const upstream = vi.fn(); vi.stubGlobal("fetch", upstream);
+    const rc = await worker.fetch(new Request("https://explorer.test/api/mining"), environment({ EXPLORER_NETWORK: "rc" }));
+    expect(rc.status).toBe(404);
+    expect((await worker.fetch(new Request("https://explorer.test/api/mining", { method: "POST" }), environment())).status).toBe(405);
     expect(upstream).not.toHaveBeenCalled();
   });
 });

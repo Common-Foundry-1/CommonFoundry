@@ -6,6 +6,7 @@ const SUPPLY_PATH = "/api/supply";
 const SUPPLY_TOTAL_PATH = "/api/supply/total";
 const SUPPLY_CIRCULATING_PATH = "/api/supply/circulating";
 const PRICE_PATH = "/api/price";
+const MINING_PATH = "/api/mining";
 const PRICE_FEED_URL = "https://tidoex.com/api/v2/markets?market_id=CMFD_USDT";
 const RICHLIST_PATH = "/api/richlist";
 // Published by the rich-list job beside the hosted exchange RPC; checked against the node's
@@ -168,6 +169,19 @@ export function mintedAtoms(height: bigint): bigint {
   return decliningSum + (height > emissionBlocks ? (height - emissionBlocks) * TAIL_SUBSIDY_ATOMS : 0n);
 }
 
+// Consensus TARGET_SPACING_SECONDS and the fund shares of each pre-tail block; tests pin these to the plan too.
+const TARGET_SPACING_SECONDS = 60;
+const STEWARD_PERCENT = 25n;
+const COMMUNITY_PERCENT = 5n;
+
+/** The subsidy block `height` creates and the part its miner receives, as in consensus `allocation`. */
+export function blockReward(height: bigint): { subsidy: bigint; miner: bigint } {
+  if (height >= TAIL_HEIGHT) return { subsidy: TAIL_SUBSIDY_ATOMS, miner: TAIL_SUBSIDY_ATOMS };
+  const emissionBlocks = TAIL_HEIGHT - 1n;
+  const subsidy = INITIAL_SUBSIDY_ATOMS * (emissionBlocks - (height - 1n)) / emissionBlocks;
+  return { subsidy, miner: subsidy - subsidy * STEWARD_PERCENT / 100n - subsidy * COMMUNITY_PERCENT / 100n };
+}
+
 // Mainnet reward destinations (25% and 5% of every block); tests pin these to packaging/mainnet/MAINNET-PLAN.json.
 export const FUND_ADDRESSES = [
   { label: "steward", address: "5321229f3d3e3fccb900f95c7baee2b27a929afe70f95a0bde0394dba79c9684" },
@@ -247,6 +261,48 @@ async function supplyResponse(request: Request, env: Env, pathname: string): Pro
       definition: "Total supply is the value of every unspent output: all CMFD minted so far minus burned fees. Circulating supply is the total supply minus the current balances of the steward and community fund addresses, which receive 25% and 5% of every block reward; both are listed in excluded_from_circulating. Emission ends in a permanent tail, so there is no maximum supply. Burned fees are every transaction fee destroyed so far: the CMFD the emission schedule has minted minus the total supply.",
     }, { headers });
   }
+}
+
+/**
+ * Mining figures for calculators and listing sites, from the node's checked
+ * explorer snapshot: the next block's difficulty and reward, and the network
+ * rate that difficulty implies.
+ */
+async function miningResponse(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "GET") {
+    return Response.json({ error: "method_not_allowed" }, { status: 405, headers: { Allow: "GET" } });
+  }
+  if (env.EXPLORER_NETWORK !== "mainnet") return Response.json({ error: "not_found" }, { status: 404 });
+  const fields = await explorerView(SNAPSHOT_PATH, request, env);
+  if (fields instanceof Response) return fields;
+  const { accepted_height: height, tip, expected_target: target } = fields;
+  if (!Number.isSafeInteger(height) || (height as number) < 0 || typeof tip !== "string" || !/^[0-9a-f]{64}$/.test(tip)
+      || typeof target !== "string" || !/^[0-9a-f]{64}$/.test(target) || /^0+$/.test(target)) {
+    return Response.json({ error: "mining_unavailable" }, { status: 503, headers: { "Cache-Control": "no-store" } });
+  }
+  const latest: Record<string, unknown> = (Array.isArray(fields.latest_blocks) ? fields.latest_blocks[0] : null) ?? {};
+  // Consensus `block_work`: the nonce evaluations a block at this target takes on average.
+  const difficulty = Number((1n << 256n) / (BigInt(`0x${target}`) + 1n));
+  const nextHeight = (height as number) + 1;
+  const reward = blockReward(BigInt(nextHeight));
+  return Response.json({
+    network: env.EXPLORER_NETWORK,
+    height,
+    tip,
+    last_block_time: latest.height === height && Number.isSafeInteger(latest.timestamp) ? latest.timestamp : null,
+    algorithm: typeof fields.proof_of_work === "string" ? fields.proof_of_work : null,
+    target,
+    difficulty,
+    network_hashrate: difficulty / TARGET_SPACING_SECONDS,
+    hashrate_unit: "FW/s",
+    block_time_seconds: TARGET_SPACING_SECONDS,
+    next_block_height: nextHeight,
+    block_reward: formatCmfd(reward.subsidy.toString()),
+    block_reward_atoms: reward.subsidy.toString(),
+    miner_reward: formatCmfd(reward.miner.toString()),
+    miner_reward_atoms: reward.miner.toString(),
+    definition: "All figures are for the next block. One Forge Work (FW) is one complete nonce evaluation. Difficulty is the number of FW a block takes on average at the next block's target: floor(2^256 / (target + 1)). Network hashrate is that difficulty divided by the 60-second target block time, in FW per second; it is the rate the current difficulty implies, not a measurement of recent blocks. Block reward is the whole subsidy the block creates. Miner reward is the part paid to the block's miner: the steward and community funds receive 25% and 5% of each block until the tail emission begins. Transaction fees are burned and add nothing to either figure.",
+  }, { headers: { "Cache-Control": "public, max-age=30", "Access-Control-Allow-Origin": "*" } });
 }
 
 /** The last CMFD/USDT trade on TidoEx, the only market so far. */
@@ -382,9 +438,11 @@ export default {
         ? await supplyResponse(request, env, url.pathname)
         : url.pathname === PRICE_PATH
           ? await priceResponse(request, env)
-          : url.pathname === RICHLIST_PATH
-            ? await richListResponse(request, env)
-            : await fetchAsset(request, env);
+          : url.pathname === MINING_PATH
+            ? await miningResponse(request, env)
+            : url.pathname === RICHLIST_PATH
+              ? await richListResponse(request, env)
+              : await fetchAsset(request, env);
     return withSecurityHeaders(response);
   },
 } satisfies ExportedHandler<Env>;

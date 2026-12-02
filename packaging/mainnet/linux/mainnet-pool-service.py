@@ -61,8 +61,15 @@ CONFIG_FIELDS = {"schema", "public_numeric_ip", "private_bind_ip", "mainnet_seed
 # Optional: largest pool ledger snapshot in bytes, as `--pool-ledger-max-bytes`
 # (node default 64 MiB; large pools outgrow it).
 # Optional: shares replayed together in one GPU batch, as `--pool-share-batch-size`
-# (node default 1 = no batching), and the longest a share waits for its batch,
-# as `--pool-share-batch-wait-ms` (node default 100).
+# (left out: 8, or 64 with serial_gpu; 1 = one at a time), and the longest a share
+# waits for its batch, as `--pool-share-batch-wait-ms` (left out: 10). Neither is
+# filled in when ARIA_POOL_CPU_SHARES moves the share checks to the CPU, or the
+# wait when share_batch_size is 1. Always: up to 64 more shares may wait for a
+# check, as `--pool-max-queued-share-verifications`.
+# Optional: `vardiff_share_seconds` (5 to 300): the pool sets each connection's
+# share difficulty itself, aiming at one share in that many seconds, as
+# `--pool-vardiff-share-seconds`. Left out, every connection mines at the one
+# share difficulty of share_leading_zero_bits.
 # Optional: GPU UUIDs that each run one replay (share check) worker, as
 # `--production-v4-pool-replay-gpu`; left out, one replay worker uses gpu_uuid.
 # Optional: `proof_resident_banks` (true/false): keep the three encoded model banks on
@@ -83,7 +90,8 @@ CONFIG_FIELDS = {"schema", "public_numeric_ip", "private_bind_ip", "mainnet_seed
 # null, and the declaration is bound into the deployment marker. true or left out
 # requires real hashes of the old RC files.
 OPTIONAL_FIELDS = {"mainnet_relays", "prune_keep_blocks", "pool_ledger_max_bytes",
-                   "share_batch_size", "share_batch_wait_ms", "replay_gpus",
+                   "share_batch_size", "share_batch_wait_ms", "vardiff_share_seconds",
+                   "replay_gpus",
                    "max_connections", "max_connections_per_source", "proof_gpu",
                    "proof_resident_banks",
                    "bonus_rate_bps", "bonus_sponsor", "bonus_scan_from_height",
@@ -93,6 +101,8 @@ MIN_POOL_LEDGER_MAX_BYTES = 1024 * 1024
 MAX_POOL_LEDGER_MAX_BYTES = 1024 * 1024 * 1024
 MAX_SHARE_BATCH_SIZE = 64
 MAX_SHARE_BATCH_WAIT_MS = 1000
+MIN_VARDIFF_SHARE_SECONDS = 5
+MAX_VARDIFF_SHARE_SECONDS = 300
 MAX_POOL_CONNECTIONS = 4096
 MAX_POOL_CONNECTIONS_PER_SOURCE = 256
 MAX_POOL_BONUS_RATE_BPS = 10_000
@@ -262,6 +272,11 @@ def validate_config(config: dict) -> dict:
                            ("max_connections_per_source", MAX_POOL_CONNECTIONS_PER_SOURCE)):
         if field in config and (type(config[field]) is not int or not 1 <= config[field] <= maximum):
             raise PreflightError(f"{field} must be an integer from 1 to {maximum}")
+    if "vardiff_share_seconds" in config and (
+            type(config["vardiff_share_seconds"]) is not int
+            or not MIN_VARDIFF_SHARE_SECONDS <= config["vardiff_share_seconds"] <= MAX_VARDIFF_SHARE_SECONDS):
+        raise PreflightError(f"vardiff_share_seconds must be an integer from {MIN_VARDIFF_SHARE_SECONDS} "
+                             f"to {MAX_VARDIFF_SHARE_SECONDS}")
     if "proof_resident_banks" in config and type(config["proof_resident_banks"]) is not bool:
         raise PreflightError("proof_resident_banks must be true or false")
     if "proof_gpu" in config and (not isinstance(config["proof_gpu"], str)
@@ -510,6 +525,11 @@ def build_command(root: Path, state: Path, credential_base: Path, config: dict) 
     def socket(address: str, port: int) -> str:
         return f"[{address}]:{port}" if ":" in address else f"{address}:{port}"
     pin = config["expected_tls_certificate_sha256"]
+    batching = dict(config)
+    if "ARIA_POOL_CPU_SHARES" not in os.environ:
+        batching.setdefault("share_batch_size", 64 if config.get("serial_gpu") is True else 8)
+        if batching["share_batch_size"] > 1:
+            batching.setdefault("share_batch_wait_ms", 10)
     return [
         str(root / "cmfd-node"), "--data-dir", str(state / "data"),
         "--wallet-passphrase-file", str(credential_base / "wallet-passphrase"),
@@ -538,10 +558,13 @@ def build_command(root: Path, state: Path, credential_base: Path, config: dict) 
         *(("--prune-keep-blocks", str(config["prune_keep_blocks"])) if "prune_keep_blocks" in config else ()),
         *(("--pool-ledger-max-bytes", str(config["pool_ledger_max_bytes"]))
           if "pool_ledger_max_bytes" in config else ()),
-        *(("--pool-share-batch-size", str(config["share_batch_size"]))
-          if "share_batch_size" in config else ()),
-        *(("--pool-share-batch-wait-ms", str(config["share_batch_wait_ms"]))
-          if "share_batch_wait_ms" in config else ()),
+        *(("--pool-share-batch-size", str(batching["share_batch_size"]))
+          if "share_batch_size" in batching else ()),
+        *(("--pool-share-batch-wait-ms", str(batching["share_batch_wait_ms"]))
+          if "share_batch_wait_ms" in batching else ()),
+        "--pool-max-queued-share-verifications", "64",
+        *(("--pool-vardiff-share-seconds", str(config["vardiff_share_seconds"]))
+          if "vardiff_share_seconds" in config else ()),
         *(argument for gpu in config.get("replay_gpus", ())
           for argument in ("--production-v4-pool-replay-gpu", gpu)),
         *(("--production-v4-pool-serial-gpu",) if config.get("serial_gpu") is True else ()),

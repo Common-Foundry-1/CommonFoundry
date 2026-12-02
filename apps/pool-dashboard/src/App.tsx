@@ -259,6 +259,7 @@ export function App() {
     0,
   );
   const bonusRateBps = typeof pool.bonus_rate_bps === "number" && pool.bonus_rate_bps > 0 ? pool.bonus_rate_bps : null;
+  const vardiffShareSeconds = typeof pool.vardiff_share_seconds === "number" && pool.vardiff_share_seconds > 0 ? pool.vardiff_share_seconds : null;
   const showBonus = bonusRateBps !== null || ledger.blocks.some((block) => (block.bonus_atoms ?? 0) > 0);
   const pin = document.certificate_sha256;
   const addressPrefix = hrpForNetwork(pool.network_short_name);
@@ -306,7 +307,7 @@ export function App() {
             </span>
             <span>Height {formatCount(pool.accepted_height)}</span>
             <span title={pool.current_job_id}>Job {shortHex(pool.current_job_id, 8, 6)}</span>
-            <span title={`Share target ${pool.share_target} · every worker mines at this fixed difficulty`}>Share difficulty {leadingZeroBits(pool.share_target)} bits</span>
+            <span title={`Share target ${pool.share_target} · ${vardiffShareSeconds === null ? "every worker mines at this fixed difficulty" : `minimum share difficulty; set per connection automatically, about one share every ${vardiffShareSeconds} s`}`}>Share difficulty {leadingZeroBits(pool.share_target)} bits</span>
           </div>
         </section>
 
@@ -369,6 +370,7 @@ export function App() {
                       <SortableHead label="Work rate" sortKey="reported_work_rate_fw_per_second" active={workerSort} ascending={sortAscending} onSort={selectSort} numeric />
                       <SortableHead label="Average" sortKey="reported_average_work_rate_fw_per_second" active={workerSort} ascending={sortAscending} onSort={selectSort} numeric />
                       <SortableHead label="Accepted" sortKey="accepted_shares" active={workerSort} ascending={sortAscending} onSort={selectSort} numeric />
+                      {vardiffShareSeconds !== null ? <th className="numeric">Share work</th> : null}
                       <SortableHead label="Stale" sortKey="stale_shares" active={workerSort} ascending={sortAscending} onSort={selectSort} numeric />
                       <SortableHead label="Rejected" sortKey="rejected_shares" active={workerSort} ascending={sortAscending} onSort={selectSort} numeric />
                       <SortableHead label="Low diff" sortKey="low_difficulty_shares" active={workerSort} ascending={sortAscending} onSort={selectSort} numeric />
@@ -380,7 +382,7 @@ export function App() {
                   </thead>
                   <tbody>
                     {workers.map((worker) => (
-                      <WorkerRow key={`${worker.payout}:${worker.worker}`} worker={worker} />
+                      <WorkerRow key={`${worker.payout}:${worker.worker}`} worker={worker} showShareDifficulty={vardiffShareSeconds !== null} />
                     ))}
                   </tbody>
                 </table>
@@ -610,7 +612,7 @@ function SortableHead({ label, sortKey, active, ascending, onSort, numeric = fal
   );
 }
 
-function WorkerRow({ worker }: { worker: PoolWorker }) {
+function WorkerRow({ worker, showShareDifficulty }: { worker: PoolWorker; showShareDifficulty: boolean }) {
   return (
     <tr>
       <td><span className="worker-name"><Cpu size={15} aria-hidden="true" />{worker.worker}</span><code title={worker.payout}>{shortHex(worker.payout, 8, 6)}</code></td>
@@ -618,6 +620,7 @@ function WorkerRow({ worker }: { worker: PoolWorker }) {
       <td className="numeric strong-cell" title="Current miner-reported Forge Work rate">{formatWorkRate(worker.reported_work_rate_fw_per_second)}</td>
       <td className="numeric" title="Average miner-reported Forge Work rate">{formatWorkRate(worker.reported_average_work_rate_fw_per_second)}</td>
       <td className="numeric strong-cell">{formatCount(worker.accepted_shares)}</td>
+      {showShareDifficulty ? <td className="numeric" title="Work of one share at this worker's current share difficulty, the highest among its connections">{worker.share_difficulty ? formatCount(worker.share_difficulty) : "—"}</td> : null}
       <td className="numeric">{formatCount(worker.stale_shares)}</td>
       <td className="numeric" title={`${formatCount(worker.stale_shares)} stale · ${formatCount(worker.low_difficulty_shares)} low difficulty · ${formatCount(worker.duplicate_shares)} duplicate · ${formatCount(worker.invalid_proof_shares)} invalid proof (reasons counted since pool start)`}>{formatCount(worker.rejected_shares)}</td>
       <td className="numeric" title="Shares below the pool share target since pool start">{formatCount(worker.low_difficulty_shares)}</td>

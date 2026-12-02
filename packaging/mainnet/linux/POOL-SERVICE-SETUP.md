@@ -160,10 +160,27 @@ approved pool GPU still has a compute process. It never stops that process.
    newest blocks and drops the proofs of older ones, keeping their
    transactions (see `docs/proof-pruning.md`). `720` keeps about 12 hours.
    Leave it out to keep every proof. The optional `share_batch_size` (1 to
-   `64`) lets the pool check that many shares in one GPU replay instead of one
-   at a time, and `share_batch_wait_ms` (1 to `1000`, default `100`) caps how
-   long a share waits for its batch. Leave both out to keep one-at-a-time
-   checks; measure before turning batching on (see `docs/devnet-0.md`).
+   `64`) sets how many shares the pool checks in one GPU replay, and
+   `share_batch_wait_ms` (1 to `1000`) caps how long a share waits for its
+   batch to fill. Left out, the pool checks 8 shares per replay (64 with
+   `serial_gpu`) and a share waits at most 10 ms for its batch to fill; these
+   launcher defaults differ from the node defaults described in
+   `docs/devnet-0.md`. Set `share_batch_size` to `1` to keep one-at-a-time
+   checks. On a replay GPU older than the RTX 30 series, or when the replay
+   worker logs `fused_config=-1`, set `share_batch_size` to `1` or `2`
+   (larger batches are slower there). A pool that checks shares on the CPU
+   (the service environment variable `ARIA_POOL_CPU_SHARES`) gets neither
+   default. Up to 64 more shares may wait for a check before the pool answers
+   `verifier_busy`. The dashboard's "verifying / queued" counters count
+   one-at-a-time checks only and stay at 0 while shares are checked in
+   batches.
+   The optional `vardiff_share_seconds` (`5` to `300`; `30` is recommended)
+   lets the pool set each connection's share difficulty itself, aiming at one
+   share in that many seconds; `share_leading_zero_bits` is then the minimum
+   share difficulty. Keep `pplns_window_shares` at `0` with it. Leave it out
+   to keep one share difficulty for every connection. A launcher from release
+   1.0.24 or earlier refuses a `pool.json` that has this key (see "Share
+   difficulty per connection" in `docs/production-v4-pool.md`).
    The optional `replay_gpus` list (1 to 16 distinct GPU UUIDs, which may
    include `gpu_uuid`) runs one replay worker per listed GPU so shares are
    checked on all of them; every listed GPU must be present and idle at

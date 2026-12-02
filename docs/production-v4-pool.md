@@ -279,6 +279,78 @@ The operator fee remains in the pool wallet as operator revenue. It is separate
 from `PayoutFeeAtoms` / `CMFD_POOL_PAYOUT_FEE_ATOMS`, which is the network fee
 burned by each miner payout transaction.
 
+## Share difficulty per connection
+
+By default every connection mines at the one share difficulty of
+`--share-leading-zero-bits`. `--pool-vardiff-share-seconds S` lets the pool
+set each connection's share difficulty itself, so that a connection has about
+one share accepted every `S` seconds. `S` is `5` to `300`, and `30` is
+recommended; `0`, the default, is off. The Linux mainnet service launcher
+reads the value from the optional `vardiff_share_seconds` in `pool.json`. The
+setting is meant for ProductionV4 pools with a real minimum share target; do
+not combine it with `--share-leading-zero-bits 0` (`share_leading_zero_bits`
+`0`).
+
+With the setting, `--share-leading-zero-bits` is the minimum share
+difficulty. A connection starts at the minimum. A worker that reconnects
+under the same worker name and payout address within the share interval `S`
+continues at the difficulty it had; after a longer absence, or a pool
+restart, it starts at the minimum again. A connection whose shares come
+faster than the aim gets a share target with 2, 4, 8, ... times the work of
+the minimum, and one whose shares come slower is moved back toward the
+minimum. There is a limit: a connection is never raised to a share target
+worth more than 1/32 of a block's work. A connection's share target changes
+only with a new block, never inside one, so a worker that returns after a
+longer absence during the block it was raised in keeps that target until
+the block ends. An accepted share is credited with the work of the target
+it had to meet, so the same work earns the same at every difficulty.
+
+A connection is raised only after sixteen accepted shares in a row from its
+own nonce range, which is the range every released miner searches, starting
+at the job's nonce origin. A raised connection may submit only nonces within
+2^32 of that origin. Other nonces are answered `nonce_out_of_range`, and a
+connection answered that way is at the minimum again with the next block
+and needs sixteen shares in a row again before it is raised.
+In rare cases (about 2 in 10^10 per raised connection per block) the search
+position of a connection at the minimum difficulty falls inside another
+connection's range, and its shares are answered `nonce_out_of_range` until
+the next block.
+
+While the share checker is full, each connection that was answered
+`verifier_busy`, and has its sixteen shares in a row, is raised one level
+per block, up to the limit. After the
+checker has caught up, such a connection comes down again by up to two
+levels per 16 x `S`: at 30 s that is every 8 minutes, so about 16 minutes
+from four levels above the minimum.
+
+- Keep the automatic PPLNS window (`--pool-pplns-window-shares 0`,
+  `pplns_window_shares` `0`). With the setting, the automatic window of a
+  block is no longer a share count worked out from one share target: it is
+  the finder's share and the newest shares before it whose work adds up to
+  one block of work. A window set to a fixed share count stays that many
+  shares, whatever their work.
+- Share checking must still keep up with shares at the minimum difficulty.
+  A connection starts at the minimum, and again after a pool restart or an
+  absence longer than the share interval, and is moved only with a later
+  block. So after a pool restart, or when many miners connect at once, shares
+  arrive at the minimum-difficulty rate.
+- Share counts no longer compare workers, because a share at a higher
+  difficulty stands for more work. The dashboard shows the pool's share
+  difficulty as the minimum and, for each connected worker, the work of one
+  share at its current difficulty (the highest among its connections). The
+  round effort counts each share by its work.
+
+To turn the setting off, set the flag to `0`, or remove
+`vardiff_share_seconds` from `pool.json`, and restart the pool; every
+connection is then back at the one share difficulty. The ledger format is the
+same with and without the setting. Before going back to a release without the
+setting (1.0.24 or earlier), first run with it off until the pool has
+accepted about one block of work in shares, which is the expected share count
+the dashboard shows with the round effort, so that the PPLNS window of the
+next block holds only shares of the one difficulty. Also remove
+`vardiff_share_seconds` from `pool.json` before starting the earlier
+launcher, which refuses a file with a key it does not know.
+
 ## Bonus reserve
 
 A sponsor (for example the Common Foundry stewardship fund) can fund a mining

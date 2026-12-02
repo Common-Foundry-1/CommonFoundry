@@ -8,8 +8,8 @@ protocol and ledger rules.
 
 Common Foundry mainnet is live, and pool credits and payouts on it are real
 CMFD. The package defaults on this page (P2P port 19444, miner port 19445)
-belong to the ProductionV4 test network. A mainnet pool uses P2P port 29444
-and miner port 29445; install it as a service with
+belong to the RCNet-1 release-candidate network. A mainnet pool uses P2P port
+29444 and miner port 29445; install it as a service with
 [POOL-SERVICE-SETUP.md](../packaging/mainnet/linux/POOL-SERVICE-SETUP.md).
 Miners and other pool software speak the
 [mainnet pool protocol](mainnet-pool-protocol.md).

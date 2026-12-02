@@ -3,8 +3,8 @@
 This page specifies the miner-to-pool protocol spoken by the Common Foundry
 mainnet pool (`cmfd-node pool-serve`) and the official miner (`cmfd-miner
 pool`). It is a Common Foundry protocol, not Bitcoin Stratum. The reference
-implementation is `crates/cmfd-node/src/pool.rs`; this page matches releases
-v1.0.21 through v1.0.24, which use identical messages.
+implementation is `crates/cmfd-node/src/pool.rs` at the release tags; this
+page matches releases v1.0.21 through v1.0.24, which use identical messages.
 
 ## Pool URL
 
@@ -69,7 +69,7 @@ as comparing the 32 bytes lexicographically. A digest meets a target when
 client                                   server
   | ---- TCP + TLS 1.3 (pinned) ------------> |
   | <--------------------- auth_challenge --- |
-  | --- hello ------------------------------> |   within 5 s of the challenge
+  | --- hello ------------------------------> |   within 5 s of connecting
   | <-------------------------- hello_ack --- |
   | <-------------------------------- job --- |
   | --- submit_share -----------------------> |
@@ -81,7 +81,9 @@ client                                   server
 
 1. The server sends `auth_challenge` immediately after TLS completes.
 2. The client checks `protocol_version`, `network_id` and
-   `consensus_fingerprint`, then sends `hello` within 5 seconds.
+   `consensus_fingerprint`, then sends `hello`. The server must receive it
+   within 5 seconds of accepting the TCP connection; the TLS handshake counts
+   toward that time.
 3. The server answers `hello_ack` and then the current `job`.
 4. The client searches the job and sends `submit_share` for each nonce whose
    digest meets `share_target`. The server answers every submission with one
@@ -196,8 +198,9 @@ origin = u64_le(BLAKE3-derive-key("CMFD/DEVNET-POOL/NONCE-ORIGIN/V1",
                   job_id || u64_le(session_id))[0..8])
 ```
 
-and count upward, wrapping at 2^64. The server does not enforce this; it only
-avoids collisions.
+The reference miner starts there and continues its search from that point
+until a new job arrives, then recomputes the origin for the new `job_id`. The
+server does not enforce this; it only avoids collisions.
 
 ### `submit_share` (client to server)
 
@@ -272,7 +275,7 @@ Defaults for release v1.0.24. Operators can change the configurable ones.
 | Limit | Default | Configurable |
 | --- | --- | --- |
 | Frame size | 16,384 bytes | no |
-| Time to send `hello` | 5 s | no |
+| Time to send `hello` | 5 s from connection accept | no |
 | Messages per session | 1,000,000, then `message_count_limit` | no |
 | Share submissions | burst of 8, then 1 per 250 ms | no |
 | Credited nonces per job | 65,536 | no |
@@ -281,6 +284,10 @@ Defaults for release v1.0.24. Operators can change the configurable ones.
 | Concurrent share checks | 1 | `--pool-max-concurrent-share-verifications`, up to 8 |
 | Queued share checks | 8, each waiting up to 5 s | `--pool-max-queued-share-verifications`, up to 64 |
 | Source backoff | 4 protocol or authentication failures in 60 s block the source IP for 60 s | no |
+
+A connection over the total limit, over the per-source limit, or from a
+source in backoff is closed at TCP level with no TLS handshake and no `error`
+frame. Reconnect with a delay.
 
 Pools with several GPUs can run one share-check worker per GPU
 (`--production-v4-pool-replay-gpu`, repeatable).

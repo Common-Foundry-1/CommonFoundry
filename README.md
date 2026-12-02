@@ -18,6 +18,7 @@ UTC, with no premine.
 - **Pools:** [docs/production-v4-pool.md](docs/production-v4-pool.md) and
   [POOL-SERVICE-SETUP.md](packaging/mainnet/linux/POOL-SERVICE-SETUP.md).
 - **Pool protocol for miner and pool developers:** [docs/mainnet-pool-protocol.md](docs/mainnet-pool-protocol.md).
+- **The model bank and why it is a download:** [docs/model-bank.md](docs/model-bank.md).
 - **Exchanges:** the [integration kit](https://github.com/Common-Foundry-1/CommonFoundry/tree/v1.0.16/exchange-kit).
 - **Consensus specification:** [docs/consensus/production-v4-core-spec-v1.md](docs/consensus/production-v4-core-spec-v1.md).
 

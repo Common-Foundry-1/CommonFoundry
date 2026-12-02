@@ -6272,6 +6272,12 @@ fn nonce_in_session_range(origin: u64, nonce: u64) -> bool {
     nonce.wrapping_sub(origin) < POOL_SESSION_NONCE_RANGE
 }
 
+/// Whether the session nonce ranges that start at `first` and `second` share
+/// a nonce.
+fn session_nonce_ranges_overlap(first: u64, second: u64) -> bool {
+    nonce_in_session_range(first, second) || nonce_in_session_range(second, first)
+}
+
 /// The job `session_id` works on. That is the pool's current job unless the
 /// pool sets share difficulty per connection and the session's level is above
 /// the minimum; such a session gets its own job id and share target for the
@@ -6320,10 +6326,11 @@ fn session_job(shared: &SharedServer, session_id: u64) -> Result<PoolJob, PoolEr
                     share_target,
                 );
                 let origin = pool_nonce_origin(job_id, session_id);
-                if !state.session_jobs.values().any(|other| {
-                    nonce_in_session_range(other.origin, origin)
-                        || nonce_in_session_range(origin, other.origin)
-                }) {
+                if !state
+                    .session_jobs
+                    .values()
+                    .any(|other| session_nonce_ranges_overlap(other.origin, origin))
+                {
                     break (job_id, origin);
                 }
             };
@@ -6346,8 +6353,10 @@ fn session_job(shared: &SharedServer, session_id: u64) -> Result<PoolJob, PoolEr
 }
 
 /// Marks a returning session's share difficulty measurement as connected. A
-/// session that was away for longer than the share interval keeps its level
-/// and is measured from now on.
+/// session that was away for no longer than the share interval continues at
+/// its level with the shares measured so far. After a longer absence its
+/// level is the minimum again and it is measured from now on; the count of
+/// shares in its own nonce range stays.
 fn vardiff_session_connected(shared: &SharedServer, session_id: u64) -> Result<(), PoolError> {
     if shared.vardiff_share_seconds == 0 {
         return Ok(());
@@ -6362,6 +6371,7 @@ fn vardiff_session_connected(shared: &SharedServer, session_id: u64) -> Result<(
         if now.saturating_duration_since(session.last_seen)
             > Duration::from_secs(shared.vardiff_share_seconds)
         {
+            session.k = 0;
             session.restart_window(now);
         }
     }
@@ -10860,6 +10870,38 @@ mod tests {
     }
 
     #[test]
+    fn session_nonce_ranges_overlap_in_either_order_and_past_the_largest_nonce() {
+        let last = POOL_SESSION_NONCE_RANGE - 1;
+        for first in [0, 77, u64::MAX - last, u64::MAX - 5, u64::MAX] {
+            // A range shares a nonce with every range that starts inside it,
+            // whichever of the two is named first.
+            for distance in [0, 5, last] {
+                let second = first.wrapping_add(distance);
+                assert!(
+                    session_nonce_ranges_overlap(first, second),
+                    "{first} {distance}"
+                );
+                assert!(
+                    session_nonce_ranges_overlap(second, first),
+                    "{first} {distance}"
+                );
+            }
+            // Ranges that start a whole range or more apart share none.
+            for distance in [POOL_SESSION_NONCE_RANGE, 1 << 40, 1 << 63] {
+                let second = first.wrapping_add(distance);
+                assert!(
+                    !session_nonce_ranges_overlap(first, second),
+                    "{first} {distance}"
+                );
+                assert!(
+                    !session_nonce_ranges_overlap(second, first),
+                    "{first} {distance}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn every_session_gets_the_pool_job_while_share_difficulty_is_not_per_connection() {
         for pplns in [false, true] {
             let (_root, server, pin) = server_with_config("vardiff-off", |config| {
@@ -11615,24 +11657,48 @@ mod tests {
             "duplicate_share"
         );
 
-        // A session that was away for longer than the share interval keeps
-        // its level and is measured anew.
+        // So does a session that was away for nearly the share interval.
         drop(raised);
         wait_for_connections(&server, 1);
-        measured_session(&server, session_id, |session| {
+        let (window_started, in_range_run) = measured_session(&server, session_id, |session| {
             assert_eq!(session.window_shares, 3);
-            session.last_seen -= Duration::from_secs(VARDIFF_SECONDS + 1);
+            session.last_seen -= Duration::from_secs(VARDIFF_SECONDS - 5);
+            (session.window_started, session.in_range_run)
         });
-        let mut raised = client(server.local_addr(), pin, "raised");
+        assert_eq!(in_range_run, POOL_VARDIFF_ELIGIBLE_RUN + 2);
+        let raised = client(server.local_addr(), pin, "raised");
         assert_eq!(raised.current_job(), &own_job);
         measured_session(&server, session_id, |session| {
             assert!(session.connected);
             assert_eq!(session.k, 2);
-            assert_eq!(session.window_shares, 0);
+            assert_eq!(session.window_shares, 3);
+            assert_eq!(session.window_started, window_started);
+            assert_eq!(session.in_range_run, in_range_run);
         });
 
-        // The ranges of a block end with it.
-        measured_session(&server, session_id, |session| session.k = 0);
+        // A session that was away for longer than the share interval is at
+        // the minimum again and is measured anew; the count of shares in its
+        // own range stays, and so does its job for this block.
+        drop(raised);
+        wait_for_connections(&server, 1);
+        measured_session(&server, session_id, |session| {
+            session.last_seen -= Duration::from_secs(VARDIFF_SECONDS + 1);
+        });
+        let reconnected_from = Instant::now();
+        let mut raised = client(server.local_addr(), pin, "raised");
+        assert_eq!(raised.current_job(), &own_job);
+        assert_eq!(session_job_of(&server, session_id).unwrap().k, 2);
+        measured_session(&server, session_id, |session| {
+            assert!(session.connected);
+            assert_eq!(session.k, 0);
+            assert_eq!(session.window_shares, 0);
+            assert_eq!(session.window_work, 0.0);
+            assert!(session.window_started >= reconnected_from);
+            assert_eq!(session.in_range_run, in_range_run);
+        });
+
+        // The ranges of a block end with it, and the returned session gets
+        // the pool's job for the next block.
         change_tip(&server);
         assert_eq!(
             pushed_job(&mut raised),
@@ -11645,6 +11711,91 @@ mod tests {
             submit_for_code(&mut floor, pool_job.job_id, in_old_range),
             "share_accepted"
         );
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn a_returning_sessions_job_for_a_new_block_is_decided_when_it_connects() {
+        let (_root, server, pin) = vardiff_server("vardiff-connect-decision", |_| {});
+        let mut raised = client(server.local_addr(), pin, "raised");
+        let session_id = raised.session_id();
+        let old_job = raise_session(&server, &mut raised, 2);
+        let old_pool_job = current_job(&server.shared).unwrap();
+
+        // The tip changes while the session is away. Its job ends with the
+        // block, and no job is built for it while it is not connected.
+        drop(raised);
+        wait_for_connections(&server, 0);
+        change_tip(&server);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while current_job(&server.shared).unwrap().job_id == old_pool_job.job_id {
+            assert!(Instant::now() < deadline, "the pool job did not change");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(server.shared.state.lock().unwrap().session_jobs.is_empty());
+        measured_session(&server, session_id, |session| {
+            assert!(!session.connected);
+            assert_eq!(session.k, 2);
+            assert_eq!(session.decided_for, old_pool_job.job_id);
+        });
+
+        // Back within the share interval, its first job is its own job for
+        // the new block, at the level it had.
+        let raised = client(server.local_addr(), pin, "raised");
+        assert_eq!(raised.session_id(), session_id);
+        let pool_job = current_job(&server.shared).unwrap();
+        let job = raised.current_job().clone();
+        assert_eq!(job.challenge, pool_job.challenge);
+        assert_eq!(job.share_target, vardiff_target(pool_job.share_target, 2));
+        assert_ne!(job.job_id, pool_job.job_id);
+        assert_ne!(job.job_id, old_job.job_id);
+        let own = session_job_of(&server, session_id).unwrap();
+        assert_eq!(
+            (own.job_id, own.share_target, own.k),
+            (job.job_id, job.share_target, 2)
+        );
+        assert_eq!(own.origin, pool_nonce_origin(job.job_id, session_id));
+        assert_eq!(own.origin, raised.current_nonce_origin());
+        measured_session(&server, session_id, |session| {
+            assert!(session.connected);
+            assert_eq!(session.k, 2);
+            assert_eq!(session.decided_for, pool_job.job_id);
+        });
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn a_raised_sessions_share_for_another_job_is_stale_and_leaves_its_level() {
+        let (_root, server, pin) = vardiff_server("vardiff-stale-other-job", |_| {});
+        let mut raised = client(server.local_addr(), pin, "raised");
+        let session_id = raised.session_id();
+        let previous_job = raised.current_job().clone();
+        let own_job = raise_session(&server, &mut raised, 2);
+        let pool_job = current_job(&server.shared).unwrap();
+        let outside = raised.current_nonce_origin().wrapping_sub(1);
+        let level = || {
+            measured_session(&server, session_id, |session| {
+                (session.k, session.in_range_run)
+            })
+        };
+        assert_eq!(level(), (2, POOL_VARDIFF_ELIGIBLE_RUN));
+
+        // A share for the pool's job of this block, or for the job of the
+        // block before, is stale whatever its nonce.
+        for job_id in [pool_job.job_id, previous_job.job_id] {
+            let result = submit_share_past_rate_limit(&mut raised, job_id, outside);
+            assert_eq!(result.code, "stale_job");
+            assert!(!result.accepted);
+            assert_eq!(level(), (2, POOL_VARDIFF_ELIGIBLE_RUN));
+        }
+        assert_eq!(raised.current_job(), &own_job);
+
+        // The same nonce for the session's own job is outside its range.
+        assert_eq!(
+            submit_for_code(&mut raised, own_job.job_id, outside),
+            "nonce_out_of_range"
+        );
+        assert_eq!(level(), (0, 0));
         server.stop().unwrap();
     }
 
@@ -11865,6 +12016,65 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_answer_from_the_batch_queue_is_noted_for_the_session() {
+        let verifier = Arc::new(HeldShareVerifier {
+            hold: AtomicBool::new(false),
+            started: AtomicUsize::new(0),
+        });
+        // Batches of two and no extra queue: room for two waiting shares.
+        let (_root, server, pin) = vardiff_server("vardiff-batch-busy", |config| {
+            config.production_v4_share_verifier = Some(Arc::clone(&verifier) as _);
+            config.share_batch_size = 2;
+            config.share_batch_wait = Duration::from_millis(10);
+            config.max_queued_share_verifications = 0;
+        });
+        let mut miner = client(server.local_addr(), pin, "worker-1");
+        let session_id = miner.session_id();
+        let job = miner.current_job().clone();
+        let active = Arc::clone(&server.shared.state.lock().unwrap().current);
+        let batcher = server.shared.share_batcher.as_ref().unwrap();
+        let wait_for_started = |count| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while verifier.started.load(Ordering::Acquire) < count {
+                assert!(Instant::now() < deadline, "share checks did not start");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let queue_two = |first_nonce: u64| {
+            let mut queue = batcher.queue.lock().unwrap();
+            for nonce in [first_nonce, first_nonce + 1] {
+                queue.push_back(BatchedShare {
+                    payload: Arc::clone(&active),
+                    nonce,
+                    queued_at: Instant::now(),
+                    reply: std::sync::mpsc::sync_channel(1).0,
+                });
+            }
+            drop(queue);
+            batcher.wake();
+        };
+
+        // The session's first accepted share starts its measurement.
+        assert_eq!(submit_for_code(&mut miner, job.job_id, 1), "share_accepted");
+        assert_eq!(verifier.started.load(Ordering::Acquire), 1);
+        assert!(!measured_session(&server, session_id, |s| s.window_busy));
+
+        // The batch thread takes two shares and is held on them; the next
+        // two then fill the queue.
+        verifier.hold.store(true, Ordering::Release);
+        queue_two(2);
+        wait_for_started(2);
+        queue_two(4);
+        let busy = submit_share_past_rate_limit(&mut miner, job.job_id, 6);
+        assert_eq!(busy.code, "verifier_busy");
+        assert!(!busy.accepted);
+        assert!(measured_session(&server, session_id, |s| s.window_busy));
+
+        verifier.hold.store(false, Ordering::Release);
+        server.stop().unwrap();
+    }
+
+    #[test]
     fn session_jobs_of_a_block_have_separate_nonce_ranges() {
         let (_root, server, pin) = vardiff_server("vardiff-separate-ranges", |_| {});
         let mut miners = ["worker-1", "worker-2", "worker-3"]
@@ -11899,6 +12109,41 @@ mod tests {
                 assert!(!nonce_in_session_range(other.origin, own.origin));
             }
         }
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn a_sessions_level_is_limited_to_what_the_block_allows() {
+        let (_root, server, pin) = vardiff_server("vardiff-block-limit", |_| {});
+        let mut miner = client(server.local_addr(), pin, "worker-1");
+        let session_id = miner.session_id();
+        let job = miner.current_job().clone();
+        let nonce = find_share_at(&job, miner.current_nonce_origin(), job.share_target);
+        assert_eq!(
+            submit_for_code(&mut miner, job.job_id, nonce),
+            "share_accepted"
+        );
+
+        // One level above the two that this pool's blocks allow.
+        measured_session(&server, session_id, |session| {
+            session.k = 3;
+            session.in_range_run = POOL_VARDIFF_ELIGIBLE_RUN;
+        });
+        change_tip(&server);
+        let raised = pushed_job(&mut miner);
+        let pool_job = current_job(&server.shared).unwrap();
+        assert_eq!(
+            vardiff_k_max(pool_job.share_target, pool_job.challenge.target).unwrap(),
+            2
+        );
+        assert_eq!(raised.challenge, pool_job.challenge);
+        assert_eq!(
+            raised.share_target,
+            vardiff_target(pool_job.share_target, 2)
+        );
+        assert_ne!(raised.job_id, pool_job.job_id);
+        assert_eq!(session_job_of(&server, session_id).unwrap().k, 2);
+        assert_eq!(measured_session(&server, session_id, |s| s.k), 2);
         server.stop().unwrap();
     }
 
@@ -13023,6 +13268,53 @@ mod tests {
         let (by_count, window_shares) = write(Some(root.path().join("by-count")), false);
         assert_eq!(window_shares, [4, 16]);
         assert_eq!(by_work_keys, keys(&by_count));
+        // Those are the key names of the ledger format, written out here so
+        // that a new one cannot go unnoticed.
+        let format_keys = [
+            "accepted_shares",
+            "allocations",
+            "atoms",
+            "block_id",
+            "blocks",
+            "configured_window_shares",
+            "confirmations",
+            "connected",
+            "credited_at_unix_seconds",
+            "credited_devnet_atoms",
+            "distributable_atoms",
+            "distributed",
+            "earning_events",
+            "earning_history_started_at_unix_seconds",
+            "guard_version",
+            "height",
+            "last_session_id",
+            "miner_reward_atoms",
+            "operator_fee_atoms",
+            "operator_fee_bps",
+            "parent",
+            "payout",
+            "payout_transactions",
+            "payouts",
+            "pending_block_id",
+            "pool_blocks",
+            "pplns_blocks",
+            "pplns_shares",
+            "record",
+            "rejected_shares",
+            "session_id",
+            "sessions",
+            "share_work",
+            "state",
+            "window_share_count",
+            "window_target_work",
+            "window_work",
+            "work",
+            "worker",
+        ];
+        assert_eq!(
+            by_work_keys,
+            format_keys.into_iter().map(String::from).collect()
+        );
     }
 
     #[test]

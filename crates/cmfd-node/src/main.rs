@@ -2869,9 +2869,7 @@ fn run_command() -> Result<(), Box<dyn std::error::Error>> {
                 "prune_keep_blocks": prune_keep_blocks,
                 "accounting": cmfd_node::pool::POOL_ACCOUNTING_SEMANTICS
             });
-            if pool_vardiff_share_seconds != 0 {
-                startup_status["vardiff_share_seconds"] = json!(pool_vardiff_share_seconds);
-            }
+            add_vardiff_status(&mut startup_status, pool_vardiff_share_seconds);
             println!("{}", serde_json::to_string_pretty(&startup_status)?);
             io::stdout().flush()?;
             let halted_while_running = work_halt_watch(
@@ -3071,6 +3069,14 @@ impl ShutdownSignal {
                 }
             }
         }
+    }
+}
+
+/// Adds the share interval to the pool's startup status when the pool sets
+/// share difficulty per connection.
+fn add_vardiff_status(status: &mut serde_json::Value, share_seconds: u64) {
+    if share_seconds != 0 {
+        status["vardiff_share_seconds"] = json!(share_seconds);
     }
 }
 
@@ -5075,6 +5081,18 @@ mod tests {
         };
         assert_eq!(prune_keep_blocks, Some(720));
         assert_eq!(pool_vardiff_share_seconds, 30);
+    }
+
+    #[test]
+    fn startup_status_names_the_share_interval_only_when_it_is_set() {
+        let mut status = json!({ "accounting": "pplns" });
+        add_vardiff_status(&mut status, 0);
+        assert_eq!(status, json!({ "accounting": "pplns" }));
+        add_vardiff_status(&mut status, 30);
+        assert_eq!(
+            status,
+            json!({ "accounting": "pplns", "vardiff_share_seconds": 30 })
+        );
     }
 
     #[test]

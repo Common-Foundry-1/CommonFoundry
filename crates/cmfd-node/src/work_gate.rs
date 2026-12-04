@@ -37,7 +37,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -122,6 +122,23 @@ pub fn default_work_threads() -> usize {
     std::thread::available_parallelism()
         .map_or(1, |threads| threads.get() / 2)
         .clamp(1, 8)
+}
+
+/// Compute threads for a `run` node's CPU work engine when none are
+/// configured: every logical processor, at most 16, at least one. A block
+/// checked alone uses them all; blocks a sync session checks at once share
+/// them (see [`default_sync_work_jobs`]).
+pub fn default_node_work_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, 16)
+}
+
+/// Blocks a sync session from a trusted peer checks at once when none are
+/// configured, for an engine with `threads`: one per four threads, at most
+/// four, at least one.
+pub fn default_sync_work_jobs(threads: usize) -> usize {
+    (threads / 4).clamp(1, 4)
 }
 
 /// How the CPU work engine reads the model bank.
@@ -1146,6 +1163,133 @@ impl Node {
     }
 }
 
+/// How many fetched blocks' work a sync session from a trusted peer may
+/// compute at once (see [`Node::window_work_prewarm`]), sharing the CPU
+/// engine's threads. 1, the default here, computes one block at a time.
+static SYNC_WORK_JOBS: AtomicUsize = AtomicUsize::new(1);
+
+/// Sets [`SYNC_WORK_JOBS`] (at least one). Takes effect for engines installed
+/// afterwards.
+pub fn set_sync_work_jobs(jobs: usize) {
+    SYNC_WORK_JOBS.store(jobs.max(1), Ordering::Relaxed);
+}
+
+/// The current [`SYNC_WORK_JOBS`].
+pub fn sync_work_jobs() -> usize {
+    SYNC_WORK_JOBS.load(Ordering::Relaxed)
+}
+
+/// The work of a window of contiguous blocks a trusted peer sent, to be
+/// computed concurrently into the memo before their ordered submission.
+/// Nothing is decided here: each submission reaches its verdict from the
+/// memo as usual.
+pub(crate) struct WindowWorkPrewarm {
+    gate: WorkGate,
+    checker: Arc<HonestWorkChecker>,
+    digests: Vec<[u8; 32]>,
+    jobs: usize,
+}
+
+impl WindowWorkPrewarm {
+    /// Waits for the work lane as priority, as long as `request` allows, then
+    /// computes the window's work with up to `jobs` concurrent engine jobs,
+    /// holding the lane throughout, unless `stop` says to give up. A failure
+    /// leaves the memo as it was; the block's submission then checks it.
+    pub(crate) fn run(self, request: RemoteProofRequest, stop: &WorkCancel<'_>) {
+        let Ok(_lane) = self.gate.lane.acquire_priority_cancellable(request) else {
+            return;
+        };
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..self.jobs.min(self.digests.len()) {
+                scope.spawn(|| {
+                    while !stop() {
+                        let Some(digest) = self.digests.get(next.fetch_add(1, Ordering::Relaxed))
+                        else {
+                            break;
+                        };
+                        let _ = crate::honest_work::with_shared_engine_threads(self.jobs, || {
+                            self.checker.prewarm_cancellable(*digest, stop)
+                        });
+                    }
+                });
+            }
+        });
+    }
+}
+
+impl Node {
+    /// The concurrent work prewarm for `blocks`, a contiguous window fetched
+    /// from a trusted peer whose proofs all passed: `None` unless
+    /// [`SYNC_WORK_JOBS`] allows more than one job and at least two blocks
+    /// need an engine run. The first block must pass every check its own
+    /// prewarm makes before its proof (see [`Node::work_prewarm`]); each
+    /// later one must extend the block before it. Blocks at or below the
+    /// checkpoint, already verified or already answered by the memo are left
+    /// out.
+    pub(crate) fn window_work_prewarm(
+        &self,
+        blocks: &[Block],
+        accepted_at: u64,
+        from: FetchedFrom,
+    ) -> Option<WindowWorkPrewarm> {
+        self.window_work_prewarm_with_jobs(blocks, accepted_at, from, sync_work_jobs())
+    }
+
+    /// [`window_work_prewarm`](Self::window_work_prewarm) with `jobs`
+    /// concurrent engine jobs.
+    pub(crate) fn window_work_prewarm_with_jobs(
+        &self,
+        blocks: &[Block],
+        accepted_at: u64,
+        from: FetchedFrom,
+        jobs: usize,
+    ) -> Option<WindowWorkPrewarm> {
+        if jobs < 2 || !from.trusted || from.catch_up.is_some() || blocks.len() < 2 {
+            return None;
+        }
+        let gate = self.work_gate.as_ref()?;
+        let checker = gate.checker.as_ref()?;
+        let first = blocks.first()?;
+        let first_height = self.work_height(first)?;
+        self.preflight_external_block_admission_from(
+            first,
+            accepted_at,
+            Some(from.block_sender()),
+            from.heavier,
+        )
+        .ok()?;
+        let mut digests = Vec::with_capacity(blocks.len());
+        let mut parent = first.challenge.previous_block;
+        for (offset, block) in blocks.iter().enumerate() {
+            if block.challenge.previous_block != parent {
+                break;
+            }
+            let block_id = block.block_id();
+            parent = block_id;
+            let height = first_height.saturating_add(offset as u64);
+            if !gate.rule.requires_recomputation(height)
+                || gate.status(&block_id) == Some(WorkStatus::Verified)
+            {
+                continue;
+            }
+            let Some(claim) = gate.claim(block) else {
+                break;
+            };
+            if checker.memo_match(claim).is_some() || checker.memo_settled(claim.challenge_digest) {
+                continue;
+            }
+            digests.push(claim.challenge_digest);
+        }
+        (digests.len() >= 2).then(|| WindowWorkPrewarm {
+            gate: gate.clone(),
+            checker: Arc::clone(checker),
+            digests,
+            jobs,
+        })
+    }
+}
+
 /// Whether `rule` pins the block a halt marker names, at its height: the
 /// release then settles that block, at or below its checkpoint.
 fn release_pins_halted_block(rule: &ForgeMatrixV4WorkRule, halt: &WorkHalt) -> bool {
@@ -1360,8 +1504,12 @@ impl Node {
         };
         // AriaPool: the same in-memory model is used for the share checks on the CPU.
         aria_set_shared_layer_source(Arc::clone(&source));
-        let engine: Arc<dyn WorkEngine> =
-            Arc::new(CpuWorkEngine::new(source, threads).with_thread_priority(priority));
+        let engine: Arc<dyn WorkEngine> = Arc::new(
+            CpuWorkEngine::new(source, threads)
+                .with_thread_priority(priority)
+                .with_max_jobs(sync_work_jobs()),
+        );
+
         let gpu = gpu.map(|workers| {
             Arc::new(GpuWorkEngine::new(workers, GPU_WORK_CHECK_TIMEOUT)) as Arc<dyn WorkEngine>
         });
@@ -4684,6 +4832,158 @@ pub(crate) mod tests {
         if let Some(prewarm) = prewarm {
             let request = RemoteProofRequest::new(Instant::now() + Duration::from_secs(30));
             prewarm.run(request, &|| false);
+        }
+    }
+
+    #[test]
+    fn sync_work_defaults_scale_with_the_work_threads() {
+        assert_eq!(super::default_sync_work_jobs(1), 1);
+        assert_eq!(super::default_sync_work_jobs(7), 1);
+        assert_eq!(super::default_sync_work_jobs(8), 2);
+        assert_eq!(super::default_sync_work_jobs(16), 4);
+        assert_eq!(super::default_sync_work_jobs(64), 4);
+        assert!((1..=16).contains(&super::default_node_work_threads()));
+    }
+
+    /// A trusted peer's contiguous window, computed `jobs` at a time.
+    fn window_from(node: &Arc<Mutex<Node>>, blocks: &[Block], now: u64, jobs: usize) {
+        let from = FetchedFrom {
+            sender: "198.51.100.20".parse().unwrap(),
+            trusted: true,
+            heavier: false,
+            catch_up: None,
+        };
+        let prewarm = node
+            .lock()
+            .unwrap()
+            .window_work_prewarm_with_jobs(blocks, now, from, jobs)
+            .expect("a window of unchecked blocks from a trusted peer");
+        let request = RemoteProofRequest::new(Instant::now() + Duration::from_secs(30));
+        prewarm.run(request, &|| false);
+    }
+
+    #[test]
+    fn a_window_computed_at_once_still_admits_in_order_and_stops_at_a_bad_block() {
+        let (source_path, mut source) = devnet("work-gate-window-source");
+        let now = unix_time_seconds().unwrap();
+        let chain = mine(&mut source, 5, now);
+        let (path, mut node) = devnet("work-gate-window");
+        let engine = cpu();
+        for (index, block) in chain.iter().enumerate() {
+            engine.answer(block, index != 2);
+        }
+        let checker = install(&mut node, None, Some(engine.clone()), None);
+        let node = shared(node);
+        let peer: IpAddr = "198.51.100.20".parse().unwrap();
+
+        // Untrusted peers and a single job get no window.
+        let untrusted = FetchedFrom {
+            sender: peer,
+            trusted: false,
+            heavier: false,
+            catch_up: None,
+        };
+        assert!(
+            node.lock()
+                .unwrap()
+                .window_work_prewarm_with_jobs(&chain, now, untrusted, 3)
+                .is_none()
+        );
+        assert!(
+            node.lock()
+                .unwrap()
+                .window_work_prewarm_with_jobs(
+                    &chain,
+                    now,
+                    FetchedFrom {
+                        trusted: true,
+                        ..untrusted
+                    },
+                    1
+                )
+                .is_none()
+        );
+
+        // The whole window is computed up front; nothing is admitted yet.
+        window_from(&node, &chain, now, 3);
+        assert_eq!(engine.block_calls(), 5);
+        assert_eq!(checker.memo_len(), 5);
+        assert_eq!(recorded(&node.lock().unwrap()), (0, 0));
+        assert!(!node.lock().unwrap().index.contains(chain[0].block_id()));
+
+        // Submitted in order, the blocks before the bad one are admitted
+        // from the memo, the bad one is refused and nothing after it joins.
+        submit_from(&node, &chain[0], now, peer, true).unwrap();
+        submit_from(&node, &chain[1], now + 1, peer, true).unwrap();
+        assert!(submit_from(&node, &chain[2], now + 2, peer, true).is_err());
+        for (offset, block) in chain[3..].iter().enumerate() {
+            let _ = submit_from(&node, block, now + 3 + offset as u64, peer, true);
+        }
+        let node_guard = node.lock().unwrap();
+        assert_eq!(node_guard.state.tip(), chain[1].block_id());
+        for block in &chain[2..] {
+            assert!(!node_guard.index.contains(block.block_id()));
+        }
+        assert_eq!(recorded(&node_guard), (2, 0));
+        drop(node_guard);
+        assert_eq!(engine.block_calls(), 5, "verdicts came from the memo");
+
+        drop((node, source));
+        for path in [path, source_path] {
+            clean_test_dir(&path);
+        }
+    }
+
+    #[test]
+    fn a_window_that_is_stopped_frees_the_lane_and_keeps_only_finished_work() {
+        let (source_path, mut source) = devnet("work-gate-window-stop-source");
+        let now = unix_time_seconds().unwrap();
+        let chain = mine(&mut source, 4, now);
+        let (path, mut node) = devnet("work-gate-window-stop");
+        let engine = cpu();
+        for block in &chain {
+            engine.answer(block, true);
+        }
+        let checker = install(&mut node, None, Some(engine.clone()), None);
+        let node = shared(node);
+        let from = FetchedFrom {
+            sender: "198.51.100.21".parse().unwrap(),
+            trusted: true,
+            heavier: false,
+            catch_up: None,
+        };
+        let prewarm = node
+            .lock()
+            .unwrap()
+            .window_work_prewarm_with_jobs(&chain, now, from, 2)
+            .unwrap();
+        let barrier = engine.hold_next();
+        let stop = Arc::new(AtomicBool::new(false));
+        let window = {
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                let request = RemoteProofRequest::new(Instant::now() + Duration::from_secs(30));
+                prewarm.run(request, &|| stop.load(Ordering::SeqCst));
+            })
+        };
+        barrier.wait();
+        stop.store(true, Ordering::SeqCst);
+        window.join().unwrap();
+        // The held job was cancelled and left nothing; at most the other
+        // job's block finished.
+        assert!(checker.memo_len() < chain.len());
+        assert_eq!(test_support::lane_waiters(&node.lock().unwrap()), (0, 0));
+
+        // The lane is free: the blocks are checked and admitted in order.
+        for (offset, block) in chain.iter().enumerate() {
+            submit_from(&node, block, now + offset as u64, from.sender, true).unwrap();
+        }
+        assert_eq!(node.lock().unwrap().state.tip(), chain[3].block_id());
+        assert_eq!(recorded(&node.lock().unwrap()), (4, 0));
+
+        drop((node, source));
+        for path in [path, source_path] {
+            clean_test_dir(&path);
         }
     }
 

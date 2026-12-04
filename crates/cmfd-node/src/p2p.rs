@@ -1663,6 +1663,20 @@ fn submit_fetched_block_with(
 const FETCHED_BLOCK_PREFETCH_WINDOW: usize = crate::MAX_PARALLEL_FETCHED_PROOF_VERIFICATIONS;
 const MAX_PREFETCHED_BLOCKS_NODE_WIDE: usize = 20;
 
+/// Blocks buffered before a window is submitted: [`FETCHED_BLOCK_PREFETCH_WINDOW`],
+/// or, from a trusted peer when more than one sync work job may run (see
+/// [`crate::work_gate::sync_work_jobs`]), four per job, at most a session's
+/// blocks.
+fn fetched_block_prefetch_window(trusted: bool) -> usize {
+    match crate::work_gate::sync_work_jobs() {
+        _ if !trusted => FETCHED_BLOCK_PREFETCH_WINDOW,
+        0 | 1 => FETCHED_BLOCK_PREFETCH_WINDOW,
+        jobs => jobs
+            .saturating_mul(4)
+            .clamp(FETCHED_BLOCK_PREFETCH_WINDOW, MAX_BLOCKS_PER_SYNC),
+    }
+}
+
 /// Node-wide reservations for the blocks a session buffers beyond the one it
 /// is about to submit; released when the window is submitted or the session
 /// ends for any reason. The counter belongs to the node's `BlockPreverifier`,
@@ -1736,6 +1750,7 @@ fn submit_fetched_window(
     if !lock_node(shared)?.lone_refusals_exhausted(from) {
         crate::prewarm_fetched_proofs(preverifier, pending);
     }
+    prewarm_window_work(shared, preverifier, pending, from, active_sockets)?;
     for block in pending.drain(..) {
         let block_id = block.block_id();
         prewarm_fetched_work(shared, preverifier, &block, from, active_sockets)?;
@@ -1751,6 +1766,53 @@ fn submit_fetched_window(
         }
     }
     slots.release_all();
+    Ok(())
+}
+
+/// Computes the work of a window fetched from a trusted peer concurrently
+/// into the memo when the node allows more than one sync work job (see
+/// [`Node::window_work_prewarm`]), so each ordered submission then finds its
+/// answer. Only the blocks up to the first whose proof does not pass are
+/// considered; the rest are left to their submission as usual.
+fn prewarm_window_work(
+    shared: &Arc<Mutex<Node>>,
+    preverifier: &BlockPreverifier,
+    pending: &[Block],
+    from: FetchedFrom,
+    active_sockets: Option<&Arc<ActiveSocketRegistry>>,
+) -> Result<(), P2pError> {
+    if !from.trusted || pending.len() < 2 || crate::work_gate::sync_work_jobs() < 2 {
+        return Ok(());
+    }
+    let proven = pending
+        .iter()
+        .take_while(|block| preverifier.prewarm_fetched_proof(block).is_ok())
+        .count();
+    if proven < 2 {
+        return Ok(());
+    }
+    let accepted_at = unix_time_seconds()?;
+    let Some(prewarm) =
+        lock_node(shared)?.window_work_prewarm(&pending[..proven], accepted_at, from)
+    else {
+        return Ok(());
+    };
+    let stopping = active_sockets.map(|registry| Arc::clone(&registry.stopping));
+    let stopped = || {
+        stopping
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    };
+    if stopped() {
+        return Ok(());
+    }
+    let request = RemoteProofRequest::new(checked_submit_deadline(
+        Instant::now(),
+        WORK_PREWARM_LANE_PATIENCE,
+    )?);
+    let monitor = PeerSubmissionMonitor::local_validation(stopping.clone(), request.clone())?;
+    prewarm.run(request, &stopped);
+    drop(monitor);
     Ok(())
 }
 
@@ -2170,7 +2232,8 @@ fn perform_sync_from_peer_once_inner_with_policy(
             // Buffer a small window of fetched blocks so their proofs can be
             // checked concurrently; hold only what the node-wide cap allows.
             if !pending.is_empty()
-                && (pending.len() >= FETCHED_BLOCK_PREFETCH_WINDOW || !slots.reserve())
+                && (pending.len() >= fetched_block_prefetch_window(from.trusted)
+                    || !slots.reserve())
             {
                 submit_fetched_window(
                     &shared,

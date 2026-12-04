@@ -550,11 +550,17 @@ enum Command {
         /// a reorganization deeper than this window.
         #[arg(long)]
         prune_keep_blocks: Option<u64>,
-        /// Compute threads per block for the CPU work engine, which
-        /// re-executes each new block's work above the release checkpoint
-        /// (default: half the logical processors, at most 8).
+        /// Compute threads for the CPU work engine, which re-executes each
+        /// new block's work above the release checkpoint (default: the
+        /// logical processors, at most 16). A block checked alone uses them
+        /// all; blocks a sync session checks at once share them.
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..=256))]
         work_threads: Option<u16>,
+        /// Blocks a sync session from an operator-configured or bootstrap
+        /// peer may check at once, sharing `--work-threads` (default: one per
+        /// four work threads, at most 4; 1 checks one block at a time).
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=64))]
+        sync_work_jobs: Option<u16>,
         /// How the CPU work engine reads the model bank: `resident` loads
         /// its layers into memory once (about 6 GiB), so a block's check
         /// reads no disk; `streamed` reads them from the bank file for each
@@ -2159,6 +2165,7 @@ fn run_command() -> Result<(), Box<dyn std::error::Error>> {
             allow_public_peers,
             prune_keep_blocks,
             work_threads,
+            sync_work_jobs,
             work_bank,
         } => {
             let shutdown = install_shutdown_handler()?;
@@ -2175,7 +2182,19 @@ fn run_command() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             node.set_public_peer_mode(allow_public_peers);
             node.configure_pruning(prune_keep_blocks)?;
-            install_work_engines(&mut node, work_threads, work_priority, work_bank, None)?;
+            let work_threads = work_threads
+                .map_or_else(cmfd_node::work_gate::default_node_work_threads, usize::from);
+            cmfd_node::work_gate::set_sync_work_jobs(sync_work_jobs.map_or_else(
+                || cmfd_node::work_gate::default_sync_work_jobs(work_threads),
+                usize::from,
+            ));
+            install_work_engines(
+                &mut node,
+                u16::try_from(work_threads).ok(),
+                work_priority,
+                work_bank,
+                None,
+            )?;
             if prune_keep_blocks.is_some()
                 && let Some(report) = node.prune_block_log()?
             {

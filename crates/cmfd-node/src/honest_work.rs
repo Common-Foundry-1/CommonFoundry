@@ -1870,6 +1870,64 @@ pub trait GpuReplayWorkers: Send + Sync {
 #[cfg(feature = "production-v4")]
 pub use engines::{CpuWorkEngine, GpuWorkEngine};
 
+thread_local! {
+    /// How many concurrent jobs share the CPU engine's threads, for jobs
+    /// this thread starts (see [`with_shared_engine_threads`]).
+    static ENGINE_THREAD_SHARE: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
+}
+
+/// Runs `f` with each CPU engine job this thread starts using `1 / jobs` of
+/// the engine's threads (at least one), for jobs that run beside others.
+pub(crate) fn with_shared_engine_threads<R>(jobs: usize, f: impl FnOnce() -> R) -> R {
+    let previous = ENGINE_THREAD_SHARE.with(|share| share.replace(jobs.max(1)));
+    let result = f();
+    ENGINE_THREAD_SHARE.with(|share| share.set(previous));
+    result
+}
+
+/// The compute threads a job this thread starts gets from an engine with
+/// `threads` (see [`with_shared_engine_threads`]).
+#[cfg_attr(not(feature = "production-v4"), allow(dead_code))]
+fn engine_threads_for_this_job(threads: usize) -> usize {
+    (threads / ENGINE_THREAD_SHARE.with(std::cell::Cell::get)).max(1)
+}
+
+#[cfg(test)]
+mod shared_engine_thread_tests {
+    use super::{engine_threads_for_this_job, with_shared_engine_threads};
+
+    #[test]
+    fn jobs_beside_others_share_the_engine_threads_and_a_lone_job_gets_them_all() {
+        assert_eq!(engine_threads_for_this_job(16), 16);
+        assert_eq!(
+            with_shared_engine_threads(4, || engine_threads_for_this_job(16)),
+            4
+        );
+        assert_eq!(
+            with_shared_engine_threads(3, || engine_threads_for_this_job(8)),
+            2
+        );
+        assert_eq!(
+            with_shared_engine_threads(4, || engine_threads_for_this_job(2)),
+            1
+        );
+        assert_eq!(
+            with_shared_engine_threads(0, || engine_threads_for_this_job(8)),
+            8
+        );
+        // Only the thread that asked shares; the setting ends with `f`.
+        with_shared_engine_threads(4, || {
+            assert_eq!(
+                std::thread::spawn(|| engine_threads_for_this_job(16))
+                    .join()
+                    .unwrap(),
+                16
+            );
+        });
+        assert_eq!(engine_threads_for_this_job(16), 16);
+    }
+}
+
 /// How the operating system schedules the CPU work engine's threads.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WorkThreadPriority {
@@ -1922,18 +1980,29 @@ mod engines {
         ForgeMatrixV4ExecutionError, ForgeMatrixV4ExecutionShape, ForgeMatrixV4LayerSource,
         forgematrix_v4_execute_challenge, forgematrix_v4_final_activation_digest_from_le_bytes,
     };
-    use std::sync::TryLockError;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     /// The consensus CPU executor over a model layer source. It has one
-    /// worker, which runs one job at a time: a job asked for while another
-    /// runs (a block check, a prewarm or a known answer) is refused as busy,
-    /// so the engine never uses more than `threads` compute threads.
+    /// worker, which runs at most `max_jobs` jobs at a time (one unless
+    /// [`with_max_jobs`](Self::with_max_jobs) says otherwise): a job asked
+    /// for while that many run (a block check, a prewarm or a known answer)
+    /// is refused as busy. Jobs that run beside each other share `threads`
+    /// (see [`with_shared_engine_threads`](super::with_shared_engine_threads)).
     pub struct CpuWorkEngine {
         source: Arc<dyn ForgeMatrixV4LayerSource>,
         threads: usize,
         priority: WorkThreadPriority,
-        job: Mutex<()>,
+        max_jobs: usize,
+        jobs: AtomicUsize,
+    }
+
+    /// One running job's slot; released when dropped.
+    struct JobSlot<'a>(&'a AtomicUsize);
+
+    impl Drop for JobSlot<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     impl CpuWorkEngine {
@@ -1943,8 +2012,22 @@ mod engines {
                 source,
                 threads: threads.max(1),
                 priority: WorkThreadPriority::Normal,
-                job: Mutex::new(()),
+                max_jobs: 1,
+                jobs: AtomicUsize::new(0),
             }
+        }
+
+        /// Lets up to `jobs` jobs run at once (at least one). A job uses all
+        /// of the engine's `threads` unless it was started under
+        /// [`with_shared_engine_threads`](super::with_shared_engine_threads).
+        pub fn with_max_jobs(mut self, jobs: usize) -> Self {
+            self.max_jobs = jobs.max(1);
+            self
+        }
+
+        /// How many jobs may run at once.
+        pub fn max_jobs(&self) -> usize {
+            self.max_jobs
         }
 
         /// Runs every thread a job starts at `priority`.
@@ -1961,13 +2044,16 @@ mod engines {
             authenticate: bool,
             cancel: &WorkCancel<'_>,
         ) -> Result<[u8; 32], WorkEngineError> {
-            let _job = match self.job.try_lock() {
-                Ok(job) => job,
-                // The guard holds no data, so a panicked job left nothing
-                // inconsistent.
-                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                Err(TryLockError::WouldBlock) => return Err(WorkEngineError::Busy),
-            };
+            if self
+                .jobs
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
+                    (running < self.max_jobs).then_some(running + 1)
+                })
+                .is_err()
+            {
+                return Err(WorkEngineError::Busy);
+            }
+            let _job = JobSlot(&self.jobs);
             if cancel() {
                 return Err(WorkEngineError::Cancelled);
             }
@@ -1980,7 +2066,7 @@ mod engines {
             let result = forgematrix_v4_execute_challenge(
                 challenge_digest,
                 &source,
-                self.threads,
+                engine_threads_for_this_job(self.threads),
                 authenticate,
             );
             if source.cancelled.load(Ordering::Acquire) {
@@ -2233,12 +2319,20 @@ mod engines {
                 }
             }
             let engine = CpuWorkEngine::new(Arc::new(Untouched), 2);
-            let running = engine.job.lock().unwrap();
+            engine.jobs.store(1, Ordering::SeqCst);
             assert_eq!(
                 engine.final_activation_digest([1; 32], 0, false),
                 Err(WorkEngineError::Busy)
             );
-            drop(running);
+            engine.jobs.store(0, Ordering::SeqCst);
+            // With room for two jobs, a third is refused the same way.
+            let engine = CpuWorkEngine::new(Arc::new(Untouched), 2).with_max_jobs(2);
+            engine.jobs.store(2, Ordering::SeqCst);
+            assert_eq!(
+                engine.final_activation_digest([1; 32], 0, false),
+                Err(WorkEngineError::Busy)
+            );
+            engine.jobs.store(0, Ordering::SeqCst);
             assert_eq!(
                 engine.final_activation_digest_cancellable([1; 32], 0, false, &|| true),
                 Err(WorkEngineError::Cancelled),
@@ -2284,7 +2378,11 @@ mod engines {
                 Err(WorkEngineError::Cancelled)
             );
             assert_eq!(source.reads.load(Ordering::SeqCst), 1);
-            assert!(engine.job.try_lock().is_ok(), "the job slot is free again");
+            assert_eq!(
+                engine.jobs.load(Ordering::SeqCst),
+                0,
+                "the job slot is free again"
+            );
         }
 
         /// The calling thread's scheduling priority: Windows' relative

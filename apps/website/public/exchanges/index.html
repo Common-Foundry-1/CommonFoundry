@@ -168,7 +168,7 @@ footer a:hover { color: var(--accent); }
 <div class="page">
   <header class="masthead">
     <a class="brand" href="/">Common <span>Foundry</span></a>
-    <div class="release">Mainnet · release v1.0.16 · exchange integration</div>
+    <div class="release">Mainnet · release v1.0.21 · exchange integration</div>
   </header>
 
   <div class="hero">
@@ -177,7 +177,7 @@ footer a:hover { color: var(--accent); }
     <p class="lede">Run <strong>cmfd-node exchange-wallet</strong> on your own server and point your existing Bitcoin integration at it. It answers Bitcoin Core's wallet RPC (<code>getnewaddress</code>, <code>listsinceblock</code>, <code>sendtoaddress</code> and the rest), keeps your keys with you, and reads the chain from our hosted endpoint, so you never download the chain.</p>
     <div class="hero-actions">
       <a class="button primary" href="#setup">Set it up in four steps</a>
-      <a class="button" href="https://github.com/JustAResearcher/CommonFoundry-Binaries/releases/tag/v1.0.16">Download v1.0.16</a>
+      <a class="button" href="https://github.com/JustAResearcher/CommonFoundry-Binaries/releases/tag/v1.0.21">Download v1.0.21</a>
     </div>
   </div>
 
@@ -213,12 +213,12 @@ footer a:hover { color: var(--accent); }
         <ol class="steps">
           <li>
             <h3>Download and verify the release</h3>
-            <p>Get the runtime archive for your platform from the <a href="https://github.com/JustAResearcher/CommonFoundry-Binaries/releases/tag/v1.0.16">v1.0.16 release</a>, together with <code>SHA256SUMS.txt</code> and <code>SHA256SUMS.txt.sig</code>. Get the signing key separately, from <a href="https://commonfoundry.ai/mainnet-release-key.txt">commonfoundry.ai/mainnet-release-key.txt</a>. Check the signature, then the archive.</p>
+            <p>Get the runtime archive for your platform from the <a href="https://github.com/JustAResearcher/CommonFoundry-Binaries/releases/tag/v1.0.21">v1.0.21 release</a>, together with <code>SHA256SUMS.txt</code> and <code>SHA256SUMS.txt.sig</code>. Get the signing key separately, from <a href="https://commonfoundry.ai/mainnet-release-key.txt">commonfoundry.ai/mainnet-release-key.txt</a>. Check the signature, then the archive.</p>
             <div class="code"><div class="label"><span>shell</span><button class="copy" type="button">Copy</button></div><pre>ssh-keygen -Y verify -f mainnet-release-key.txt \
   -I commonfoundry-mainnet-owner -n commonfoundry-release \
   -s SHA256SUMS.txt.sig &lt; SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt
-tar -xzf commonfoundry-mainnet-runtime-linux-x86_64-v1.0.16.tar.gz</pre></div>
+tar -xzf commonfoundry-mainnet-runtime-linux-x86_64-v1.0.21.tar.gz</pre></div>
             <p>A good signature names the key <span class="mono-small">SHA256:cA1Tsf8hL/pxDV5WpOE3iPW3b4uDQosu1dOh//4a/fk</span>; stop if it shows any other. The wallet is part of <code>cmfd-node</code> in that archive; Windows uses the <code>.zip</code> runtime and <code>cmfd-node.exe</code>.</p>
           </li>
           <li>
@@ -385,7 +385,7 @@ bitcoin-cli … gettransaction "&lt;txid&gt;"</pre></div>
         <h3>Restore</h3>
         <p>Put <code>wallet.json</code> and <code>cmfd-wallet.conf</code> in an empty directory and start the wallet. It rescans from the block at which the wallet was created, about four blocks per second from the hosted endpoint, and finds every address, including ones handed out after the backup was made.</p>
         <h3>Upgrading</h3>
-        <p>Replace <code>cmfd-node</code> with the one from the new release and restart the wallet; <code>wallet.json</code> and <code>cmfd-wallet.conf</code> stay as they are. The hosted endpoint already runs 1.0.16. If the wallet reads from your own node, upgrade the node first: a wallet newer than its node stops following it, and new deposits wait until the node is upgraded.</p>
+        <p>Replace <code>cmfd-node</code> with the one from the new release and restart the wallet; <code>wallet.json</code> and <code>cmfd-wallet.conf</code> stay as they are. The hosted endpoint already runs a release from after the fork at block 67,535. If the wallet reads from your own node, upgrade the node first: a wallet newer than its node stops following it, and new deposits wait until the node is upgraded.</p>
       </section>
 
       <section id="endpoint">
@@ -407,16 +407,16 @@ bitcoin-cli … gettransaction "&lt;txid&gt;"</pre></div>
 
       <section id="advanced">
         <h2>Advanced route</h2>
-        <p>Some exchanges prefer to hold one key file per address and build every transaction themselves. For that, the release includes offline tools (<code>exchange-key-new</code>, <code>exchange-tx-sign</code>) and the exchange JSON-RPC with deposit event streams. The <a href="https://github.com/Common-Foundry-1/CommonFoundry/blob/v1.0.16/exchange-kit/INTEGRATION-GUIDE.md">full integration guide</a> covers this route in detail, along with error catalogs and the hosted endpoint's method list.</p>
+        <p>Some exchanges prefer to hold one key file per address and build every transaction themselves. For that, the release includes offline tools (<code>exchange-key-new</code>, <code>exchange-tx-sign</code>) and the exchange JSON-RPC with deposit event streams. The <a href="https://github.com/Common-Foundry-1/CommonFoundry/blob/v1.0.21/exchange-kit/INTEGRATION-GUIDE.md">full integration guide</a> covers this route in detail, along with error catalogs and the hosted endpoint's method list.</p>
       </section>
     </main>
   </div>
 
   <footer>
-    <span>Common Foundry mainnet · exchange integration · v1.0.16</span>
+    <span>Common Foundry mainnet · exchange integration · v1.0.21</span>
     <span>
-      <a href="https://github.com/Common-Foundry-1/CommonFoundry/blob/v1.0.16/exchange-kit/INTEGRATION-GUIDE.md">Integration guide</a> ·
-      <a href="https://github.com/Common-Foundry-1/CommonFoundry/blob/v1.0.16/docs/mainnet-release-verification.md">Release verification</a> ·
+      <a href="https://github.com/Common-Foundry-1/CommonFoundry/blob/v1.0.21/exchange-kit/INTEGRATION-GUIDE.md">Integration guide</a> ·
+      <a href="https://github.com/Common-Foundry-1/CommonFoundry/blob/v1.0.21/docs/mainnet-release-verification.md">Release verification</a> ·
       <a href="https://explorer.commonfoundry.ai">Explorer</a>
     </span>
   </footer>

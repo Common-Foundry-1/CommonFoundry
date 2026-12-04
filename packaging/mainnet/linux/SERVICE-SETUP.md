@@ -82,12 +82,14 @@ when about 8 GiB is available at start (a systemd `MemoryMax=` or container
 limit counts), and otherwise reads it from disk for every block, which needs an
 SSD. On a server with the memory to spare, pass `--work-bank resident`
 explicitly, so a busy moment at start does not leave it streaming.
-`--work-threads <n>` sets the CPU threads per block (default: half the logical
-processors, at most 8). A node that needs more than about 60 seconds per block
-cannot keep up with the chain; the project's relays take 6 to 28 seconds with
-the bank in memory. Both options belong after `run`. To add them, use a
-drop-in that clears `ExecStart=` and repeats the packaged line with the
-options added, for example
+`--work-threads <n>` sets the CPU work threads (default: the logical
+processors, at most 16). While syncing from its seeds or `--peer` nodes, the
+node checks up to four blocks at once, sharing those threads
+(`--sync-work-jobs <n>`; 1 checks one block at a time). A node that needs
+more than about 60 seconds per block cannot keep up with the chain; the
+project's relays take 6 to 28 seconds with the bank in memory. Both options
+belong after `run`. To add them, use a drop-in that clears `ExecStart=` and
+repeats the packaged line with the options added, for example
 `/etc/systemd/system/commonfoundry-mainnet-node.service.d/40-work.conf`:
 
 ```ini

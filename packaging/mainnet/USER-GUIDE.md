@@ -47,10 +47,14 @@ Rehearse a restore into a separate directory before relying on the backup.
 
 From 1.0.16 the wallet re-executes the work of every new block above the
 release checkpoint, from the block's header and nonce, before it accepts the
-block. The check runs on the CPU at below-normal priority with half the
-logical processors, at most eight. Below-normal priority still uses idle
-processors fully, so a wallet that runs beside a miner or other heavy work
-should be started with fewer threads, for example `--work-threads 2`.
+block. The check runs on the CPU at below-normal priority with every logical
+processor, at most 16. Below-normal priority still uses idle processors
+fully, so a wallet that runs beside a miner or other heavy work should be
+started with fewer threads, for example `--work-threads 2`.
+
+From 1.0.25 the release checkpoint is block 67,534, the last block before the
+fork at 67,535, so the wallet no longer re-executes the work of any mainnet
+block. The rest of this section applies to earlier versions.
 
 Verifying. Coins in blocks that are not checked yet show as **Verifying**.
 They count in the total balance but cannot be sent or consolidated until those

@@ -34,8 +34,8 @@ pub(crate) struct NodeRuntimeConfig {
     /// Newest active blocks that keep their proofs; older blocks keep their
     /// header and transactions only. `None` (`--no-prune`) keeps every proof.
     pub(super) prune_keep_blocks: Option<u64>,
-    /// Threads the block check uses; `None` for half the logical
-    /// processors, at most eight.
+    /// Threads the block check uses; `None` for every logical processor,
+    /// at most 16.
     pub(super) work_threads: Option<u64>,
     /// How much of the chain the wallet re-executes before it shows coins as
     /// available (`--work-check`).

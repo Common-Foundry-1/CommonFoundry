@@ -27,8 +27,8 @@ local address only, so other nodes do not connect to it; the wallet reaches the
 chain by syncing from the peers it connects to. It still checks every block,
 because it follows the heaviest branch those peers serve.
 
-- The check runs on the CPU with half the logical processors, at most eight,
-  below normal priority. Below normal priority still uses idle processors
+- The check runs on the CPU with every logical processor, at most 16, below
+  normal priority. Below normal priority still uses idle processors
   fully, so a wallet that runs all day beside a miner or other heavy work
   should be started with fewer threads, for example `--work-threads 2`. It
   qualifies itself against known answers in the background after startup;

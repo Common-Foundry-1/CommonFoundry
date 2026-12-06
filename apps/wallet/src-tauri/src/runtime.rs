@@ -1166,22 +1166,27 @@ fn start_embedded_node(
 /// those peers serve. Unlike a server node it does not check its stored
 /// blocks before it starts its services: the engine's known answers run in
 /// the background (blocks wait meanwhile and are fetched again), and so does
-/// the check of stored blocks, which pauses on battery. The engine uses half
-/// the logical processors, at most eight, below normal priority, unless
+/// the check of stored blocks, which pauses on battery. The engine uses every
+/// logical processor, at most 16, below normal priority, unless
 /// `--work-threads` sets the count (a wallet that runs all day beside a miner
-/// can use fewer). It streams the model bank from disk rather than holding it
-/// in memory.
+/// can use fewer). A sync session from a relay checks up to four blocks at
+/// once, which share those threads. It streams the model bank from disk rather
+/// than holding it in memory.
 fn install_work_engine(node: &mut Node, work_threads: Option<u64>) -> Result<(), NodeClientError> {
     #[cfg(feature = "production-v4")]
     {
-        // Never more threads than logical processors, or than the default's
-        // eight when their count is unknown.
+        // Never more threads than logical processors, or than eight when
+        // their count is unknown.
         let threads = work_threads
             .and_then(|threads| usize::try_from(threads).ok())
             .map(|threads| {
                 threads.min(std::thread::available_parallelism().map_or(8, |logical| logical.get()))
             })
-            .unwrap_or_else(cmfd_node::work_gate::default_work_threads);
+            .unwrap_or_else(cmfd_node::work_gate::default_node_work_threads);
+        // The engine reads the job count when it is installed.
+        cmfd_node::work_gate::set_sync_work_jobs(cmfd_node::work_gate::default_sync_work_jobs(
+            threads,
+        ));
         node.install_work_engines(
             threads,
             cmfd_node::honest_work::WorkThreadPriority::BelowNormal,
@@ -1887,8 +1892,8 @@ fn command_help_text_for_profile(profile: NetworkProfile) -> String {
             "  --prune-keep-blocks <n>  Keep proofs for the newest n blocks (default {}, minimum {});\n",
             "                          older blocks keep their header and transactions\n",
             "  --no-prune              Keep every block proof\n",
-            "  --work-threads <n>      Threads for the block check (default: half the logical\n",
-            "                          processors, at most 8; fewer keep the computer cooler)\n",
+            "  --work-threads <n>      Threads for the block check (default: every logical\n",
+            "                          processor, at most 16; fewer keep the computer cooler)\n",
             "  --work-check <mode>     standard (default): after time offline, take recent blocks that two\n",
             "                          Common Foundry relays list, then check the newest here and the rest\n",
             "                          in the background; full: check every block before it is accepted\n",

@@ -4246,7 +4246,40 @@ impl BranchCheckpointCache {
         removed
     }
 
-    fn insert(&mut self, checkpoint: BranchStateCheckpoint, anchor: BlockRecordLocator) {
+    /// The entry to drop when room is needed. States of blocks that are not
+    /// on the active chain go first, oldest first: each serves only its own
+    /// branch. Active-chain states follow, lowest first, except that the
+    /// highest one below the tip goes last. A block competing with the tip
+    /// starts from that state; without it the node rebuilds the state by
+    /// replaying the chain from its first retained block.
+    fn victim(&self, active_chain: &[[u8; 32]]) -> usize {
+        let height = |entry: &CachedBranchCheckpoint| {
+            usize::try_from(entry.anchor.height).unwrap_or(usize::MAX)
+        };
+        if let Some(position) = self
+            .entries
+            .iter()
+            .position(|entry| active_chain.get(height(entry)) != Some(&entry.checkpoint.block_id))
+        {
+            return position;
+        }
+        let tip_height = active_chain.len().saturating_sub(1);
+        let below_tip = (0..self.entries.len())
+            .filter(|&position| height(&self.entries[position]) < tip_height)
+            .max_by_key(|&position| height(&self.entries[position]));
+        (0..self.entries.len())
+            .filter(|&position| Some(position) != below_tip)
+            .min_by_key(|&position| height(&self.entries[position]))
+            .or(below_tip)
+            .unwrap_or(0)
+    }
+
+    fn insert(
+        &mut self,
+        checkpoint: BranchStateCheckpoint,
+        anchor: BlockRecordLocator,
+        active_chain: &[[u8; 32]],
+    ) {
         let Some(charge) = checkpoint_charge(&checkpoint.state, checkpoint.path.capacity()) else {
             return;
         };
@@ -4263,7 +4296,7 @@ impl BranchCheckpointCache {
         while self.entries.len() >= MAX_BRANCH_STATE_CHECKPOINTS
             || self.charged_bytes > MAX_BRANCH_STATE_CHECKPOINT_BYTES - charge
         {
-            self.remove(0);
+            self.remove(self.victim(active_chain));
         }
         self.charged_bytes += charge;
         self.entries.push_back(CachedBranchCheckpoint {
@@ -8801,7 +8834,8 @@ impl Node {
             return;
         }
         let anchor = self.index.blocks[&checkpoint.block_id].locator;
-        self.branch_checkpoints.insert(checkpoint, anchor);
+        self.branch_checkpoints
+            .insert(checkpoint, anchor, &self.index.active_chain);
     }
 
     /// Seed a recent verified active state for shallow forks. Clone only at a
@@ -8833,7 +8867,8 @@ impl Node {
                 || self.branch_checkpoints.charged_bytes
                     > MAX_BRANCH_STATE_CHECKPOINT_BYTES - charge)
         {
-            self.branch_checkpoints.remove(0);
+            let position = self.branch_checkpoints.victim(&self.index.active_chain);
+            self.branch_checkpoints.remove(position);
         }
         let checkpoint = BranchStateCheckpoint {
             context: self.branch_state_context(),
@@ -15857,6 +15892,93 @@ mod tests {
         submit_shared_block(&shared, candidate.clone(), now).unwrap();
         assert_eq!(verifier.replay_state_blocks.load(Ordering::Relaxed), 15);
         assert!(shared.lock().unwrap().index.contains(candidate.block_id()));
+        drop(shared);
+        clean_test_dir(&path);
+    }
+
+    /// Mines the next active block at `height` and submits it.
+    fn extend_fork_cache_chain(shared: &Arc<Mutex<Node>>, height: u64) -> Block {
+        let now = DEVNET_GENESIS_TIMESTAMP + height * 60;
+        let mut node = shared.lock().unwrap();
+        let block = mined_child(&node, node.state.tip(), now, height as u8);
+        node.submit_block(block.clone(), now).unwrap();
+        block
+    }
+
+    /// Submits another block at `height` on `parent` the way a peer's
+    /// competing block arrives.
+    fn submit_competing_block(
+        shared: &Arc<Mutex<Node>>,
+        parent: [u8; 32],
+        height: u64,
+        miner_seed: u8,
+    ) -> Block {
+        let now = DEVNET_GENESIS_TIMESTAMP + height * 60;
+        let block = mined_child(&shared.lock().unwrap(), parent, now, miner_seed);
+        submit_shared_block(shared, block.clone(), now).unwrap();
+        block
+    }
+
+    #[test]
+    fn losing_blocks_do_not_push_out_the_active_chain_checkpoints() {
+        let (node, path, _) = branch_checkpoint_fixture("checkpoint-losing-blocks", 0);
+        let verifier = node.block_preverifier.clone();
+        let shared = Arc::new(Mutex::new(node));
+        let mut active = Vec::new();
+        for height in 1..=40 {
+            active.push(extend_fork_cache_chain(&shared, height).block_id());
+        }
+        // Four losing blocks inside one 16-block window, each beside the
+        // active block at its height. Each one's state is cached.
+        for height in 41..=44 {
+            let parent = *active.last().unwrap();
+            active.push(extend_fork_cache_chain(&shared, height).block_id());
+            submit_competing_block(&shared, parent, height, 0xb0 + height as u8);
+        }
+        let parent = *active.last().unwrap();
+        extend_fork_cache_chain(&shared, 45);
+        let before = verifier.replay_state_blocks.load(Ordering::Relaxed);
+        submit_competing_block(&shared, parent, 45, 0xc0);
+        assert_eq!(
+            verifier.replay_state_blocks.load(Ordering::Relaxed) - before,
+            12,
+            "a block competing with the tip must start from the checkpoint at height 32"
+        );
+        drop(shared);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn chain_switch_and_losing_blocks_keep_a_checkpoint_below_the_tip() {
+        let (node, path, _) = branch_checkpoint_fixture("checkpoint-switch-losing", 0);
+        let verifier = node.block_preverifier.clone();
+        let shared = Arc::new(Mutex::new(node));
+        let mut active = Vec::new();
+        for height in 1..=33 {
+            active.push(extend_fork_cache_chain(&shared, height).block_id());
+        }
+        // A second block at height 33 loses, then its child wins: the chain
+        // switches and the old tip's state is cached.
+        let side = submit_competing_block(&shared, active[31], 33, 0xb1);
+        let winner = submit_competing_block(&shared, side.block_id(), 34, 0xb2);
+        assert_eq!(shared.lock().unwrap().state.tip(), winner.block_id());
+        active.truncate(32);
+        active.extend([side.block_id(), winner.block_id()]);
+        for height in 35..=48 {
+            let parent = *active.last().unwrap();
+            active.push(extend_fork_cache_chain(&shared, height).block_id());
+            if [35, 40, 42, 44].contains(&height) {
+                submit_competing_block(&shared, parent, height, 0xb0 + height as u8);
+            }
+        }
+        // The tip is at a checkpoint height, so its own state was just cached.
+        let before = verifier.replay_state_blocks.load(Ordering::Relaxed);
+        submit_competing_block(&shared, active[46], 48, 0xc1);
+        assert_eq!(
+            verifier.replay_state_blocks.load(Ordering::Relaxed) - before,
+            13,
+            "a block competing with the tip must start from the checkpoint at height 34"
+        );
         drop(shared);
         clean_test_dir(&path);
     }

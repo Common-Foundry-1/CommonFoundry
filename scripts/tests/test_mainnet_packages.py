@@ -511,18 +511,18 @@ class WindowsReleaseExceptionTests(unittest.TestCase):
         self.commit = "a" * 40
         self.binary = pe_x86_64_fixture(b"owner-authorized Windows input")
         self.identity = {"bytes": len(self.binary), "sha256": hashlib.sha256(self.binary).hexdigest()}
-        self.exception = {"schema": "CMFD_WINDOWS_RELEASE_EXCEPTION_V1", "package_version": "1.0.21",
+        self.exception = {"schema": "CMFD_WINDOWS_RELEASE_EXCEPTION_V1", "package_version": "1.0.25",
                           "source_commit": self.commit, "files": {name + ".exe": dict(self.identity) for name in
                           ("cmfd-launch", "cmfd-node", "cmfd-miner", "common-foundry-wallet")}}
 
     def test_exception_is_bound_to_one_version_source_and_complete_inventory(self):
-        self.assertEqual(packages.validate_unsigned_windows_exception(packages.canonical(self.exception), "1.0.21", self.commit), self.exception["files"])
-        for version, commit in (("1.0.24", self.commit), ("1.0.21", "b" * 40)):
+        self.assertEqual(packages.validate_unsigned_windows_exception(packages.canonical(self.exception), "1.0.25", self.commit), self.exception["files"])
+        for version, commit in (("1.0.24", self.commit), ("1.0.25", "b" * 40)):
             with self.assertRaises(packages.Error):
                 packages.validate_unsigned_windows_exception(packages.canonical(self.exception), version, commit)
         del self.exception["files"]["cmfd-miner.exe"]
         with self.assertRaises(packages.Error):
-            packages.validate_unsigned_windows_exception(packages.canonical(self.exception), "1.0.21", self.commit)
+            packages.validate_unsigned_windows_exception(packages.canonical(self.exception), "1.0.25", self.commit)
 
     def test_exact_exception_preserves_payload_and_default_authenticode_gate(self):
         with tempfile.TemporaryDirectory() as temporary:

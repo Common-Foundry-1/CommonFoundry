@@ -223,13 +223,15 @@ const MAX_QUEUED_FETCHED_PROOF_VERIFICATIONS: usize = 32;
 const FETCHED_PROOF_VERIFICATION_QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BRANCH_STATE_CHECKPOINTS: usize = 4;
 // One checkpoint's conservative charge follows the capacity of its UTXO
-// table, which doubles as the table grows: about 180 MiB from 229,377 to
-// 458,752 unspent outputs, 350 MiB up to 917,504 and 690 MiB up to 1,835,008.
-// This budget holds all four entries up to 458,752 outputs and two up to
-// 917,504. With room for only one, the tip's own checkpoint evicts every
-// usable pre-tip anchor and a shallow competing tip is rebuilt by replaying
-// from the first retained block. This caches locally validated state;
-// it does not grant proof authority or relax fork/record authentication.
+// table, which doubles as the table grows, plus per-block history of roughly
+// 100 MiB per million blocks. At 92,000 blocks it is about 180 MiB from
+// 229,377 to 458,752 unspent outputs, 350 MiB up to 917,504 and 690 MiB up
+// to 1,835,008, so this budget holds all four entries up to 458,752 outputs
+// and two up to 917,504. With room for only one, the tip's own checkpoint
+// evicts every usable pre-tip anchor and a shallow competing tip is rebuilt
+// by replaying from the first retained block. This caches locally validated
+// state; it does not grant proof authority or relax fork/record
+// authentication.
 const MAX_BRANCH_STATE_CHECKPOINT_BYTES: usize = 1024 * 1024 * 1024;
 const ACTIVE_BRANCH_CHECKPOINT_INTERVAL: u64 = 16;
 const BRANCH_CHECKPOINT_RETURN_WAIT: Duration = Duration::from_millis(250);

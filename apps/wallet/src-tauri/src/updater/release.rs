@@ -23,7 +23,7 @@ use serde::Deserialize;
 use super::sshsig::{self, ReleaseKeySlot, SshSigError};
 
 /// Where releases are published.
-pub(crate) const PRIMARY_REPO: &str = "JustAResearcher/CommonFoundry-Binaries";
+pub(crate) const PRIMARY_REPO: &str = "Common-Foundry-1/CommonFoundry-Binaries";
 /// Used only when the primary repo cannot be reached at all (see [`discover`]).
 pub(crate) const MIRROR_REPO: &str = "Common-Foundry-1/CommonFoundry";
 
@@ -1275,7 +1275,7 @@ mod tests {
                 assert_eq!(
                     release.asset_url,
                     format!(
-                        "https://github.com/JustAResearcher/CommonFoundry-Binaries/releases/download/v1.0.15/{}",
+                        "https://github.com/Common-Foundry-1/CommonFoundry-Binaries/releases/download/v1.0.15/{}",
                         release.asset_name
                     )
                 );
@@ -1634,7 +1634,7 @@ mod tests {
     fn urls_are_built_only_from_constants_and_parsed_versions() {
         assert_eq!(
             listing_url(PRIMARY_REPO, 2),
-            "https://api.github.com/repos/JustAResearcher/CommonFoundry-Binaries/releases?per_page=30&page=2"
+            "https://api.github.com/repos/Common-Foundry-1/CommonFoundry-Binaries/releases?per_page=30&page=2"
         );
         assert_eq!(
             download_url(MIRROR_REPO, V15, SUMS_NAME),

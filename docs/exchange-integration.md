@@ -545,7 +545,10 @@ an exchange balance.
 ### The served chain and the validated height
 
 On mainnet, nodes independently re-execute legacy block work above the release
-checkpoint through block 67,534. Starting at block 67,535, nodes verify the
+checkpoint through block 67,534. From 1.0.25 the release checkpoint is block
+67,534 itself: blocks up to it must match the release's pinned list, no legacy
+block work is re-executed, and the first-start wait described below applies
+only to earlier versions. Starting at block 67,535, nodes verify the
 complete compact proof to validate work. `getblockchaininfo` reports
 `work_rule.enforced` for both validation paths when the work checker is installed.
 The exchange wallet also requires a ready engine and a node that has not halted.

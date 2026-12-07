@@ -3669,20 +3669,20 @@ pub(crate) mod tests {
         let v4 = ForgeMatrixV4CandidateParameters::for_network(COMPACT_MAINNET_NETWORK_ID).unwrap();
         for height in [ACTIVATION - 1, ACTIVATION, ACTIVATION + 1] {
             assert!(work_rule_enforced(
-                &rule,
+                rule,
                 true,
                 PowParameters::V4Candidate(v4),
                 height
             ));
             assert!(!work_rule_enforced(
-                &rule,
+                rule,
                 false,
                 PowParameters::V4Candidate(v4),
                 height
             ));
         }
         assert!(!work_rule_enforced(
-            &rule,
+            rule,
             true,
             PowParameters::V4Candidate(v4.legacy_parameters()),
             ACTIVATION,

@@ -1379,7 +1379,7 @@ mod tests {
             // v1.0.14 is valid and newer than 1.0.13, but it is never even
             // fetched, and the mirror is not asked.
             assert!(!transport.asked_for("/v1.0.14/"));
-            assert!(!transport.asked_for(MIRROR_REPO));
+            assert!(!transport.asked_for(&format!("/{MIRROR_REPO}/")));
         }
     }
 
@@ -1435,7 +1435,7 @@ mod tests {
             );
             // Nothing lower is offered instead, and the mirror is not asked.
             assert!(!transport.asked_for("/v1.0.14/"));
-            assert!(!transport.asked_for(MIRROR_REPO));
+            assert!(!transport.asked_for(&format!("/{MIRROR_REPO}/")));
         }
     }
 

@@ -236,6 +236,8 @@ pub enum P2pError {
     UnexpectedMiningTemplate,
     #[error("peer returned a mining template with the wrong miner payout destination")]
     UnexpectedMiningPayout,
+    #[error("peer asked for mining templates on one connection faster than this node answers them")]
+    MiningTemplateRateLimited,
     #[error("peer polling interval must be nonzero")]
     ZeroPollInterval,
     #[error("peer service thread panicked")]
@@ -2740,6 +2742,7 @@ fn perform_respond_to_peer_inner_with_policy(
     );
 
     let mut block_was_served = false;
+    let mut template_requests = MiningTemplateRequests::default();
     loop {
         // Refresh sessions when the active chain crosses H in either direction.
         // An old binary then rejects the new greeting; an upgraded peer can
@@ -2847,6 +2850,18 @@ fn perform_respond_to_peer_inner_with_policy(
                 }
             }
             PeerMessage::GetMiningTemplate { payout } => {
+                // The miner asks once per connection. More than a few requests
+                // a second on one connection end it before the node lock is
+                // taken; the peer's reputation is not charged. A local miner
+                // and a trusted peer are not limited.
+                if !mining_template_request_allowed(
+                    trusted_peer,
+                    remote_address.ip(),
+                    &mut template_requests,
+                    Instant::now(),
+                ) {
+                    return Err(P2pError::MiningTemplateRateLimited);
+                }
                 let template = {
                     let node = lock_node(&shared)?;
                     node.build_template(payout, unix_time_seconds()?)?
@@ -3184,6 +3199,44 @@ fn outbound_reputation_penalty(error: &P2pError) -> (u16, &'static str) {
         }
         _ => (0, "no remote peer fault"),
     }
+}
+
+/// Mining-template requests answered on one connection within one second.
+const MINING_TEMPLATE_REQUESTS_PER_SECOND: u32 = 2;
+
+/// Counts one connection's mining-template requests in one-second windows.
+#[derive(Debug, Default)]
+struct MiningTemplateRequests {
+    window_started: Option<Instant>,
+    in_window: u32,
+}
+
+impl MiningTemplateRequests {
+    /// Records a request at `now`; false when it is over the limit.
+    fn allow(&mut self, now: Instant) -> bool {
+        match self.window_started {
+            Some(started) if now.saturating_duration_since(started) < Duration::from_secs(1) => {
+                self.in_window = self.in_window.saturating_add(1);
+                self.in_window <= MINING_TEMPLATE_REQUESTS_PER_SECOND
+            }
+            _ => {
+                self.window_started = Some(now);
+                self.in_window = 1;
+                true
+            }
+        }
+    }
+}
+
+/// Whether a mining-template request on this connection is answered. A
+/// trusted peer and a miner on this machine are not limited.
+fn mining_template_request_allowed(
+    trusted_peer: bool,
+    remote: IpAddr,
+    requests: &mut MiningTemplateRequests,
+    now: Instant,
+) -> bool {
+    trusted_peer || remote.to_canonical().is_loopback() || requests.allow(now)
 }
 
 fn checked_submit_deadline(start: Instant, budget: Duration) -> Result<Instant, P2pError> {
@@ -4756,6 +4809,84 @@ mod tests {
     fn test_dir(name: &str) -> PathBuf {
         let id = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("cmfd-p2p-{name}-{}-{id}", std::process::id()))
+    }
+
+    #[test]
+    fn mining_template_requests_are_limited_per_connection_second() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut requests = MiningTemplateRequests::default();
+        assert!(requests.allow(at(0)));
+        assert!(requests.allow(at(10)));
+        assert!(!requests.allow(at(20)));
+        assert!(!requests.allow(at(999)));
+        // The next second starts a new count.
+        assert!(requests.allow(at(1_000)));
+        assert!(requests.allow(at(1_500)));
+        assert!(!requests.allow(at(1_999)));
+        // A miner that asks every two seconds is never refused.
+        let mut requests = MiningTemplateRequests::default();
+        for request in 0..100 {
+            assert!(requests.allow(at(request * 2_000)));
+        }
+    }
+
+    #[test]
+    fn mining_template_limit_spares_local_and_trusted_miners_and_charges_no_reputation() {
+        let now = Instant::now();
+        let remote = IpAddr::from([203, 0, 113, 7]);
+        let mut requests = MiningTemplateRequests::default();
+        assert!(mining_template_request_allowed(
+            false,
+            remote,
+            &mut requests,
+            now
+        ));
+        assert!(mining_template_request_allowed(
+            false,
+            remote,
+            &mut requests,
+            now
+        ));
+        assert!(!mining_template_request_allowed(
+            false,
+            remote,
+            &mut requests,
+            now
+        ));
+
+        let local_v4 = IpAddr::from([127, 0, 0, 1]);
+        let local_v6 = IpAddr::from(std::net::Ipv6Addr::LOCALHOST);
+        let mapped_local = IpAddr::from(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+        for (trusted, address) in [
+            (false, local_v4),
+            (false, local_v6),
+            (false, mapped_local),
+            (true, remote),
+        ] {
+            let mut requests = MiningTemplateRequests::default();
+            for _ in 0..10 {
+                assert!(mining_template_request_allowed(
+                    trusted,
+                    address,
+                    &mut requests,
+                    now
+                ));
+            }
+        }
+
+        // Ending the connection is the whole cost: the address keeps its
+        // reputation, so a miner that reconnects is served again.
+        for handshake_complete in [false, true] {
+            assert_eq!(
+                inbound_reputation_penalty(
+                    &P2pError::MiningTemplateRateLimited,
+                    handshake_complete
+                )
+                .0,
+                0
+            );
+        }
     }
 
     fn clean_test_dir(path: &Path) {

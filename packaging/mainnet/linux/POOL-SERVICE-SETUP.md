@@ -241,6 +241,15 @@ proof under the actual service identity on the target driver before release.
 
 ## Block checks and the first start (from 1.0.16)
 
+**From 1.0.25** the release checkpoint is block 67,534, the last block before
+the fork at 67,535. Blocks up to the checkpoint must match the release's
+pinned list, and from 67,535 the node verifies each block's compact proof, so
+the first start after the upgrade has no stored blocks to re-check. That first
+start replaces `work-status.v1` in the data directory: copy the file aside
+before it. To return to an earlier release, stop the service and put the copy
+back first; without it the earlier release re-checks every block from 20,913
+to 67,534 before the pool hands out work.
+
 The pool node re-executes the work of every new block above the release
 checkpoint before it accepts the block or moves its template to it. It uses an
 idle replay worker for this only while that worker runs the release's

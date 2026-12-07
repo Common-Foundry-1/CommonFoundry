@@ -75,6 +75,17 @@ the template neither changes the firewall nor provisions a public seed.
 
 ## Block checks (from 1.0.16)
 
+**From 1.0.25** the release checkpoint is block 67,534, the last block before
+the fork at 67,535. Blocks up to the checkpoint must match the release's
+pinned list, and from 67,535 the node verifies each block's compact proof. The
+work engine described below still loads at start but has no mainnet block to
+check, and the first start after the upgrade has no stored blocks to re-check.
+That first start replaces `work-status.v1` in the data directory: copy the
+file aside before it. To return to an earlier release, stop the node and put
+the copy back first; without it the earlier release re-checks every block
+from 20,913 to 67,534, which takes days, and until then its exchange RPC
+serves only checked blocks.
+
 The node re-executes the work of every new block above the release checkpoint
 on its CPU before it accepts the block. For each block it reads the 6.4 GB
 model bank. With the default `--work-bank auto` it holds the bank in memory

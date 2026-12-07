@@ -3591,8 +3591,9 @@ pub(crate) mod tests {
         for block in &branch {
             engine.answer(block, true);
         }
+        // The branch arrives with the chain, so it is not late.
         for (offset, block) in branch.iter().enumerate() {
-            submit_shared_block(&node, block.clone(), now + 100 + offset as u64).unwrap();
+            submit_shared_block(&node, block.clone(), now + offset as u64).unwrap();
         }
         assert_eq!(engine.block_calls(), 9);
         assert_eq!(node.lock().unwrap().state.tip(), branch[4].block_id());
@@ -3640,8 +3641,9 @@ pub(crate) mod tests {
         for block in &branch[..2] {
             engine.answer(block, true);
         }
+        // The branch arrives with the chain, so it is not late.
         for (offset, block) in branch.iter().enumerate() {
-            submit_shared_block(&node, block.clone(), now + 100 + offset as u64).unwrap();
+            submit_shared_block(&node, block.clone(), now + offset as u64).unwrap();
         }
         assert_eq!(engine.block_calls(), 4);
         assert_eq!(node.lock().unwrap().state.tip(), branch[4].block_id());
@@ -4590,8 +4592,9 @@ pub(crate) mod tests {
             node.submit_block(block.clone(), now + offset as u64)
                 .unwrap();
         }
+        // The side branch arrives with the chain, so it is not late.
         for (offset, block) in side[..9].iter().enumerate() {
-            node.submit_block(block.clone(), now + 500 + offset as u64)
+            node.submit_block(block.clone(), now + offset as u64)
                 .unwrap();
         }
         assert_eq!(node.state.tip(), main[11].block_id());
@@ -4615,7 +4618,7 @@ pub(crate) mod tests {
 
         // One unchecked block nine below still makes the branch wait.
         assert!(matches!(
-            submit_shared_block(&node, side[9].clone(), now + 509),
+            submit_shared_block(&node, side[9].clone(), now + 9),
             Err(NodeError::WorkCheckPending)
         ));
         assert_eq!(engine.block_calls(), 0);
@@ -4624,7 +4627,7 @@ pub(crate) mod tests {
         // new block is checked once and the heavier branch becomes active.
         mark_verified(&node.lock().unwrap(), &side[..1]);
         for (offset, block) in side[9..].iter().enumerate() {
-            submit_shared_block(&node, block.clone(), now + 509 + offset as u64).unwrap();
+            submit_shared_block(&node, block.clone(), now + 9 + offset as u64).unwrap();
         }
         assert_eq!(engine.block_calls(), 4);
         assert_eq!(node.lock().unwrap().state.tip(), side[12].block_id());

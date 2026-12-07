@@ -19,7 +19,7 @@ use super::explorer_index::{TransactionIndex, TransactionLocation};
 use super::{
     BlockIndex, BlockRecordLocator, BlockRecordVersion, ChainState, ConsensusPowVerifier,
     EMPTY_RECORD_CHAIN_ROOT, IndexedBlock, MAX_CHAIN_STATE_SNAPSHOT_BYTES, NetworkParams, Node,
-    NodeError, ReplayLogState, SuccessorHeaderPreflight, add_chain_work, io_error,
+    NodeError, ReplayLogState, SuccessorHeaderPreflight, add_chain_work, io_error, late_branch,
     read_located_record, scan_replay_log, sync_parent_directory, verify_retained_block_log_path,
 };
 
@@ -268,6 +268,10 @@ fn load_slot(
     let mut winning_tip = params.genesis_hash;
     let mut winning_work = U512::zero();
     let mut winning_ordinal = u64::MAX;
+    // Fork choice starts at the newest pruned record, or at genesis, and
+    // decides the records after it in log order.
+    let mut fork_choice_start = params.genesis_hash;
+    let mut fork_choice_records = Vec::new();
     let mut last_locator = None;
     for ordinal in 0..record_count {
         let locator = BlockRecordLocator {
@@ -365,6 +369,11 @@ fn load_slot(
             winning_work = cumulative_work;
             winning_ordinal = locator.ordinal;
         }
+        if locator.version == BlockRecordVersion::Pruned {
+            fork_choice_start = locator.block_id;
+        } else {
+            fork_choice_records.push(locator.block_id);
+        }
         expected_offset = expected_offset
             .checked_add(locator.length)
             .ok_or_else(|| NodeError::CorruptLog("startup locator overflowed".to_owned()))?;
@@ -441,14 +450,21 @@ fn load_slot(
             ));
         }
     }
-    if state.tip() != winning_tip {
-        return Err(NodeError::CorruptLog(
-            "startup snapshot state does not match fork choice".to_owned(),
-        ));
+    // Which stored branch is active depends on the order and time its blocks
+    // arrived, so the records are decided again in log order, as a full
+    // replay decides them. A state saved by a release that chose by work
+    // alone is at the first block with the most work and is kept as it is.
+    late_branch::select_active_chain(&mut index, fork_choice_start, fork_choice_records)?;
+    if index.active_chain.last() != Some(&state.tip()) {
+        if state.tip() != winning_tip {
+            return Err(NodeError::CorruptLog(
+                "startup snapshot state does not match fork choice".to_owned(),
+            ));
+        }
+        index.active_chain = vec![index.genesis];
+        index.active_chain.extend(index.path_to(winning_tip)?);
+        index.active_work = winning_work;
     }
-    index.active_chain = vec![index.genesis];
-    index.active_chain.extend(index.path_to(winning_tip)?);
-    index.active_work = winning_work;
     validate_active_state(&state, &index)?;
     // Cached transaction locations are hints: every lookup reads and
     // authenticates the block it names. Cached address facts carry the same
@@ -478,35 +494,32 @@ fn load_slot(
     }))
 }
 
-/// The cached state belongs to the selected chain, not necessarily the last
-/// appended record. Nonwinning branches remain in the index and are still
-/// checked against every record in the complete retained-log scan on load.
+/// The cached state belongs to the active chain, not necessarily the last
+/// appended record or the stored branch with the most work: a late branch
+/// can hold more work and stay inactive. Inactive branches remain in the
+/// index and are still checked against every record in the complete
+/// retained-log scan on load.
 fn validate_active_state(state: &ChainState, index: &BlockIndex) -> Result<(), NodeError> {
-    // Equal-work arrivals do not displace the first retained winner. Match
-    // live strict-greater activation and the full-replay ordinal tie-break.
-    let winner = index.blocks.values().max_by(|left, right| {
-        left.cumulative_work
-            .cmp(&right.cumulative_work)
-            .then_with(|| right.locator.ordinal.cmp(&left.locator.ordinal))
-    });
-    let winning_tip = winner.map_or(index.genesis, |entry| entry.block_id());
-    let winning_work = winner.map_or(U512::zero(), |entry| entry.cumulative_work);
+    let active_tip = state.tip();
+    let active = index.blocks.get(&active_tip);
+    let active_work = index
+        .work_at(active_tip)
+        .ok_or_else(|| NodeError::CorruptLog("startup state is at an unknown block".to_owned()))?;
     let expected_len = usize::try_from(state.next_height()).map_err(|_| {
         NodeError::CorruptLog("startup state height does not fit this platform".to_owned())
     })?;
     let mut active_chain = vec![index.genesis];
-    active_chain.extend(index.path_to(winning_tip)?);
-    if state.tip() != winning_tip
-        || active_chain.len() != expected_len
+    active_chain.extend(index.path_to(active_tip)?);
+    if active_chain.len() != expected_len
         || index.active_chain != active_chain
-        || index.active_work != winning_work
+        || index.active_work != active_work
     {
         return Err(NodeError::CorruptLog(
             "startup state and active fork metadata disagree".to_owned(),
         ));
     }
-    if let Some(winner) = winner
-        && winner.successor_header != state.successor_header_preflight()?
+    if let Some(active) = active
+        && active.successor_header != state.successor_header_preflight()?
     {
         return Err(NodeError::CorruptLog(
             "startup active header does not match cached chain state".to_owned(),

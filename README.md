@@ -401,8 +401,9 @@ and development mining. Static peers exchange canonical blocks bidirectionally
 in bounded batches, then pull unknown mempool transactions through the same
 admission rules; transaction propagation remains pull-only. Each
 block is fully validated before it is indexed, the active branch is selected by
-strictly greater cumulative work, and the checksummed block log is replayed on
-startup to reconstruct forks and the active tip.
+strictly greater cumulative work, a branch that arrives late needs extra work
+(see `docs/devnet-0.md`), and the checksummed block log is replayed on startup
+to reconstruct forks and the active tip.
 
 The wallet, mining and transaction/block submission routes answer only
 requests whose `Host` is a `127.0.0.0/8` address, `[::1]` or `localhost` and

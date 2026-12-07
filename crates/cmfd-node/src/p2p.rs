@@ -6996,7 +6996,9 @@ mod tests {
                     transactions: template.transactions,
                 }
             };
-            crate::submit_shared_block(node, block.clone(), timestamp).unwrap();
+            // Accepted at the wall clock, as the blocks fetched below are: a
+            // competing block is then never late.
+            crate::submit_shared_block(node, block.clone(), unix_time_seconds().unwrap()).unwrap();
             block
         }
 
@@ -7199,6 +7201,97 @@ mod tests {
             session += 1;
         }
         assert!(tips_match(&source, &target));
+        listener.stop().unwrap();
+        drop(source);
+        drop(target);
+        clean_test_dir(&source_path);
+        clean_test_dir(&target_path);
+    }
+
+    #[test]
+    fn a_late_heavier_branch_is_fetched_while_held_off_and_followed_past_its_extra_work() {
+        let source_path = test_dir("late-branch-source");
+        let target_path = test_dir("late-branch-target");
+        let source = open_shared(&source_path);
+        let mut target = open_shared(&target_path);
+        let now = unix_time_seconds().unwrap();
+        // The target accepted its own block ten minutes ago. The source's
+        // branch is fetched now, so it is about ten minutes late.
+        mine(&target, 1, now - 600);
+        mine(&source, 2, now);
+        let local_tip = target.lock().unwrap().peer_hello().tip;
+        // The fetched blocks take production branch admission, on cheap
+        // deterministic V2 proofs.
+        target.lock().unwrap().profile.proof = crate::ProofProfile::ProductionV4;
+        let (listener, address) = start_listener(Arc::clone(&source), SOURCE_NONCE);
+
+        let mut source_blocks = 2_u64;
+        let mut new_blocks = 2;
+        let mut held_off_with_more_work = 0;
+        let mut restarted = false;
+        loop {
+            let report = sync_from_peer_once_inner(
+                Arc::clone(&target),
+                address,
+                test_limits(),
+                Some(TARGET_NONCE),
+            )
+            .unwrap();
+            // A held-off branch is still fetched as it grows, and only its
+            // new blocks.
+            assert_eq!(report.accepted_blocks, new_blocks);
+            let source_tip = source.lock().unwrap().peer_hello().tip;
+            let passed = {
+                let node = target.lock().unwrap();
+                let local = &node.index.blocks[&local_tip];
+                let first = node.index.ancestor_at_height(source_tip, 1).unwrap();
+                let lateness = node.index.blocks[&first].accepted_at() - local.accepted_at();
+                assert!(lateness >= 600);
+                let extra_blocks = crate::late_branch::late_branch_extra_blocks(lateness);
+                let required = local.cumulative_work
+                    + cmfd_consensus::block_work(local.locator.target).unwrap()
+                        * primitive_types::U512::from(extra_blocks);
+                let branch_work = node.index.blocks[&source_tip].cumulative_work;
+                assert!(branch_work > local.cumulative_work);
+                branch_work > required
+            };
+            assert_eq!(tips_match(&source, &target), passed);
+            if passed {
+                break;
+            }
+            assert_eq!(target.lock().unwrap().peer_hello().tip, local_tip);
+            held_off_with_more_work += 1;
+            if held_off_with_more_work == 2 {
+                // A restart while the branch is held off keeps the tip.
+                drop(target);
+                target = Arc::new(Mutex::new(
+                    Node::open_with_profile(&target_path, crate::DEVNET_PROFILE).unwrap(),
+                ));
+                assert_eq!(target.lock().unwrap().peer_hello().tip, local_tip);
+                target.lock().unwrap().profile.proof = crate::ProofProfile::ProductionV4;
+                restarted = true;
+            }
+            assert!(source_blocks < 40, "the branch never passed its extra work");
+            mine(&source, 1, now + source_blocks);
+            source_blocks += 1;
+            new_blocks = 1;
+        }
+        assert!(restarted);
+        // After the restart the branch's state was rebuilt from its blocks.
+        assert!(
+            target
+                .lock()
+                .unwrap()
+                .block_preverifier
+                .replay_state_blocks
+                .load(Ordering::Relaxed)
+                > 0
+        );
+        assert_eq!(
+            source.lock().unwrap().cumulative_work(),
+            target.lock().unwrap().cumulative_work()
+        );
+
         listener.stop().unwrap();
         drop(source);
         drop(target);

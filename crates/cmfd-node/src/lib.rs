@@ -98,6 +98,9 @@ mod explorer_resource_qualification;
 mod fast_startup_tests;
 mod history_scrub;
 pub mod honest_work;
+mod late_branch;
+#[cfg(test)]
+mod late_branch_tests;
 pub mod logging;
 #[cfg(feature = "production-v4")]
 pub mod mainnet_custody;
@@ -10441,9 +10444,18 @@ fn prepare_block(
         return Err(NodeError::StaleBlockAdmission);
     }
     if !active_candidate
-        && cumulative_work > index.active_work
         && requires_external_preverification(&params)
         && activation_chain.is_none()
+        && late_branch::decide_branch(
+            index,
+            late_branch::BranchCandidate {
+                parent,
+                height: block.challenge.height,
+                accepted_at,
+                cumulative_work,
+            },
+        )?
+        .activates
     {
         return Err(NodeError::ProductionV3Unavailable);
     }
@@ -10594,13 +10606,35 @@ fn commit_prepared(
             "prepared block metadata does not match its durable record locator".to_owned(),
         ));
     }
-    let activates = prepared.cumulative_work > index.active_work;
-    if matches!(prepared.candidate, ValidatedCandidate::Active(_)) && !activates {
-        return Err(NodeError::CorruptLog(
-            "active extension did not increase cumulative work".to_owned(),
-        ));
-    }
     let was_active = matches!(prepared.candidate, ValidatedCandidate::Active(_));
+    let activates = if was_active {
+        if prepared.cumulative_work <= index.active_work {
+            return Err(NodeError::CorruptLog(
+                "active extension did not increase cumulative work".to_owned(),
+            ));
+        }
+        true
+    } else {
+        let decision = late_branch::decide_branch(
+            index,
+            late_branch::BranchCandidate {
+                parent: prepared.parent,
+                height: prepared.height,
+                accepted_at: prepared.accepted_at,
+                cumulative_work: prepared.cumulative_work,
+            },
+        )?;
+        if !decision.activates && decision.extra_blocks != 0 {
+            tracing::info!(
+                block = %hex::encode(prepared.block_id),
+                height = prepared.height,
+                lateness_seconds = decision.lateness_seconds,
+                extra_blocks = decision.extra_blocks,
+                "a late branch holds more work but not the extra work its lateness requires; the active chain stays"
+            );
+        }
+        decision.activates
+    };
     let mut externally_prepared_chain = prepared.activation_chain.take();
     let next_active_chain = if activates && !was_active {
         if let Some(chain) = externally_prepared_chain.take() {
@@ -13076,11 +13110,6 @@ fn replay_log_into(
         0,
         Some(proof_total),
     );
-    let (mut winning_tip, mut winning_work, mut winning_record_index) =
-        match index.blocks.get(&root) {
-            Some(entry) => (root, entry.cumulative_work, entry.locator.ordinal),
-            None => (params.genesis_hash, U512::zero(), u64::MAX),
-        };
     let mut stack = vec![ReplayDfsFrame {
         block_id: root,
         next_child: 0,
@@ -13273,13 +13302,6 @@ fn replay_log_into(
                     record.ordinal
                 )));
             }
-            if cumulative_work > winning_work
-                || (cumulative_work == winning_work && record.ordinal < winning_record_index)
-            {
-                winning_tip = block_id;
-                winning_work = cumulative_work;
-                winning_record_index = record.ordinal;
-            }
             stack.push(ReplayDfsFrame {
                 block_id,
                 next_child: 0,
@@ -13380,20 +13402,23 @@ fn replay_log_into(
         ));
     }
     startup_progress::report(startup_progress::Phase::PreparingBalances, 0, None);
-    let mut active_chain = Vec::with_capacity(
-        usize::try_from(
-            index
-                .blocks
-                .get(&winning_tip)
-                .map_or(0, |entry| entry.height()),
-        )
-        .unwrap_or(0)
-        .saturating_add(1),
-    );
-    active_chain.push(index.genesis);
-    active_chain.extend(index.path_to(winning_tip)?);
-    index.active_chain = active_chain;
-    index.active_work = winning_work;
+    // The traversal above visits forks in tree order. The active chain is
+    // chosen by deciding the records again in the order they were appended,
+    // as the running node decided them.
+    late_branch::select_active_chain(
+        index,
+        root,
+        scanned
+            .records
+            .iter()
+            .filter(|record| record.version != BlockRecordVersion::Pruned)
+            .map(|record| record.block_id),
+    )?;
+    let winning_tip = index
+        .active_chain
+        .last()
+        .copied()
+        .unwrap_or(params.genesis_hash);
     replay_indexed_state_to(
         log,
         path,

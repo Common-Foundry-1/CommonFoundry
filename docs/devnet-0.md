@@ -803,7 +803,8 @@ For an isolated fork-choice exercise, start A and B without `--peer`, mine a
 different branch into each directory, and give one branch strictly more
 cumulative work. Restart either one with the other as a static peer. Both must
 retain a local tip on equal work and switch only when the competing branch has
-strictly greater cumulative work.
+strictly greater cumulative work. A branch mined before the restart arrives
+late and also needs the extra work described below.
 
 ## Mempool, fork choice, and persistence
 
@@ -827,7 +828,16 @@ that peer session; later polling rounds and the inbound listener continue.
 
 Every received block is fully consensus-validated before indexing. Valid side
 branches are retained, and the active tip changes only for strictly greater
-cumulative work; an equal-work branch does not replace the current tip. The
+cumulative work; an equal-work branch does not replace the current tip. A
+branch that arrives late needs extra work on top of that. A branch block is
+late by the time between the node accepting its own block at that height and
+accepting the branch block, and the largest such delay in the branch counts.
+Up to 60 seconds costs nothing; each further started 60 seconds costs the work
+of one more block, measured at the first active block above the fork point, up
+to 30 blocks. A block on the active tip is never late. This is local node
+policy, not a validity rule: the node decides its stored blocks again in the
+order it appended them when it starts, so a restart keeps the same active
+chain. The
 node stores the immutable consensus fingerprint in `network.meta` and accepted
 blocks, including side branches, in an append-only checksummed `blocks.log`.
 Startup verifies canonical encodings, checksums, and consensus rules before

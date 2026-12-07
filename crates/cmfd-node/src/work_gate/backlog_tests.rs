@@ -829,11 +829,12 @@ fn a_deep_heavier_branch_is_followed_one_checked_block_at_a_time() {
         let calls = engine.block_calls();
 
         // Each branch block is offered again after a refusal, as a peer
-        // would; one too deep waits for the background check.
+        // would; one too deep waits for the background check. The branch
+        // arrives with the stored chain, so it is not late.
         let mut backlog = WorkBacklog::new();
         let mut waits = 0;
         for (offset, block) in branch.iter().enumerate() {
-            let at = now + 1_000 + offset as u64;
+            let at = now + offset as u64;
             match submit_shared_block(&node, block.clone(), at) {
                 Ok(_) => {}
                 Err(NodeError::WorkCheckPending) => {
@@ -1644,7 +1645,8 @@ fn a_side_block_one_engine_finds_wrong_holds_its_branch_until_a_later_start_chec
     let (path, node) = devnet("backlog-side-unsettled");
     let node = shared(node);
     store_before_the_rule(&node, &chain, now);
-    store_before_the_rule(&node, &branch, now + 100);
+    // The branch arrives with the chain, so it is not late.
+    store_before_the_rule(&node, &branch, now);
     // Two more blocks make the branch the heavier one.
     let extension = mine(&mut fork, 2, now + 200);
 
@@ -1663,7 +1665,7 @@ fn a_side_block_one_engine_finds_wrong_holds_its_branch_until_a_later_start_chec
     // The heavier extension waits for its unchecked ancestor, which is not
     // computed again in this run.
     assert!(matches!(
-        submit_shared_block(&node, extension[0].clone(), now + 200),
+        submit_shared_block(&node, extension[0].clone(), now + 4),
         Err(NodeError::WorkCheckPending)
     ));
     assert!(drain(&node).is_empty());
@@ -1688,7 +1690,7 @@ fn a_side_block_one_engine_finds_wrong_holds_its_branch_until_a_later_start_chec
         Some(WorkStatus::Verified)
     );
     for (offset, block) in extension.iter().enumerate() {
-        submit_shared_block(&node, block.clone(), now + 200 + offset as u64).unwrap();
+        submit_shared_block(&node, block.clone(), now + 4 + offset as u64).unwrap();
     }
     assert_eq!(node.lock().unwrap().state.tip(), extension[1].block_id());
     assert_eq!(validated(&node), Some(6));

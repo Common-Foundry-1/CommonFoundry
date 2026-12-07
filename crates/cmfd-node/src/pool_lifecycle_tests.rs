@@ -715,7 +715,9 @@ fn bonus_scan_mark_restarts_below_a_reorganized_height_without_reversing_funding
     {
         let mut node = node.lock().unwrap();
         for block in branch {
-            node.submit_block(block, now).unwrap();
+            // Accepted when the block it competes with was, so it is not late.
+            let accepted_at = block.challenge.timestamp;
+            node.submit_block(block, accepted_at).unwrap();
         }
         assert_eq!(
             node.state.next_height(),

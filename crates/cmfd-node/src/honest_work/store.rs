@@ -5,7 +5,9 @@
 //! file to one network and one release checkpoint, then fixed-size records,
 //! each with its own check value. A torn or damaged record is ignored, so the
 //! block it named is simply checked again; nothing is trusted from it. A file
-//! for another network or checkpoint is replaced by an empty one.
+//! for another network or checkpoint is replaced by an empty one; one with
+//! records for another release checkpoint of this network is first moved
+//! aside ([`kept_store_name`]), so the release it belongs to can use it again.
 //!
 //! A match this node did not compute itself (a pool's own replay result) is
 //! recorded as provisional: it admits the block like a verified one, but the
@@ -93,6 +95,17 @@ pub struct WorkStatusLoad {
     pub damaged_records: u64,
     /// Bytes of an incomplete last record, removed from the file.
     pub torn_bytes: u64,
+    /// The checkpoint height of the store this one replaced, if that store is
+    /// kept beside it (see [`kept_store_name`]).
+    pub kept_checkpoint: Option<u64>,
+}
+
+/// File name under which a store with records for another release checkpoint
+/// of the same network is kept when [`WorkStatusStore::open`] replaces it.
+/// The release it belongs to reads it as before once it is put back as
+/// [`WORK_STATUS_FILE`].
+pub fn kept_store_name(checkpoint_height: u64) -> String {
+    format!("{WORK_STATUS_FILE}.checkpoint-{checkpoint_height}")
 }
 
 /// The persisted verified/invalid set for one network and release checkpoint.
@@ -199,6 +212,9 @@ impl WorkStatusStore {
             _ => {
                 load.started_empty = true;
                 remove_catch_up_grants(path)?;
+                if let Some(bytes) = &bytes {
+                    load.kept_checkpoint = keep_replaced_store(path, bytes, network_id);
+                }
                 store.rewrite()?;
             }
         }
@@ -608,6 +624,42 @@ impl WorkStatusStore {
         fs::rename(temporary, &self.path)?;
         sync_parent(&self.path)
     }
+}
+
+/// Moves the store at `path`, whose content is `bytes`, aside under
+/// [`kept_store_name`] if it holds records for another release checkpoint of
+/// `network_id`. Returns that checkpoint's height if a kept copy is then in
+/// place. A kept copy at least as large stays instead: a release started
+/// without its store checks the blocks again, and that newer store holds
+/// less. Best effort: a failure is logged and the store is replaced as before.
+fn keep_replaced_store(path: &Path, bytes: &[u8], network_id: [u8; 32]) -> Option<u64> {
+    if bytes.len() <= HEADER_BYTES
+        || bytes[..8] != STATUS_MAGIC
+        || bytes[8..40] != network_id
+        || bytes[80..HEADER_BYTES] != check_value(STATUS_CHECK_DOMAIN, &bytes[..80])
+    {
+        return None;
+    }
+    let checkpoint_height = u64::from_le_bytes(bytes[40..48].try_into().expect("eight bytes"));
+    let kept = path.with_file_name(kept_store_name(checkpoint_height));
+    let fuller_kept = fs::metadata(&kept)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() >= bytes.len() as u64);
+    if !fuller_kept && let Err(error) = fs::rename(path, &kept) {
+        tracing::warn!(
+            target: "work_rule",
+            path = %kept.display(),
+            %error,
+            "the work-status store of another release checkpoint could not be kept; it is replaced"
+        );
+        return None;
+    }
+    tracing::info!(
+        target: "work_rule",
+        path = %kept.display(),
+        checkpoint_height,
+        "the work-status store of another release checkpoint is kept; put back as work-status.v1, that release reads it as before"
+    );
+    Some(checkpoint_height)
 }
 
 /// Removes the catch-up grant file beside the store at `store_path`, and its
@@ -1093,6 +1145,110 @@ mod tests {
         let (store, load) = open(&path);
         assert!(load.started_empty);
         assert_eq!(store.status(&id(1)), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_store_for_another_checkpoint_of_this_network_is_kept() {
+        let dir = test_dir("kept");
+        let path = dir.join(WORK_STATUS_FILE);
+        let kept = dir.join(kept_store_name(CHECKPOINT));
+        let (mut store, _) = open(&path);
+        store.mark_verified(201, id(1)).unwrap();
+        store.mark_verified(202, id(2)).unwrap();
+        drop(store);
+        let complete = fs::read(&path).unwrap();
+
+        // A release with another checkpoint starts empty and keeps the old
+        // store.
+        let (store, load) = WorkStatusStore::open(&path, NETWORK, CHECKPOINT + 100, id(7)).unwrap();
+        assert!(load.started_empty);
+        assert_eq!(load.kept_checkpoint, Some(CHECKPOINT));
+        assert_eq!(store.status(&id(1)), None);
+        drop(store);
+        assert_eq!(fs::metadata(&path).unwrap().len(), HEADER_BYTES as u64);
+        assert_eq!(fs::read(&kept).unwrap(), complete);
+
+        // The earlier release, started without its store, replaces the empty
+        // one (nothing to keep) and has checked less than the kept copy holds.
+        let (mut store, load) = open(&path);
+        assert!(load.started_empty);
+        assert_eq!(load.kept_checkpoint, None);
+        assert!(!dir.join(kept_store_name(CHECKPOINT + 100)).exists());
+        store.mark_verified(201, id(1)).unwrap();
+        drop(store);
+        // The next upgrade leaves the fuller kept copy in place.
+        let (store, load) = WorkStatusStore::open(&path, NETWORK, CHECKPOINT + 100, id(7)).unwrap();
+        assert!(load.started_empty);
+        assert_eq!(load.kept_checkpoint, Some(CHECKPOINT));
+        drop(store);
+        assert_eq!(fs::read(&kept).unwrap(), complete);
+
+        // Put back, the earlier release reads it as before.
+        fs::copy(&kept, &path).unwrap();
+        let (mut store, load) = open(&path);
+        assert_eq!(load, WorkStatusLoad::default());
+        assert_eq!(store.status(&id(2)), Some(WorkStatus::Verified));
+        // A store that holds more than the kept copy takes its place.
+        store.mark_verified(203, id(3)).unwrap();
+        drop(store);
+        let fuller = fs::read(&path).unwrap();
+        let (store, load) = WorkStatusStore::open(&path, NETWORK, CHECKPOINT + 100, id(7)).unwrap();
+        assert_eq!(load.kept_checkpoint, Some(CHECKPOINT));
+        drop(store);
+        assert_eq!(fs::read(&kept).unwrap(), fuller);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_store_with_records_for_this_network_is_kept_and_a_failure_does_not_stop_the_open() {
+        let dir = test_dir("not-kept");
+        let path = dir.join(WORK_STATUS_FILE);
+        let (mut store, _) = open(&path);
+        store.mark_verified(201, id(1)).unwrap();
+        drop(store);
+        let clean = fs::read(&path).unwrap();
+        let other = dir.join("other");
+        let (mut store, _) =
+            WorkStatusStore::open(&other, [0x12; 32], CHECKPOINT, CHECKPOINT_ID).unwrap();
+        store.mark_verified(201, id(1)).unwrap();
+        drop(store);
+        let other_network = fs::read(&other).unwrap();
+        fs::remove_file(&other).unwrap();
+        let mut damaged_network = clean.clone();
+        damaged_network[9] ^= 0x01;
+        let mut damaged_checkpoint = clean.clone();
+        damaged_checkpoint[41] ^= 0x01;
+
+        // A missing file, a damaged header and another network leave no kept
+        // file.
+        for (label, bytes) in [
+            ("missing", None),
+            ("damaged network", Some(damaged_network)),
+            ("damaged checkpoint", Some(damaged_checkpoint)),
+            ("another network", Some(other_network)),
+        ] {
+            match &bytes {
+                Some(bytes) => fs::write(&path, bytes).unwrap(),
+                None => fs::remove_file(&path).unwrap(),
+            }
+            let (store, load) =
+                WorkStatusStore::open(&path, NETWORK, CHECKPOINT + 100, id(7)).unwrap();
+            assert!(load.started_empty, "{label}");
+            assert_eq!(load.kept_checkpoint, None, "{label}");
+            drop(store);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "{label}");
+        }
+
+        // The old store cannot be moved aside: the open still succeeds and
+        // replaces it.
+        fs::write(&path, &clean).unwrap();
+        fs::create_dir(dir.join(kept_store_name(CHECKPOINT))).unwrap();
+        let (store, load) = WorkStatusStore::open(&path, NETWORK, CHECKPOINT + 100, id(7)).unwrap();
+        assert!(load.started_empty);
+        assert_eq!(load.kept_checkpoint, None);
+        drop(store);
+        assert_eq!(fs::metadata(&path).unwrap().len(), HEADER_BYTES as u64);
         fs::remove_dir_all(dir).unwrap();
     }
 

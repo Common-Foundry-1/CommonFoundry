@@ -54,7 +54,11 @@ started with fewer threads, for example `--work-threads 2`.
 
 From 1.0.25 the release checkpoint is block 67,534, the last block before the
 fork at 67,535, so the wallet no longer re-executes the work of any mainnet
-block. The rest of this section applies to earlier versions.
+block. Its first start keeps the earlier version's record of checked blocks in
+the data folder as `work-status.v1.checkpoint-20912`. An earlier version uses
+that record again if, while the wallet is closed, the file is put back as
+`work-status.v1`; without it the earlier version checks those blocks again.
+The rest of this section applies to earlier versions.
 
 Verifying. Coins in blocks that are not checked yet show as **Verifying**.
 They count in the total balance but cannot be sent or consolidated until those

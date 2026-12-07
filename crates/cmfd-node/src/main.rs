@@ -3146,6 +3146,7 @@ fn install_work_engines(
                         "gpu_qualified": gpu_ready,
                         "qualification_seconds": started.elapsed().as_secs_f64(),
                         "store_started_empty": load.started_empty,
+                        "store_kept_checkpoint": load.kept_checkpoint,
                         "store_damaged_records": load.damaged_records,
                         "store_torn_bytes": load.torn_bytes,
                     }

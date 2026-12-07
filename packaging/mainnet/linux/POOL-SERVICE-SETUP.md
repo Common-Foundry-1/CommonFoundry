@@ -245,10 +245,11 @@ proof under the actual service identity on the target driver before release.
 the fork at 67,535. Blocks up to the checkpoint must match the release's
 pinned list, and from 67,535 the node verifies each block's compact proof, so
 the first start after the upgrade has no stored blocks to re-check. That first
-start replaces `work-status.v1` in the data directory: copy the file aside
-before it. To return to an earlier release, stop the service and put the copy
-back first; without it the earlier release re-checks every block from 20,913
-to 67,534 before the pool hands out work.
+start replaces `work-status.v1` in the data directory and keeps the old file
+beside it as `work-status.v1.checkpoint-20912`. To return to an earlier
+release, stop the service and put that file back as `work-status.v1` first;
+without it the earlier release re-checks every block from 20,913 to 67,534
+before the pool hands out work.
 
 The pool node re-executes the work of every new block above the release
 checkpoint before it accepts the block or moves its template to it. It uses an

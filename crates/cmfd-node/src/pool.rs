@@ -7289,6 +7289,18 @@ impl PoolClient {
             ),
         }
     }
+
+    /// Returns a message that has already arrived, without waiting for one.
+    pub fn try_receive(&mut self) -> Result<Option<PoolClientEvent>, PoolError> {
+        self.stream.sock.set_nonblocking(true)?;
+        let received = self.receive();
+        self.stream.sock.set_nonblocking(false)?;
+        match received {
+            Ok(event) => Ok(Some(event)),
+            Err(PoolError::Io(error)) if is_timeout(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 fn wait_for_share_result<F, C>(

@@ -407,6 +407,47 @@ impl Drop for MainnetSerialProofLease<'_> {
 struct SearchWorkerState {
     replay: PersistentWorker,
     next_attempt: u64,
+    digest_mode: SearchDigestMode,
+    resumable: Option<ReplayedSearchBatch>,
+}
+
+/// Whether a search batch may take its final-activation digests from the
+/// replay worker's GPU instead of reading the activations back and hashing
+/// them here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchDigestMode {
+    /// Not compared on the current worker process yet.
+    Unchecked,
+    /// The worker process running after `restarts` restarts returned the same
+    /// digests as this process computed from its final activations.
+    Checked { restarts: u64 },
+    /// A comparison failed or the worker has no digest command: digests are
+    /// computed here for the rest of this searcher's life.
+    Unavailable,
+}
+
+/// A replayed search batch whose lanes after a reported share are still
+/// unread. A search that resumes at the next nonce of the same challenge
+/// reads them from here instead of replaying them again.
+#[derive(Debug)]
+struct ReplayedSearchBatch {
+    first_nonce: u64,
+    next_lane: usize,
+    challenge_digests: Vec<[u8; 32]>,
+    final_activation_digests: Vec<[u8; 32]>,
+}
+
+impl ReplayedSearchBatch {
+    /// Whether the next unread lane is `start_nonce` of `job`'s challenge.
+    fn resumes_at(&self, job: &PoolJob, start_nonce: u64) -> bool {
+        self.first_nonce.wrapping_add(self.next_lane as u64) == start_nonce
+            && self.challenge_digests.get(self.next_lane)
+                == Some(&forgematrix_v4_challenge_digest(
+                    &job.challenge,
+                    start_nonce,
+                    PRODUCTION_V4_MODEL_MANIFEST_DIGEST,
+                ))
+    }
 }
 
 /// A long-lived worker process that is restarted when it dies or stops
@@ -1391,6 +1432,8 @@ impl ProductionV4PersistentPoolSearcher {
             state: Mutex::new(SearchWorkerState {
                 replay,
                 next_attempt: 0,
+                digest_mode: SearchDigestMode::Unchecked,
+                resumable: None,
             }),
         })
     }
@@ -1408,11 +1451,106 @@ impl ProductionV4PersistentPoolSearcher {
             });
         }
         validate_search_job(self.expected_network_id, job)?;
-        let batch_size = bounded_batch_size(start_nonce, self.batch_size);
         let mut state = self
             .state
             .lock()
             .map_err(|_| pool_replay_failure("persistent search worker lock is poisoned"))?;
+        if let Some(batch) = state.resumable.take()
+            && batch.resumes_at(job, start_nonce)
+        {
+            return Ok(read_replayed_search_batch(job, batch, &mut state.resumable));
+        }
+        let batch_size = bounded_batch_size(start_nonce, self.batch_size);
+        let challenge_digests: Vec<[u8; 32]> = (0..batch_size)
+            .map(|lane| {
+                forgematrix_v4_challenge_digest(
+                    &job.challenge,
+                    start_nonce.wrapping_add(u64::from(lane)),
+                    PRODUCTION_V4_MODEL_MANIFEST_DIGEST,
+                )
+            })
+            .collect();
+        let final_activation_digests =
+            self.replay_final_activation_digests(&mut state, &challenge_digests)?;
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(PoolWorkSearchResult::Cancelled {
+                attempts_completed: u64::from(batch_size),
+                next_nonce: start_nonce.wrapping_add(u64::from(batch_size)),
+            });
+        }
+        let batch = ReplayedSearchBatch {
+            first_nonce: start_nonce,
+            next_lane: 0,
+            challenge_digests,
+            final_activation_digests,
+        };
+        Ok(read_replayed_search_batch(job, batch, &mut state.resumable))
+    }
+
+    /// Replays one lane per challenge digest and returns the lanes'
+    /// final-activation digests. They come from the worker's GPU once the
+    /// current worker process has returned the same digests as were computed
+    /// here from its final activations.
+    fn replay_final_activation_digests(
+        &self,
+        state: &mut SearchWorkerState,
+        challenge_digests: &[[u8; 32]],
+    ) -> Result<Vec<[u8; 32]>, PoolError> {
+        let restarts = state.replay.running_restarts()?;
+        if state.digest_mode != SearchDigestMode::Unavailable
+            && state.digest_mode != (SearchDigestMode::Checked { restarts })
+        {
+            state.digest_mode = self.compare_worker_digests(state);
+        }
+        let gpu_digests = matches!(state.digest_mode, SearchDigestMode::Checked { .. });
+        self.replay_search_lanes(state, challenge_digests, gpu_digests)
+    }
+
+    /// Replays one fixed batch twice on the current worker process: once
+    /// reading the final activations back and hashing them here, once taking
+    /// the worker's GPU digests. Only identical results enable the GPU digests.
+    fn compare_worker_digests(&self, state: &mut SearchWorkerState) -> SearchDigestMode {
+        let challenge_digests: Vec<[u8; 32]> = (0..self.batch_size)
+            .map(|lane| {
+                let mut challenge_digest = [0xc5; 32];
+                challenge_digest[..4].copy_from_slice(&lane.to_le_bytes());
+                challenge_digest
+            })
+            .collect();
+        let compared = self
+            .replay_search_lanes(state, &challenge_digests, false)
+            .and_then(|expected| {
+                Ok(self.replay_search_lanes(state, &challenge_digests, true)? == expected)
+            });
+        match compared {
+            Ok(true) => SearchDigestMode::Checked {
+                restarts: state.replay.restarts,
+            },
+            Ok(false) => {
+                tracing::warn!(
+                    "the search worker's GPU digests differ from the digests of its final activations; search hashes final activations on the CPU"
+                );
+                SearchDigestMode::Unavailable
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "the search worker's GPU digests could not be compared; search hashes final activations on the CPU"
+                );
+                SearchDigestMode::Unavailable
+            }
+        }
+    }
+
+    /// Replays one lane per challenge digest in a single worker call.
+    /// `gpu_digests` selects the worker's digest command; otherwise the final
+    /// activations are read back and hashed here.
+    fn replay_search_lanes(
+        &self,
+        state: &mut SearchWorkerState,
+        challenge_digests: &[[u8; 32]],
+        gpu_digests: bool,
+    ) -> Result<Vec<[u8; 32]>, PoolError> {
         let attempt_number = state.next_attempt;
         state.next_attempt = state.next_attempt.wrapping_add(1);
         let token = format!(
@@ -1423,46 +1561,55 @@ impl ProductionV4PersistentPoolSearcher {
             scratch_directory: self.scratch_directory.clone(),
             token,
         };
+        let lanes = challenge_digests.len();
         let coefficients_path = files.path("coefficients.bin");
         let search_prefix = files.path("search");
-        let search_final_path = files.path("search-final-activation.bin");
         let coefficients_per_nonce = (PRODUCTION_V2_LAYERS as usize + 1) * 20;
-        let mut coefficients = Vec::with_capacity(coefficients_per_nonce * batch_size as usize);
-        for lane in 0..batch_size {
-            let nonce = start_nonce.wrapping_add(u64::from(lane));
-            let challenge_digest = forgematrix_v4_challenge_digest(
-                &job.challenge,
-                nonce,
-                PRODUCTION_V4_MODEL_MANIFEST_DIGEST,
-            );
-            coefficients.extend_from_slice(&forgematrix_v4_replay_coefficients(challenge_digest));
+        let mut coefficients = Vec::with_capacity(coefficients_per_nonce * lanes);
+        for challenge_digest in challenge_digests {
+            coefficients.extend_from_slice(&forgematrix_v4_replay_coefficients(*challenge_digest));
         }
-        write_new_file(&coefficients_path, &coefficients)?;
+        write_scratch_file(&coefficients_path, &coefficients)?;
+        if gpu_digests {
+            let challenges_path = files.path("challenges.bin");
+            write_scratch_file(&challenges_path, &challenge_digests.concat())?;
+            state.replay.invoke(
+                &[
+                    "RUNBATCHDIGEST".to_owned(),
+                    lanes.to_string(),
+                    self.worker_path(&coefficients_path)?,
+                    self.worker_path(&search_prefix)?,
+                    self.worker_path(&challenges_path)?,
+                ],
+                "CMFD_V4_REPLAY_DONE",
+            )?;
+            let digests = read_exact_file(&files.path("search-final-digest.bin"), lanes * 32)?;
+            return Ok(digests
+                .chunks_exact(32)
+                .map(|digest| digest.try_into().expect("32-byte chunk"))
+                .collect());
+        }
         state.replay.invoke(
             &[
                 "RUNBATCH".to_owned(),
-                batch_size.to_string(),
+                lanes.to_string(),
                 self.worker_path(&coefficients_path)?,
                 self.worker_path(&search_prefix)?,
             ],
             "CMFD_V4_REPLAY_DONE",
         )?;
         let expected_bytes = FORGEMATRIX_V4_PUBLIC_FINAL_ACTIVATION_BYTES
-            .checked_mul(batch_size as usize)
+            .checked_mul(lanes)
             .ok_or_else(|| pool_replay_failure("search-batch byte length overflow"))?;
-        let final_activations = read_exact_file(&search_final_path, expected_bytes)?;
-        if stop.load(std::sync::atomic::Ordering::Acquire) {
-            return Ok(PoolWorkSearchResult::Cancelled {
-                attempts_completed: u64::from(batch_size),
-                next_nonce: start_nonce.wrapping_add(u64::from(batch_size)),
-            });
-        }
-        inspect_search_batch(
-            self.expected_network_id,
-            job,
-            start_nonce,
-            &final_activations,
-        )
+        let final_activations =
+            read_exact_file(&files.path("search-final-activation.bin"), expected_bytes)?;
+        challenge_digests
+            .iter()
+            .zip(final_activations.chunks_exact(FORGEMATRIX_V4_PUBLIC_FINAL_ACTIVATION_BYTES))
+            .map(|(challenge_digest, final_activation)| {
+                final_activation_digest_from_bytes(*challenge_digest, final_activation)
+            })
+            .collect()
     }
 
     fn worker_path(&self, local_path: &Path) -> Result<String, PoolError> {
@@ -1646,6 +1793,13 @@ impl PersistentWorker {
             );
         }
         result
+    }
+
+    /// Starts the process if it is not running and returns the restart count
+    /// that identifies the running process.
+    fn running_restarts(&mut self) -> Result<u64, PoolError> {
+        self.running_process()?;
+        Ok(self.restarts)
     }
 
     fn running_process(&mut self) -> Result<&mut WorkerProcess, PoolError> {
@@ -2085,51 +2239,40 @@ fn bounded_batch_size(start_nonce: u64, requested: u32) -> u32 {
     }
 }
 
-fn inspect_search_batch(
-    expected_network_id: [u8; 32],
+/// Reads a replayed batch from its next unread lane up to the first share.
+/// Lanes after that share stay in `resumable` for the search that follows it.
+fn read_replayed_search_batch(
     job: &PoolJob,
-    start_nonce: u64,
-    final_activations: &[u8],
-) -> Result<PoolWorkSearchResult, PoolError> {
-    validate_search_job(expected_network_id, job)?;
-    let mut chunks = final_activations.chunks_exact(FORGEMATRIX_V4_PUBLIC_FINAL_ACTIVATION_BYTES);
-    if !chunks.remainder().is_empty()
-        || chunks.len() == 0
-        || chunks.len() > PRODUCTION_V4_POOL_SEARCH_MAX_BATCH_SIZE as usize
-    {
-        return Err(pool_replay_failure(
-            "ProductionV4 search batch has the wrong byte length",
-        ));
-    }
-    let attempts_completed = chunks.len() as u64;
-    for (lane, final_activation) in chunks.by_ref().enumerate() {
-        let nonce = start_nonce.wrapping_add(lane as u64);
-        let challenge_digest = forgematrix_v4_challenge_digest(
-            &job.challenge,
-            nonce,
-            PRODUCTION_V4_MODEL_MANIFEST_DIGEST,
-        );
-        let final_activation_digest =
-            final_activation_digest_from_bytes(challenge_digest, final_activation)?;
+    mut batch: ReplayedSearchBatch,
+    resumable: &mut Option<ReplayedSearchBatch>,
+) -> PoolWorkSearchResult {
+    let first_lane = batch.next_lane;
+    let lanes = batch.challenge_digests.len();
+    for lane in first_lane..lanes {
+        let nonce = batch.first_nonce.wrapping_add(lane as u64);
         let work_digest = forgematrix_v4_work_digest(
             PRODUCTION_V4_MODEL_MANIFEST_DIGEST,
-            challenge_digest,
-            final_activation_digest,
+            batch.challenge_digests[lane],
+            batch.final_activation_digests[lane],
         );
         if work_digest <= job.share_target {
-            return Ok(PoolWorkSearchResult::Found {
+            batch.next_lane = lane + 1;
+            if batch.next_lane < lanes {
+                *resumable = Some(batch);
+            }
+            return PoolWorkSearchResult::Found {
                 nonce,
                 work_digest,
                 meets_chain_target: work_digest <= job.challenge.target,
-                attempts_completed: lane as u64 + 1,
+                attempts_completed: (lane + 1 - first_lane) as u64,
                 next_nonce: nonce.wrapping_add(1),
-            });
+            };
         }
     }
-    Ok(PoolWorkSearchResult::Exhausted {
-        attempts_completed,
-        next_nonce: start_nonce.wrapping_add(attempts_completed),
-    })
+    PoolWorkSearchResult::Exhausted {
+        attempts_completed: (lanes - first_lane) as u64,
+        next_nonce: batch.first_nonce.wrapping_add(lanes as u64),
+    }
 }
 
 fn final_activation_digest_from_bytes(
@@ -2148,6 +2291,17 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), PoolError> {
         .map_err(replay_error)?;
     file.write_all(bytes).map_err(replay_error)?;
     file.sync_all().map_err(replay_error)
+}
+
+/// Writes a file that only the replay worker reads back within the same
+/// search, so it is not synced to disk.
+fn write_scratch_file(path: &Path, bytes: &[u8]) -> Result<(), PoolError> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(replay_error)
 }
 
 fn read_exact_file(path: &Path, expected_bytes: usize) -> Result<Vec<u8>, PoolError> {
@@ -3068,9 +3222,9 @@ mod tests {
     }
 
     #[test]
-    fn search_batch_inspection_reports_first_qualifying_nonce() {
+    fn replayed_search_batch_reports_each_share_and_resumes_after_it() {
         const ALTERNATE_NETWORK_ID: [u8; 32] = [0xa5; 32];
-        let job = PoolJob {
+        let mut job = PoolJob {
             job_id: [9; 32],
             challenge: cmfd_consensus::BlockChallenge {
                 network_id: ALTERNATE_NETWORK_ID,
@@ -3082,8 +3236,25 @@ mod tests {
             },
             share_target: [0xff; 32],
         };
-        let activations = vec![0_u8; FORGEMATRIX_V4_PUBLIC_FINAL_ACTIVATION_BYTES * 2];
-        let result = inspect_search_batch(ALTERNATE_NETWORK_ID, &job, 41, &activations).unwrap();
+        let challenge_digests = [41, 42]
+            .map(|nonce| {
+                forgematrix_v4_challenge_digest(
+                    &job.challenge,
+                    nonce,
+                    PRODUCTION_V4_MODEL_MANIFEST_DIGEST,
+                )
+            })
+            .to_vec();
+        let batch = || ReplayedSearchBatch {
+            first_nonce: 41,
+            next_lane: 0,
+            challenge_digests: challenge_digests.clone(),
+            final_activation_digests: vec![[7; 32]; 2],
+        };
+        let mut resumable = None;
+
+        // Every lane is a share: the first one is reported and the second kept.
+        let result = read_replayed_search_batch(&job, batch(), &mut resumable);
         assert!(matches!(
             result,
             PoolWorkSearchResult::Found {
@@ -3093,7 +3264,38 @@ mod tests {
                 ..
             }
         ));
-        assert!(inspect_search_batch([0x5a; 32], &job, 41, &activations).is_err());
+        let rest = resumable.take().unwrap();
+        let mut next_block = job.clone();
+        next_block.challenge.height += 1;
+        assert!(!rest.resumes_at(&job, 41));
+        assert!(!rest.resumes_at(&job, 43));
+        assert!(!rest.resumes_at(&next_block, 42));
+        assert!(rest.resumes_at(&job, 42));
+        let result = read_replayed_search_batch(&job, rest, &mut resumable);
+        assert!(matches!(
+            result,
+            PoolWorkSearchResult::Found {
+                nonce: 42,
+                attempts_completed: 1,
+                next_nonce: 43,
+                ..
+            }
+        ));
+        assert!(resumable.is_none());
+
+        // No lane is a share.
+        job.share_target = [0; 32];
+        let result = read_replayed_search_batch(&job, batch(), &mut resumable);
+        assert!(matches!(
+            result,
+            PoolWorkSearchResult::Exhausted {
+                attempts_completed: 2,
+                next_nonce: 43,
+            }
+        ));
+        assert!(resumable.is_none());
+
+        assert!(validate_search_job([0x5a; 32], &job).is_err());
         assert!(validate_search_job([0; 32], &job).is_err());
     }
 

@@ -1182,15 +1182,10 @@ impl PoolMinerStatistics {
         }
     }
 
-    fn record_search(
-        &mut self,
-        result: &PoolWorkSearchResult,
-        scheduled_work: u64,
-        elapsed: Duration,
-    ) {
+    fn record_search(&mut self, result: &PoolWorkSearchResult, elapsed: Duration) {
         self.completed_work = self
             .completed_work
-            .saturating_add(pool_search_work_completed(result, scheduled_work));
+            .saturating_add(pool_search_work_completed(result));
         self.search_time = self.search_time.saturating_add(elapsed);
     }
 
@@ -1268,25 +1263,19 @@ impl PoolMinerStatistics {
 }
 
 #[cfg(feature = "production-v4")]
-fn pool_search_work_completed(result: &PoolWorkSearchResult, scheduled_work: u64) -> u64 {
+fn pool_search_work_completed(result: &PoolWorkSearchResult) -> u64 {
+    // A search that finds a share stops at it; the search that follows reads
+    // the rest of the same GPU batch, so each lane is counted once.
     match result {
-        PoolWorkSearchResult::Found { .. } | PoolWorkSearchResult::Exhausted { .. } => {
-            scheduled_work
+        PoolWorkSearchResult::Found {
+            attempts_completed, ..
         }
-        PoolWorkSearchResult::Cancelled {
+        | PoolWorkSearchResult::Exhausted {
+            attempts_completed, ..
+        }
+        | PoolWorkSearchResult::Cancelled {
             attempts_completed, ..
         } => *attempts_completed,
-    }
-}
-
-#[cfg(feature = "production-v4")]
-fn scheduled_pool_search_work(start_nonce: u64) -> u64 {
-    let requested = u64::from(PRODUCTION_V4_POOL_SEARCH_BATCH_SIZE);
-    let remaining_after_first = u64::MAX - start_nonce;
-    if remaining_after_first < requested - 1 {
-        remaining_after_first + 1
-    } else {
-        requested
     }
 }
 
@@ -1444,22 +1433,14 @@ fn mine_production_v4_pool_session(
             job_search_time_base = statistics.search_time;
         }
         let search_started = Instant::now();
-        let scheduled_work = scheduled_pool_search_work(next_nonce);
         let result = searcher.search(&job, next_nonce, stop)?;
-        statistics.record_search(&result, scheduled_work, search_started.elapsed());
-        let (completed_work, search_micros) = statistics.work_progress();
-        client.report_work_progress(completed_work, search_micros)?;
+        statistics.record_search(&result, search_started.elapsed());
         let following_nonce = match &result {
             PoolWorkSearchResult::Found { next_nonce, .. }
             | PoolWorkSearchResult::Exhausted { next_nonce, .. }
             | PoolWorkSearchResult::Cancelled { next_nonce, .. } => *next_nonce,
         };
         next_nonce = following_nonce;
-        statistics.report_if_due(
-            client.current_job().challenge.height.saturating_sub(1),
-            report_interval,
-            gpu,
-        );
 
         let nonce = match result {
             PoolWorkSearchResult::Found {
@@ -1490,19 +1471,22 @@ fn mine_production_v4_pool_session(
             }
             PoolWorkSearchResult::Cancelled { .. } => return Ok(()),
             PoolWorkSearchResult::Exhausted { .. } => {
-                match client.receive() {
-                    Ok(PoolClientEvent::Job(_)) => {}
-                    Ok(PoolClientEvent::ShareResult(_)) => {
+                // A GPU batch ends here, so the counters cover whole batches.
+                let (completed_work, search_micros) = statistics.work_progress();
+                client.report_work_progress(completed_work, search_micros)?;
+                statistics.report_if_due(
+                    client.current_job().challenge.height.saturating_sub(1),
+                    report_interval,
+                    gpu,
+                );
+                // Take the jobs that arrived during the batch without waiting
+                // for one: the GPU is idle until the next search starts.
+                while let Some(event) = client.try_receive()? {
+                    if matches!(event, PoolClientEvent::ShareResult(_)) {
                         return Err(PoolError::InvalidMessage(
                             "pool sent an unsolicited share result".to_owned(),
                         ));
                     }
-                    Err(PoolError::Io(error))
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) => {}
-                    Err(error) => return Err(error),
                 }
                 continue;
             }
@@ -6334,27 +6318,32 @@ mod tests {
     #[cfg(feature = "production-v4")]
     #[test]
     fn pool_hashrate_counts_the_gpu_batch_and_excludes_pool_wait_time() {
-        let result = PoolWorkSearchResult::Found {
+        // One 32-lane GPU batch with a share in its first lane: the search
+        // that follows the share reads the other 31 lanes in no time.
+        let share = PoolWorkSearchResult::Found {
             nonce: 7,
             work_digest: [0x42; 32],
             meets_chain_target: true,
             attempts_completed: 1,
             next_nonce: 8,
         };
+        let rest = PoolWorkSearchResult::Exhausted {
+            attempts_completed: 31,
+            next_nonce: 39,
+        };
         let mut statistics = PoolMinerStatistics::new();
 
-        statistics.record_search(&result, 32, Duration::from_secs(2));
+        statistics.record_search(&share, Duration::from_secs(2));
+        statistics.record_search(&rest, Duration::ZERO);
         statistics.last_report = Instant::now() - Duration::from_secs(62);
 
-        assert_eq!(pool_search_work_completed(&result, 32), 32);
         assert_eq!(statistics.work_rate_since_last_report(), 16.0);
-        assert_eq!(scheduled_pool_search_work(u64::MAX), 1);
 
         let cancelled = PoolWorkSearchResult::Cancelled {
             attempts_completed: 5,
             next_nonce: 12,
         };
-        assert_eq!(pool_search_work_completed(&cancelled, 32), 5);
+        assert_eq!(pool_search_work_completed(&cancelled), 5);
     }
 
     #[cfg(feature = "production-v4")]

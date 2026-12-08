@@ -91,13 +91,16 @@ Batched search (`RUNBATCH`) uses a fused kernel on SM80 and newer: one int8
 Tensor Core GEMM per layer with the layer reduce done in registers, so the
 int32 accumulators never reach memory. Per-nonce `RUN search` and `RUN full`
 keep the classic path, so proving is unchanged. Before a `--server` worker
-reports ready, it replays two fixed lanes through both paths on its GPU and
+reports ready, it replays three fixed lanes through both paths on its GPU and
 requires identical final activations (`fused_self_check=EXACT`); any
 difference or failure disables the fused kernel for that process.
 `CMFD_FUSED=-1` forces the classic path and `CMFD_FUSED=<n>` picks a fused tile
 configuration; `CMFD_GEMM=<1..7>` overrides the classic GEMM tile for tuning.
-`RUNBATCHDIGEST` returns 32-byte GPU final-activation digests per lane; the
-miner and pool do not use it until its BLAKE3 is separately qualified. The
+`RUNBATCHDIGEST` returns 32-byte GPU final-activation digests per lane. The
+miner's pool search uses it once the running worker has returned, for one
+fixed batch, the same digests as the miner computes from that worker's final
+activations; a difference or failure keeps the search on `RUNBATCH` and CPU
+digests. Share verification does not use it. The
 fused kernel and these batch changes come from FreeForgeMiner (MIT, see
 `THIRD_PARTY_NOTICES.md`).
 

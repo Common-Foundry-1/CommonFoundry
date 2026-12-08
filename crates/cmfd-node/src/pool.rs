@@ -7272,9 +7272,9 @@ impl PoolClient {
         )
     }
 
-    /// Sends a share without waiting for the pool's answer. The answer is the
-    /// next `ShareResult`, from `try_receive` or `wait_for_share_result`;
-    /// send no other share before it has arrived.
+    /// Sends a share without waiting for the pool's answer. The answer is a
+    /// `ShareResult` naming this job and nonce, from `try_receive` or
+    /// `wait_for_share_result`.
     pub fn send_share(&mut self, job_id: [u8; 32], nonce: u64) -> Result<(), PoolError> {
         write_frame(
             &mut self.stream,

@@ -69,8 +69,7 @@ use cmfd_node::peer::{
 };
 #[cfg(feature = "production-v4")]
 use cmfd_node::pool::{
-    PoolClient, PoolClientConfig, PoolClientEvent, PoolError, PoolShareResult,
-    PoolWorkSearchResult,
+    PoolClient, PoolClientConfig, PoolClientEvent, PoolError, PoolShareResult, PoolWorkSearchResult,
 };
 #[cfg(feature = "production-v4")]
 use cmfd_node::production_v4_pool::{
@@ -1161,7 +1160,7 @@ struct PoolMinerStatistics {
     stale: u64,
     blocks: u64,
     credited_atoms: u64,
-    telemetry_warning_printed: bool,
+    telemetry_warning_printed: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "production-v4")]
@@ -1179,7 +1178,7 @@ impl PoolMinerStatistics {
             stale: 0,
             blocks: 0,
             credited_atoms: 0,
-            telemetry_warning_printed: false,
+            telemetry_warning_printed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1230,55 +1229,63 @@ impl PoolMinerStatistics {
         )
     }
 
+    /// Prints the statistics line when it is due. Asking the GPU for its
+    /// power and temperature takes tens of milliseconds, so that and the
+    /// printing run on their own thread and the search does not wait.
     fn report_if_due(&mut self, height: u64, interval: Duration, gpu: &ResolvedPoolGpu) {
         if self.last_report.elapsed() < interval {
             return;
         }
         let report_at = Instant::now();
         let rate = self.work_rate_since_last_report();
-        let telemetry = match query_nvidia_smi() {
-            Ok(telemetry) => match pool_gpu_telemetry(&telemetry, gpu) {
-                Some(value) => Some(value.clone()),
-                None => {
-                    if !self.telemetry_warning_printed {
-                        println!(
-                            "Selected GPU {} is absent from NVIDIA telemetry; mining will continue.",
-                            gpu.uuid
-                        );
-                        self.telemetry_warning_printed = true;
-                    }
-                    None
-                }
-            },
-            Err(error) => {
-                if !self.telemetry_warning_printed {
-                    println!("NVIDIA telemetry unavailable ({error}); mining will continue.");
-                    self.telemetry_warning_printed = true;
-                }
-                None
-            }
-        };
-        let power = telemetry.as_ref().and_then(|value| value.power_watts);
-        let efficiency = power
-            .filter(|value| *value > 0.0)
-            .map(|value| rate * 3_600_000.0 / value);
-        let temperature = telemetry
-            .as_ref()
-            .and_then(|value| value.temperature_celsius);
-        println!(
-            "MINER STATS | GPU {} ({}) | height {height} | hashrate {rate:.2} FW/s | accepted {} | rejected {} | stale {} | blocks {} | credit {} atoms | power {} | efficiency {} | temp {} | uptime {}",
-            gpu.physical_index,
-            gpu.uuid,
+        let (accepted, rejected, stale, blocks, credited_atoms) = (
             self.accepted,
             self.rejected,
             self.stale,
             self.blocks,
             self.credited_atoms,
-            format_metric(power, "W"),
-            format_metric(efficiency, "FW/kWh"),
-            format_metric(temperature, "C"),
-            format_duration(self.started_at.elapsed()),
         );
+        let uptime = self.started_at.elapsed();
+        let gpu = gpu.clone();
+        let warning_printed = Arc::clone(&self.telemetry_warning_printed);
+        thread::spawn(move || {
+            let telemetry = match query_nvidia_smi() {
+                Ok(telemetry) => match pool_gpu_telemetry(&telemetry, &gpu) {
+                    Some(value) => Some(value.clone()),
+                    None => {
+                        if !warning_printed.swap(true, Ordering::AcqRel) {
+                            println!(
+                                "Selected GPU {} is absent from NVIDIA telemetry; mining will continue.",
+                                gpu.uuid
+                            );
+                        }
+                        None
+                    }
+                },
+                Err(error) => {
+                    if !warning_printed.swap(true, Ordering::AcqRel) {
+                        println!("NVIDIA telemetry unavailable ({error}); mining will continue.");
+                    }
+                    None
+                }
+            };
+            let power = telemetry.as_ref().and_then(|value| value.power_watts);
+            let efficiency = power
+                .filter(|value| *value > 0.0)
+                .map(|value| rate * 3_600_000.0 / value);
+            let temperature = telemetry
+                .as_ref()
+                .and_then(|value| value.temperature_celsius);
+            println!(
+                "MINER STATS | GPU {} ({}) | height {height} | hashrate {rate:.2} FW/s | accepted {accepted} | rejected {rejected} | stale {stale} | blocks {blocks} | credit {credited_atoms} atoms | power {} | efficiency {} | temp {} | uptime {}",
+                gpu.physical_index,
+                gpu.uuid,
+                format_metric(power, "W"),
+                format_metric(efficiency, "FW/kWh"),
+                format_metric(temperature, "C"),
+                format_duration(uptime),
+            );
+        });
         self.last_completed_work = self.completed_work;
         self.last_search_time = self.search_time;
         self.last_report = report_at;
@@ -1426,7 +1433,7 @@ fn mine_production_v4_pool_session(
     let mut job_id = None;
     let mut next_nonce = 0_u64;
     let mut remote_credited_atoms = 0_u64;
-    let mut share_in_flight: Option<([u8; 32], u64)> = None;
+    let mut shares_in_flight: Vec<([u8; 32], u64)> = Vec::new();
     let mut job_started = Instant::now();
     let mut job_completed_work_base = statistics.completed_work;
     let mut job_search_time_base = statistics.search_time;
@@ -1505,22 +1512,24 @@ fn mine_production_v4_pool_session(
                 );
                 // Take what arrived during the batch without waiting for it,
                 // because the GPU is idle until the next search starts: new
-                // jobs, and the pool's answer to the share in flight.
+                // jobs, and the pool's answers to the shares in flight. A
+                // share the pool was too busy to check goes out again once
+                // per batch.
+                let mut resend = Vec::new();
                 while let Some(event) = client.try_receive()? {
                     let PoolClientEvent::ShareResult(submitted) = event else {
                         continue;
                     };
-                    let Some((share_job_id, share_nonce)) = share_in_flight.take() else {
-                        return Err(PoolError::InvalidMessage(
-                            "pool sent an unsolicited share result".to_owned(),
-                        ));
-                    };
-                    if pool_asks_to_resend_share(&submitted, share_job_id, client) {
-                        client.send_share(share_job_id, share_nonce)?;
-                        share_in_flight = Some((share_job_id, share_nonce));
+                    let share = take_share_in_flight(&mut shares_in_flight, &submitted)?;
+                    if pool_asks_to_resend_share(&submitted, share.0, client) {
+                        resend.push(share);
                     } else {
                         statistics.record_share(&submitted, &mut remote_credited_atoms);
                     }
+                }
+                for (share_job_id, share_nonce) in resend {
+                    client.send_share(share_job_id, share_nonce)?;
+                    shares_in_flight.push((share_job_id, share_nonce));
                 }
                 continue;
             }
@@ -1535,25 +1544,59 @@ fn mine_production_v4_pool_session(
             );
         }
 
-        // The search goes on while the pool checks a share, so one share is in
-        // flight at a time: the answer to an earlier one is awaited first.
-        if let Some(earlier) = share_in_flight.take()
-            && !settle_pool_share(client, stop, statistics, &mut remote_credited_atoms, earlier)?
-        {
+        // The search goes on while the pool checks shares. Only when
+        // POOL_SHARES_IN_FLIGHT_LIMIT of them are unanswered does this share
+        // wait for an answer first. With `yield_gpu_on_share` the pool checks
+        // shares on this GPU and has it until it has answered them all.
+        let unanswered_after_send = if yield_gpu_on_share {
+            0
+        } else {
+            POOL_SHARES_IN_FLIGHT_LIMIT
+        };
+        if !settle_pool_shares(
+            client,
+            stop,
+            statistics,
+            &mut remote_credited_atoms,
+            &mut shares_in_flight,
+            POOL_SHARES_IN_FLIGHT_LIMIT - 1,
+        )? {
             return Ok(());
         }
         client.send_share(job.job_id, nonce)?;
-        let share = (job.job_id, nonce);
-        if yield_gpu_on_share {
-            // The pool checks shares on this GPU and has it until it answers.
-            if !settle_pool_share(client, stop, statistics, &mut remote_credited_atoms, share)? {
-                return Ok(());
-            }
-        } else {
-            share_in_flight = Some(share);
+        shares_in_flight.push((job.job_id, nonce));
+        if !settle_pool_shares(
+            client,
+            stop,
+            statistics,
+            &mut remote_credited_atoms,
+            &mut shares_in_flight,
+            unanswered_after_send,
+        )? {
+            return Ok(());
         }
     }
     Ok(())
+}
+
+/// Shares that may await the pool's answer while the search goes on. The pool
+/// lets a session send this many at once before it limits the rate.
+#[cfg(feature = "production-v4")]
+const POOL_SHARES_IN_FLIGHT_LIMIT: usize = 8;
+
+/// Removes the share that `submitted` answers from the shares in flight.
+#[cfg(feature = "production-v4")]
+fn take_share_in_flight(
+    shares_in_flight: &mut Vec<([u8; 32], u64)>,
+    submitted: &PoolShareResult,
+) -> Result<([u8; 32], u64), PoolError> {
+    let position = shares_in_flight
+        .iter()
+        .position(|share| *share == (submitted.job_id, submitted.nonce))
+        .ok_or_else(|| {
+            PoolError::InvalidMessage("pool sent an unsolicited share result".to_owned())
+        })?;
+    Ok(shares_in_flight.remove(position))
 }
 
 /// Whether the pool was too busy to check a share of the job it still offers.
@@ -1569,30 +1612,34 @@ fn pool_asks_to_resend_share(
     ) && client.current_job().job_id == share_job_id
 }
 
-/// Waits for the pool's answer to the share in flight and counts it, sending
-/// the share again while the pool is too busy to check it. Returns false when
-/// `stop` was set first.
+/// Waits for the pool's answers until at most `unanswered` shares are in
+/// flight and counts them, sending a share again while the pool is too busy to
+/// check it. Returns false when `stop` was set first.
 #[cfg(feature = "production-v4")]
-fn settle_pool_share(
+fn settle_pool_shares(
     client: &mut PoolClient,
     stop: &AtomicBool,
     statistics: &mut PoolMinerStatistics,
     remote_credited_atoms: &mut u64,
-    (share_job_id, share_nonce): ([u8; 32], u64),
+    shares_in_flight: &mut Vec<([u8; 32], u64)>,
+    unanswered: usize,
 ) -> Result<bool, PoolError> {
-    loop {
+    while shares_in_flight.len() > unanswered {
         let Some(submitted) = client.wait_for_share_result(stop)? else {
             return Ok(false);
         };
+        let (share_job_id, share_nonce) = take_share_in_flight(shares_in_flight, &submitted)?;
         if !pool_asks_to_resend_share(&submitted, share_job_id, client) {
             statistics.record_share(&submitted, remote_credited_atoms);
-            return Ok(true);
+            continue;
         }
         if !pool_interruptible_sleep(stop, Duration::from_millis(250)) {
             return Ok(false);
         }
         client.send_share(share_job_id, share_nonce)?;
+        shares_in_flight.push((share_job_id, share_nonce));
     }
+    Ok(true)
 }
 
 #[cfg(feature = "production-v4")]
@@ -6400,6 +6447,39 @@ mod tests {
             next_nonce: 12,
         };
         assert_eq!(pool_search_work_completed(&cancelled), 5);
+    }
+
+    #[cfg(feature = "production-v4")]
+    #[test]
+    fn pool_share_answers_are_matched_to_the_shares_in_flight() {
+        let answer = |job_id, nonce| PoolShareResult {
+            job_id,
+            nonce,
+            accepted: true,
+            block_accepted: false,
+            code: "share_accepted".to_owned(),
+            session: cmfd_node::pool::PoolSessionStats {
+                session_id: 1,
+                connected: true,
+                worker: "worker".to_owned(),
+                payout: "payout".to_owned(),
+                accepted_shares: 0,
+                rejected_shares: 0,
+                pool_blocks: 0,
+                credited_devnet_atoms: 0,
+            },
+        };
+        let mut shares_in_flight = vec![([1; 32], 7), ([1; 32], 9), ([2; 32], 7)];
+
+        // The answers may arrive in any order.
+        let taken = take_share_in_flight(&mut shares_in_flight, &answer([1; 32], 9)).unwrap();
+        assert_eq!(taken, ([1; 32], 9));
+        assert_eq!(shares_in_flight, vec![([1; 32], 7), ([2; 32], 7)]);
+
+        // An answer to a share that is not in flight ends the session.
+        assert!(take_share_in_flight(&mut shares_in_flight, &answer([1; 32], 9)).is_err());
+        assert!(take_share_in_flight(&mut shares_in_flight, &answer([2; 32], 9)).is_err());
+        assert_eq!(shares_in_flight.len(), 2);
     }
 
     #[cfg(feature = "production-v4")]

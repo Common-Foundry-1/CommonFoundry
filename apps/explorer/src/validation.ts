@@ -1,4 +1,4 @@
-import type { ExplorerAddress, ExplorerAddressActivity, ExplorerBlock, ExplorerBlockDetail, ExplorerSnapshot, ExplorerTransaction, RichList, RichListEntry } from "./types";
+import type { ExplorerAddress, ExplorerAddressActivity, ExplorerBlock, ExplorerBlockDetail, ExplorerSnapshot, ExplorerTransaction, NodeMap, NodePlace, RichList, RichListEntry } from "./types";
 import { ADDRESS_PAGE_SIZE, isAddressCursor } from "../shared/address";
 
 const HASH = /^[0-9a-f]{64}$/i;
@@ -84,4 +84,19 @@ export function isRichList(value: unknown): value is RichList {
     && (entry.label === null || (typeof entry.label === "string" && entry.label.length <= 64))
     && totalAtoms(entry.balance_atoms) && natural(entry.outputs) && entry.outputs > 0
     && (index === 0 || BigInt(entry.balance_atoms) <= BigInt((value.top as RichListEntry[])[index - 1].balance_atoms)));
+}
+
+export function isNodeMap(value: unknown): value is NodeMap {
+  const name = (field: unknown) => typeof field === "string" && field.length <= 80;
+  const within = (field: unknown, limit: number) => typeof field === "number" && Math.abs(field) <= limit;
+  if (!record(value) || !natural(value.generated_at) || !natural(value.window_seconds) || !name(value.observer) || !natural(value.height)
+      || !natural(value.nodes) || !natural(value.listening) || !natural(value.at_tip) || !natural(value.countries) || !natural(value.unlocated)
+      || !Array.isArray(value.places) || value.places.length > 2000) return false;
+  if (!value.places.every((place) => record(place) && typeof place.country === "string" && /^[A-Z]{2}$/.test(place.country)
+    && name(place.region) && name(place.city) && within(place.lat, 90) && within(place.lon, 180)
+    && natural(place.nodes) && place.nodes > 0 && natural(place.listening) && place.listening <= place.nodes
+    && natural(place.at_tip) && place.at_tip <= place.nodes && Array.isArray(place.labels) && place.labels.length <= place.nodes
+    && place.labels.every(name))) return false;
+  const total = (field: "nodes" | "listening" | "at_tip") => (value.places as NodePlace[]).reduce((sum, place) => sum + place[field], 0);
+  return value.nodes === total("nodes") && value.listening === total("listening") && value.at_tip === total("at_tip");
 }

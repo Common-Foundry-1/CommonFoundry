@@ -69,12 +69,38 @@ export type RichList = {
   top: RichListEntry[];
 };
 
+export type NodePlace = {
+  country: string;
+  region: string;
+  city: string;
+  lat: number;
+  lon: number;
+  nodes: number;
+  listening: number;
+  at_tip: number;
+  labels: string[];
+};
+
+export type NodeMap = {
+  generated_at: number;
+  window_seconds: number;
+  observer: string;
+  height: number;
+  nodes: number;
+  listening: number;
+  at_tip: number;
+  countries: number;
+  unlocated: number;
+  places: NodePlace[];
+};
+
 export type ExplorerView =
   | { kind: "overview" }
   | { kind: "block"; block: ExplorerBlockDetail }
   | { kind: "transaction"; transaction: ExplorerTransaction }
   | { kind: "address"; address: ExplorerAddress }
-  | { kind: "richlist"; richlist: RichList };
+  | { kind: "richlist"; richlist: RichList }
+  | { kind: "nodes"; nodes: NodeMap };
 
 export type ExplorerSearchKind = "chain" | "address";
 

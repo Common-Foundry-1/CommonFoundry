@@ -457,6 +457,10 @@ void launch_stacked_limb_gemm(const int8_t* limbs, const int8_t* weights,
 
 // fork: -1 = classic CUTLASS GEMM + reduce kernel, otherwise fused configuration id.
 int fused_config = -1;
+// Lanes the fused path carries through all layers together. A group this small
+// keeps its limbs in the GPU's L2 cache, so each layer reads only its weights
+// from memory. 0 = the whole batch at once.
+uint32_t fused_sub_batch = 0;
 
 std::vector<uint32_t> make_coefficients(uint32_t layers) {
     std::vector<uint32_t> coefficients(size_t(layers + 1) * MASK_COEFFICIENTS);
@@ -1196,20 +1200,36 @@ void run_production_search_batch(ProductionModel& model, uint32_t batch_size,
     cuda_check(cudaEventRecord(start), "record search-batch start");
     const uint32_t blocks =
         static_cast<uint32_t>((batch_cells + THREADS - 1) / THREADS);
-    initialize_activation_batch<<<blocks, THREADS>>>(
-        model.base(), limbs, nullptr, device_coefficients, PRODUCTION_ROWS,
-        PRODUCTION_WIDTH, batch_size);
-    for (uint32_t layer = 0; layer < PRODUCTION_LAYERS && fused_config >= 0; ++layer) {
-        fused::LayerArgs args;
-        args.limbs_in = (layer & 1) ? limbs_next : limbs;
-        args.limbs_out = (layer & 1) ? limbs : limbs_next;
-        args.weights = model.weights() + size_t(layer) * layer_cells;
-        args.activations_out = layer + 1 == PRODUCTION_LAYERS ? activations : nullptr;
-        args.row_sums = model.row_sums() + size_t(layer) * PRODUCTION_WIDTH;
-        args.coefficients = device_coefficients;
-        args.layer = layer;
-        args.m_rows = batch_size * PRODUCTION_ROWS * 4;
-        fused::launch_fused_layer(fused_config, args);
+    if (fused_config < 0) {
+        initialize_activation_batch<<<blocks, THREADS>>>(
+            model.base(), limbs, nullptr, device_coefficients, PRODUCTION_ROWS,
+            PRODUCTION_WIDTH, batch_size);
+    }
+    const uint32_t group_lanes =
+        fused_sub_batch == 0 ? batch_size : std::min(fused_sub_batch, batch_size);
+    for (uint32_t first = 0; first < batch_size && fused_config >= 0; first += group_lanes) {
+        // Lanes [first, first + lanes) run every layer before the next group
+        // starts; every group reuses the first lanes' limb buffers.
+        const uint32_t lanes = std::min(group_lanes, batch_size - first);
+        const uint32_t* group_coefficients =
+            device_coefficients + size_t(first) * (PRODUCTION_LAYERS + 1) * MASK_COEFFICIENTS;
+        initialize_activation_batch<<<
+            static_cast<uint32_t>((size_t(lanes) * cells + THREADS - 1) / THREADS), THREADS>>>(
+            model.base(), limbs, nullptr, group_coefficients, PRODUCTION_ROWS,
+            PRODUCTION_WIDTH, lanes);
+        for (uint32_t layer = 0; layer < PRODUCTION_LAYERS; ++layer) {
+            fused::LayerArgs args;
+            args.limbs_in = (layer & 1) ? limbs_next : limbs;
+            args.limbs_out = (layer & 1) ? limbs : limbs_next;
+            args.weights = model.weights() + size_t(layer) * layer_cells;
+            args.activations_out =
+                layer + 1 == PRODUCTION_LAYERS ? activations + size_t(first) * cells : nullptr;
+            args.row_sums = model.row_sums() + size_t(layer) * PRODUCTION_WIDTH;
+            args.coefficients = group_coefficients;
+            args.layer = layer;
+            args.m_rows = lanes * PRODUCTION_ROWS * 4;
+            fused::launch_fused_layer(fused_config, args);
+        }
     }
     for (uint32_t layer = 0; layer < PRODUCTION_LAYERS && fused_config < 0; ++layer) {
         launch_stacked_limb_gemm(
@@ -1320,10 +1340,12 @@ std::vector<char> read_whole_file(const std::string& path) {
 }
 
 // The fused kernel serves only batched search. Before a server reports ready,
-// two fixed lanes are replayed through it and through the classic per-nonce
+// three fixed lanes are replayed through it and through the classic per-nonce
 // path on this very GPU; their final activations must be identical. Any
 // difference or failure disables the fused kernel for this process, and the
-// classic path then serves every request.
+// classic path then serves every request. With lane groups in use the check
+// batch runs as a group of two lanes and a group of one, so it covers both a
+// multi-lane group and a group that does not start at lane 0.
 void run_fused_self_check(ProductionModel& model) {
     namespace fs = std::filesystem;
     const fs::path directory =
@@ -1331,11 +1353,14 @@ void run_fused_self_check(ProductionModel& model) {
         ("cmfd-v4-fused-check-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     const char* outcome = "EXACT";
+    constexpr uint32_t check_lanes = 3;
+    const uint32_t configured_sub_batch = fused_sub_batch;
+    if (fused_sub_batch != 0) fused_sub_batch = 2;
     try {
         fs::create_directory(directory);
         const size_t lane_bytes = size_t(PRODUCTION_LAYERS + 1) * MASK_COEFFICIENTS;
         std::vector<char> both;
-        for (uint32_t lane = 0; lane < 2; ++lane) {
+        for (uint32_t lane = 0; lane < check_lanes; ++lane) {
             std::vector<char> coefficients(lane_bytes);
             for (size_t index = 0; index < lane_bytes; ++index) {
                 coefficients[index] = static_cast<char>((index * 131 + lane * 977 + 7) & 0xff);
@@ -1348,10 +1373,10 @@ void run_fused_self_check(ProductionModel& model) {
         }
         const std::string batch = (directory / "batch").string();
         std::ofstream(batch + ".bin", std::ios::binary).write(both.data(), both.size());
-        run_production_search_batch(model, 2, (batch + ".bin").c_str(), batch.c_str());
+        run_production_search_batch(model, check_lanes, (batch + ".bin").c_str(), batch.c_str());
         const auto fused = read_whole_file(batch + "-final-activation.bin");
         std::vector<char> classic;
-        for (uint32_t lane = 0; lane < 2; ++lane) {
+        for (uint32_t lane = 0; lane < check_lanes; ++lane) {
             const auto single = read_whole_file(
                 (directory / ("lane" + std::to_string(lane) + "-final-activation.bin")).string());
             classic.insert(classic.end(), single.begin(), single.end());
@@ -1361,6 +1386,7 @@ void run_fused_self_check(ProductionModel& model) {
         std::fprintf(stderr, "fused self-check failed: %s\n", error.what());
         outcome = "FAILED";
     }
+    fused_sub_batch = configured_sub_batch;
     std::error_code ignored;
     fs::remove_all(directory, ignored);
     if (std::strcmp(outcome, "EXACT") != 0) fused_config = -1;
@@ -1481,15 +1507,24 @@ int main(int argc, char** argv) {
             std::printf("fork_gemm_variant=%d\n", fork_gemm_variant);
         }
         // fork: fused GEMM+reduce on sm_80+ (Ampere, Ada, Hopper, Blackwell); CMFD_FUSED=-1
-        // restores the classic path, CMFD_FUSED=<n> picks a tile configuration.
-        if (!use_dp4a_gemm && fork_gemm_variant == 0 && fused::fused_available(properties))
-            fused_config = fused::default_config(properties);
+        // restores the classic path, CMFD_FUSED=<n> picks a tile configuration and
+        // CMFD_SUBBATCH=<n> the lanes per group (0 = the whole batch).
+        if (!use_dp4a_gemm && fork_gemm_variant == 0 && fused::fused_available(properties)) {
+            const fused::Tuning tuning = fused::default_tuning(properties);
+            fused_config = tuning.config;
+            fused_sub_batch = tuning.sub_batch;
+        }
         if (const char* v = std::getenv("CMFD_FUSED")) {
             const int requested = std::atoi(v);
             if (requested < 0 || !fused::fused_available(properties)) fused_config = -1;
             else if (requested < fused::CONFIG_COUNT) fused_config = requested;
         }
+        if (const char* v = std::getenv("CMFD_SUBBATCH")) {
+            const int requested = std::atoi(v);
+            if (requested >= 0 && requested <= 64) fused_sub_batch = uint32_t(requested);
+        }
         std::printf("fused_config=%d\n", fused_config);
+        std::printf("fused_sub_batch=%u\n", fused_sub_batch);
         std::printf("gemm_backend=%s\n",
                     use_dp4a_gemm ? "sm70_dp4a_int8" :
                     use_blackwell_gemm ? "sm80_m16n8k32_blackwell_sw8_batch" :

@@ -97,9 +97,46 @@ __device__ __forceinline__ uint32_t canonical_dot(int64_t dot) {
     return reduce_u64(static_cast<uint64_t>(dot + bias));
 }
 
-__device__ __forceinline__ uint32_t cube_fast(uint32_t v) {
-    const uint32_t square = reduce_u64(uint64_t(v) * v);
-    return reduce_u64(uint64_t(square) * v);
+// Montgomery arithmetic with R = 2^32 for the epilogue: 32-bit multiplies only.
+// montgomery_reduce returns (high * 2^32 + low) / 2^32 mod p, canonical, for high < p.
+__device__ __forceinline__ uint32_t montgomery_reduce(uint32_t low, uint32_t high) {
+    constexpr uint32_t modulus_inverse = 0x81000001U;  // p^-1 mod 2^32
+    static_assert(uint32_t(KOALA_BEAR_MODULUS * modulus_inverse) == 1U, "Montgomery inverse");
+    const uint32_t u = __umulhi(low * modulus_inverse, KOALA_BEAR_MODULUS);
+    return high - u + (high < u ? KOALA_BEAR_MODULUS : 0U);
+}
+
+// a * b / 2^32 mod p, canonical, for a * b < 2^32 * p.
+__device__ __forceinline__ uint32_t montgomery_multiply(uint32_t a, uint32_t b) {
+    return montgomery_reduce(a * b, __umulhi(a, b));
+}
+
+constexpr uint32_t modular_product(uint64_t a, uint64_t b) {
+    return static_cast<uint32_t>(a * b % KOALA_BEAR_MODULUS);
+}
+constexpr uint32_t modular_power(uint32_t base, uint32_t exponent) {
+    return exponent == 0 ? 1U : modular_product(base, modular_power(base, exponent - 1));
+}
+
+// The epilogue scales every limb partial sum by EPILOGUE_SCALE, the cube root of 2^160:
+// reduce(x) = x * 2^-32, and (x * 2^-32)^3 * 2^-64 (two Montgomery multiplies) is then the
+// canonical cube of the unscaled value. Cubing is a bijection mod p, so the root is unique.
+constexpr uint32_t EPILOGUE_SCALE = 0x587e34bfU;
+static_assert(modular_power(EPILOGUE_SCALE, 3) ==
+                  modular_power(static_cast<uint32_t>((uint64_t(1) << 32) % KOALA_BEAR_MODULUS), 5),
+              "epilogue scale");
+// Added to the high word so the scaled 64-bit sum is non-negative: |sum| < 4 * 2^26 * 2^31.
+constexpr uint32_t EPILOGUE_BIAS_HIGH = 1U << 28;
+constexpr uint32_t EPILOGUE_BIAS_RESIDUE =
+    modular_product(EPILOGUE_BIAS_HIGH, (uint64_t(1) << 32) % KOALA_BEAR_MODULUS);
+
+// 256^limb * EPILOGUE_SCALE mod p; below 2^31, so a signed 32x32->64 multiply applies it.
+constexpr int32_t LIMB_SCALE_0 = static_cast<int32_t>(EPILOGUE_SCALE);
+constexpr int32_t LIMB_SCALE_1 = static_cast<int32_t>(modular_product(1U << 8, EPILOGUE_SCALE));
+constexpr int32_t LIMB_SCALE_2 = static_cast<int32_t>(modular_product(1U << 16, EPILOGUE_SCALE));
+constexpr int32_t LIMB_SCALE_3 = static_cast<int32_t>(modular_product(1U << 24, EPILOGUE_SCALE));
+__device__ __forceinline__ int32_t limb_scale(int limb) {
+    return limb == 0 ? LIMB_SCALE_0 : limb == 1 ? LIMB_SCALE_1 : limb == 2 ? LIMB_SCALE_2 : LIMB_SCALE_3;
 }
 
 // 16-byte chunk swizzle: the 8 rows read by one ldmatrix phase hit 8 distinct
@@ -162,6 +199,8 @@ fused_layer_kernel(const LayerArgs args) {
     // A row tile never straddles two nonces (512 % BM == 0): one coefficient set per block.
     __shared__ uint32_t shared_coefficients[MASK_COEFFICIENTS];
     __shared__ int32_t shared_row_sums[BN];
+    __shared__ uint32_t shared_column_constants[BN];
+    __shared__ uint32_t shared_row_constants[BM / 4];
     const uint32_t nonce = uint32_t(m0) / (4 * PRODUCTION_ROWS);
     if (thread < int(MASK_COEFFICIENTS))
         shared_coefficients[thread] =
@@ -214,6 +253,28 @@ fused_layer_kernel(const LayerArgs args) {
     }
     cp_async_wait<STAGES - 2>();
     __syncthreads();
+
+    // Per-column and per-row epilogue constants, already multiplied by EPILOGUE_SCALE; the
+    // main-loop barriers publish them. The column constant carries the centering offset,
+    // the column part of the mask and the compensation for EPILOGUE_BIAS_HIGH.
+    for (int i = thread; i < BN; i += C::kThreads) {
+        const uint32_t column = uint32_t(n0 + i);
+        uint64_t mask = canonical_dot(CENTER_OFFSET * int64_t(shared_row_sums[i]));
+#pragma unroll
+        for (uint32_t bit = 0; bit < COLUMN_BITS; ++bit)
+            if ((column >> bit) & 1U) mask += shared_coefficients[1 + ROW_BITS + bit];
+        shared_column_constants[i] =
+            reduce_u64(uint64_t(reduce_u64(mask)) * EPILOGUE_SCALE +
+                       (KOALA_BEAR_MODULUS - EPILOGUE_BIAS_RESIDUE));
+    }
+    for (int i = thread; i < BM / 4; i += C::kThreads) {
+        const uint32_t row = (uint32_t(m0) / 4 + uint32_t(i)) % PRODUCTION_ROWS;
+        uint64_t mask = shared_coefficients[0];
+#pragma unroll
+        for (uint32_t bit = 0; bit < ROW_BITS; ++bit)
+            if ((row >> bit) & 1U) mask += shared_coefficients[1 + bit];
+        shared_row_constants[i] = reduce_u64(uint64_t(reduce_u64(mask)) * EPILOGUE_SCALE);
+    }
 
     uint32_t frag_a[2][C::kMmaM][4];
     uint32_t frag_b[2][C::kMmaN / 2][4];
@@ -273,25 +334,17 @@ fused_layer_kernel(const LayerArgs args) {
     const int tig = lane & 3;
     const int high = (lane >> 3) & 1;  // limb bit 1 -> partner lane ^ 8
     const int low = (lane >> 2) & 1;   // limb bit 0 -> partner lane ^ 4
-    const int64_t own_scale = int64_t(1) << (8 * limb);
-    const int64_t pair_scale = int64_t(1) << (8 * (limb ^ 2));
+    const int32_t own_scale = limb_scale(limb);
+    const int32_t pair_scale = limb_scale(limb ^ 2);
     constexpr uint32_t full = 0xffffffffU;
 
-    const uint32_t* coefficients = shared_coefficients;  // published by the main-loop barriers
     // The coordinate mask is separable: c0 + row part + column part. Every lane owns
-    // kMmaN columns for the whole tile, so the column part and the row sums are hoisted.
-    uint32_t column_mask[C::kMmaN];
-    int64_t column_offset[C::kMmaN];
+    // kMmaN columns for the whole tile, so its column constants are hoisted.
+    uint32_t column_constant[C::kMmaN];
 #pragma unroll
-    for (int ni = 0; ni < C::kMmaN; ++ni) {
-        const uint32_t column = uint32_t(n0 + warp_n * C::kWarpN + ni * 8 + 2 * tig + low);
-        uint32_t mask = 0;
-#pragma unroll
-        for (uint32_t bit = 0; bit < COLUMN_BITS; ++bit)
-            if ((column >> bit) & 1U) mask += coefficients[1 + ROW_BITS + bit];
-        column_mask[ni] = mask;
-        column_offset[ni] = CENTER_OFFSET * int64_t(shared_row_sums[column - n0]);
-    }
+    for (int ni = 0; ni < C::kMmaN; ++ni)
+        column_constant[ni] =
+            shared_column_constants[warp_n * C::kWarpN + ni * 8 + 2 * tig + low];
 
     // Output limbs are staged in shared memory (the pipeline buffers are free now) and
     // written back as full 16-byte rows instead of scattered single bytes.
@@ -304,42 +357,60 @@ fused_layer_kernel(const LayerArgs args) {
         // after the reduce-scatter this lane owns cell (high ? 2 : 0) + (lane >> 4)
         const int local_cell = (warp_m * C::kWarpM + mi * 16) / 4 + high * 2 + (lane >> 4);
         const uint32_t row = (uint32_t(m0) / 4 + uint32_t(local_cell)) % PRODUCTION_ROWS;
-        uint32_t row_mask = coefficients[0];
-#pragma unroll
-        for (uint32_t bit = 0; bit < ROW_BITS; ++bit)
-            if ((row >> bit) & 1U) row_mask += coefficients[1 + bit];
+        const uint32_t row_constant = shared_row_constants[local_cell];
 
+        // The kMmaN values of this row of tiles go through each step together, so the
+        // multiply and shuffle latencies of one value hide behind the other values.
+        int32_t got0[C::kMmaN], got1[C::kMmaN];
 #pragma unroll
         for (int ni = 0; ni < C::kMmaN; ++ni) {
             const int32_t* e = acc[mi][ni];
-            const int32_t keep0 = high ? e[2] : e[0];
-            const int32_t keep1 = high ? e[3] : e[1];
-            const int32_t give0 = high ? e[0] : e[2];
-            const int32_t give1 = high ? e[1] : e[3];
-            const int32_t got0 = __shfl_xor_sync(full, give0, 8);
-            const int32_t got1 = __shfl_xor_sync(full, give1, 8);
-            const int64_t pair0 = int64_t(keep0) * own_scale + int64_t(got0) * pair_scale;
-            const int64_t pair1 = int64_t(keep1) * own_scale + int64_t(got1) * pair_scale;
-            const int64_t keep = low ? pair1 : pair0;
-            const int64_t give = low ? pair0 : pair1;
-            const int64_t got = __shfl_xor_sync(full, give, 4);
+            got0[ni] = __shfl_xor_sync(full, high ? e[0] : e[2], 8);
+            got1[ni] = __shfl_xor_sync(full, high ? e[1] : e[3], 8);
+        }
+        int64_t keep[C::kMmaN], got[C::kMmaN];
+#pragma unroll
+        for (int ni = 0; ni < C::kMmaN; ++ni) {
+            const int32_t* e = acc[mi][ni];
+            const int64_t pair0 =
+                int64_t(high ? e[2] : e[0]) * own_scale + int64_t(got0[ni]) * pair_scale;
+            const int64_t pair1 =
+                int64_t(high ? e[3] : e[1]) * own_scale + int64_t(got1[ni]) * pair_scale;
+            keep[ni] = low ? pair1 : pair0;
+            got[ni] = __shfl_xor_sync(full, low ? pair0 : pair1, 4);
+        }
+        uint32_t reduced[C::kMmaN], value[C::kMmaN];
+#pragma unroll
+        for (int ni = 0; ni < C::kMmaN; ++ni) {
+            // scaled dot + mask, in [2^59, 2^61): the high word is below p
+            const uint64_t scaled = uint64_t(keep[ni] + got[ni]) +
+                                    uint64_t(column_constant[ni] + row_constant) +
+                                    (uint64_t(EPILOGUE_BIAS_HIGH) << 32);
+            reduced[ni] =
+                montgomery_reduce(static_cast<uint32_t>(scaled), static_cast<uint32_t>(scaled >> 32));
+        }
+#pragma unroll
+        for (int ni = 0; ni < C::kMmaN; ++ni)
+            value[ni] = montgomery_multiply(reduced[ni], reduced[ni]);
+#pragma unroll
+        for (int ni = 0; ni < C::kMmaN; ++ni)
+            value[ni] = montgomery_multiply(value[ni], reduced[ni]);
 
-            const uint32_t accumulator = canonical_dot(keep + got + column_offset[ni]);
-            // coefficients are bytes, so the mask is far below p; % only as a guard
-            uint32_t mask = row_mask + column_mask[ni];
-            if (mask >= KOALA_BEAR_MODULUS) mask %= KOALA_BEAR_MODULUS;
-            uint32_t value = accumulator + mask;
-            if (value >= KOALA_BEAR_MODULUS) value -= KOALA_BEAR_MODULUS;
-            value = cube_fast(value);
-            const int local_column = warp_n * C::kWarpN + ni * 8 + 2 * tig + low;
-            if (args.activations_out != nullptr)
+        const int first_column = warp_n * C::kWarpN + 2 * tig + low;
+        if (args.activations_out != nullptr) {
+#pragma unroll
+            for (int ni = 0; ni < C::kMmaN; ++ni)
                 args.activations_out[size_t(nonce) * LANE_CELLS + size_t(row) * DIM +
-                                     uint32_t(n0 + local_column)] = value;
-            int8_t* out = staged + (4 * local_cell) * BN + local_column;
-            out[0] = static_cast<int8_t>(static_cast<int32_t>(value & 0xffU) - 128);
-            out[BN] = static_cast<int8_t>(static_cast<int32_t>((value >> 8) & 0xffU) - 128);
-            out[2 * BN] = static_cast<int8_t>(static_cast<int32_t>((value >> 16) & 0xffU) - 128);
-            out[3 * BN] = static_cast<int8_t>(static_cast<int32_t>((value >> 24) & 0xffU) - 128);
+                                     uint32_t(n0 + first_column + ni * 8)] = value[ni];
+        }
+        int8_t* out = staged + (4 * local_cell) * BN + first_column;
+#pragma unroll
+        for (int ni = 0; ni < C::kMmaN; ++ni) {
+            const uint32_t centered = value[ni] ^ 0x80808080U;  // every byte minus 128
+            out[ni * 8] = static_cast<int8_t>(centered);
+            out[ni * 8 + BN] = static_cast<int8_t>(centered >> 8);
+            out[ni * 8 + 2 * BN] = static_cast<int8_t>(centered >> 16);
+            out[ni * 8 + 3 * BN] = static_cast<int8_t>(centered >> 24);
         }
     }
     __syncthreads();
@@ -372,11 +443,11 @@ void launch_config(const LayerArgs& args) {
 }
 
 // Tile configurations. New architectures add a line here and pick a default in
-// default_config(); CMFD_FUSED=<n> selects one explicitly for tuning.
+// default_tuning(); CMFD_FUSED=<n> selects one explicitly for tuning.
 //                         BM   BN   BK  WM WN ST GROUP
-#define FFM_FUSED_CONFIGS(X)                          X(0, 128, 128, 64, 2, 2, 3, 8)                    X(1, 128, 128, 64, 2, 4, 3, 8)                    X(2, 128, 128, 64, 2, 2, 2, 8)                    X(3, 128, 64, 64, 2, 2, 4, 8)                     X(4, 64, 128, 64, 2, 2, 4, 8)                     X(5, 128, 128, 64, 2, 2, 3, 16)                   X(6, 128, 128, 64, 2, 2, 3, 4)                    X(7, 64, 64, 64, 2, 2, 4, 8)
+#define FFM_FUSED_CONFIGS(X)                          X(0, 128, 128, 64, 2, 2, 3, 8)                    X(1, 128, 128, 64, 2, 4, 3, 8)                    X(2, 128, 128, 64, 2, 2, 2, 8)                    X(3, 128, 64, 64, 2, 2, 4, 8)                     X(4, 64, 128, 64, 2, 2, 4, 8)                     X(5, 128, 128, 64, 2, 2, 3, 16)                   X(6, 128, 128, 64, 2, 2, 3, 4)                    X(7, 64, 64, 64, 2, 2, 4, 8)                      X(8, 256, 128, 128, 4, 2, 2, 128)
 
-constexpr int CONFIG_COUNT = 8;
+constexpr int CONFIG_COUNT = 9;
 
 inline void launch_fused_layer(int config, const LayerArgs& args) {
     switch (config) {
@@ -398,11 +469,20 @@ inline bool fused_available(const cudaDeviceProp& properties) {
     return attributes.ptxVersion >= 80;
 }
 
-inline int default_config(const cudaDeviceProp& properties) {
+struct Tuning {
+    int config;          // line of FFM_FUSED_CONFIGS
+    uint32_t sub_batch;  // lanes carried through all layers together; 0 = the whole batch
+};
+
+inline Tuning default_tuning(const cudaDeviceProp& properties) {
+    // RTX 4070 Ti SUPER (sm_89, 66 SMs, 48 MB L2): one 256x128x128 block per SM, two
+    // stages, with four lanes per group so a group's limbs stay in the L2 cache. This tile
+    // needs the lane groups: on a whole batch it is slower than 128x128.
+    if (properties.major == 8 && properties.minor == 9 && properties.multiProcessorCount == 66)
+        return {8, 4};
     // Tuned on RTX 4070 Ti (sm_89) and RTX 3070 (sm_86): 128x128x64, 3 stages, 2 blocks/SM.
     // Hopper/Blackwell run the same mma.sync path; add their tuned entries here.
-    (void)properties;
-    return 5;
+    return {5, 0};
 }
 
 }  // namespace fused

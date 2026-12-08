@@ -37,9 +37,11 @@ ASERT as an active consensus rule.
 ## FreeForgeMiner replay kernels
 
 The ProductionV4 replay worker's batched search includes changes from
-FreeForgeMiner (https://github.com/pepsykolya/freeforgeminer, commit
-`e696540d40c2ccbf5534def1dd8327b8d7430990`): the fused int8 GEMM and layer
-reduce kernel in `tools/production-v4-prover/cuda/fused_limb_layer.cuh`, and in
+FreeForgeMiner (https://github.com/pepsykolya/freeforgeminer, commits
+`e696540d40c2ccbf5534def1dd8327b8d7430990` and
+`8ac19c8b6744812b29597f3cb7bf0b0daa2b9abf`): the fused int8 GEMM and layer
+reduce kernel in `tools/production-v4-prover/cuda/fused_limb_layer.cuh`, with
+its persistent tile scheduling, and in
 `koala_four_limb_replay.cu` the persistent batch buffers, interleaved limb
 rows, GPU final-activation digest and extra SM80 GEMM tile choices.
 

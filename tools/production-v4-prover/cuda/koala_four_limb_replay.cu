@@ -1029,8 +1029,8 @@ void run_production_replay(ProductionModel& model, const char* coefficient_path,
     cuda_check(cudaMemGetInfo(&free_after, &total_bytes), "read allocated device memory");
     cudaEvent_t start{};
     cudaEvent_t stop{};
-    cuda_check(cudaEventCreate(&start), "create start event");
-    cuda_check(cudaEventCreate(&stop), "create stop event");
+    cuda_check(cudaEventCreateWithFlags(&start, cudaEventBlockingSync), "create start event");
+    cuda_check(cudaEventCreateWithFlags(&stop, cudaEventBlockingSync), "create stop event");
     cuda_check(cudaEventRecord(start), "record replay start");
     const uint32_t blocks = static_cast<uint32_t>((cells + THREADS - 1) / THREADS);
     initialize_activation<<<blocks, THREADS>>>(model.base(), limbs, activation_trace,
@@ -1195,8 +1195,10 @@ void run_production_search_batch(ProductionModel& model, uint32_t batch_size,
                "read search-batch allocated device memory");
     cudaEvent_t start{};
     cudaEvent_t stop{};
-    cuda_check(cudaEventCreate(&start), "create search-batch start event");
-    cuda_check(cudaEventCreate(&stop), "create search-batch stop event");
+    cuda_check(cudaEventCreateWithFlags(&start, cudaEventBlockingSync),
+               "create search-batch start event");
+    cuda_check(cudaEventCreateWithFlags(&stop, cudaEventBlockingSync),
+               "create search-batch stop event");
     cuda_check(cudaEventRecord(start), "record search-batch start");
     const uint32_t blocks =
         static_cast<uint32_t>((batch_cells + THREADS - 1) / THREADS);
@@ -1454,6 +1456,9 @@ void run_persistent_server(const char* model_path) {
 int main(int argc, char** argv) {
     using namespace cmfd_v4_replay;
     try {
+        // Wait for the GPU by sleeping instead of spinning, as FreeForgeMiner does. The
+        // search rate measured the same either way.
+        cuda_check(cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync), "set blocking GPU sync");
         cudaDeviceProp properties{};
         cuda_check(cudaGetDeviceProperties(&properties, 0), "read CUDA device");
         std::printf("device=%s compute=%d.%d\n", properties.name, properties.major,
@@ -1517,7 +1522,7 @@ int main(int argc, char** argv) {
         if (const char* v = std::getenv("CMFD_FUSED")) {
             const int requested = std::atoi(v);
             if (requested < 0 || !fused::fused_available(properties)) fused_config = -1;
-            else if (requested < fused::CONFIG_COUNT) fused_config = requested;
+            else if (fused::config_exists(requested)) fused_config = requested;
         }
         if (const char* v = std::getenv("CMFD_SUBBATCH")) {
             const int requested = std::atoi(v);

@@ -7264,13 +7264,33 @@ impl PoolClient {
     where
         F: FnMut() -> bool,
     {
-        write_frame(
-            &mut self.stream,
-            &ClientMessage::SubmitShare { job_id, nonce },
-        )?;
+        self.send_share(job_id, nonce)?;
         wait_for_share_result(
             Instant::now() + POOL_SHARE_RESPONSE_TIMEOUT,
             should_cancel,
+            || self.receive(),
+        )
+    }
+
+    /// Sends a share without waiting for the pool's answer. The answer is the
+    /// next `ShareResult`, from `try_receive` or `wait_for_share_result`;
+    /// send no other share before it has arrived.
+    pub fn send_share(&mut self, job_id: [u8; 32], nonce: u64) -> Result<(), PoolError> {
+        write_frame(
+            &mut self.stream,
+            &ClientMessage::SubmitShare { job_id, nonce },
+        )
+    }
+
+    /// Waits for the answer to a share sent with `send_share`; `None` when
+    /// `stop` is set first.
+    pub fn wait_for_share_result(
+        &mut self,
+        stop: &AtomicBool,
+    ) -> Result<Option<PoolShareResult>, PoolError> {
+        wait_for_share_result(
+            Instant::now() + POOL_SHARE_RESPONSE_TIMEOUT,
+            || stop.load(Ordering::Acquire),
             || self.receive(),
         )
     }

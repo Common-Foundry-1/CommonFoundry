@@ -69,7 +69,8 @@ use cmfd_node::peer::{
 };
 #[cfg(feature = "production-v4")]
 use cmfd_node::pool::{
-    PoolClient, PoolClientConfig, PoolClientEvent, PoolError, PoolWorkSearchResult,
+    PoolClient, PoolClientConfig, PoolClientEvent, PoolError, PoolShareResult,
+    PoolWorkSearchResult,
 };
 #[cfg(feature = "production-v4")]
 use cmfd_node::production_v4_pool::{
@@ -1182,6 +1183,28 @@ impl PoolMinerStatistics {
         }
     }
 
+    /// Counts the pool's answer to a share. `remote_credited_atoms` is the
+    /// session's credit before this answer.
+    fn record_share(&mut self, submitted: &PoolShareResult, remote_credited_atoms: &mut u64) {
+        if submitted.accepted {
+            self.accepted = self.accepted.saturating_add(1);
+        } else {
+            self.rejected = self.rejected.saturating_add(1);
+            if submitted.code == "stale_job" {
+                self.stale = self.stale.saturating_add(1);
+            }
+        }
+        if submitted.block_accepted {
+            self.blocks = self.blocks.saturating_add(1);
+        }
+        let newly_credited = submitted
+            .session
+            .credited_devnet_atoms
+            .saturating_sub(*remote_credited_atoms);
+        *remote_credited_atoms = submitted.session.credited_devnet_atoms;
+        self.credited_atoms = self.credited_atoms.saturating_add(newly_credited);
+    }
+
     fn record_search(&mut self, result: &PoolWorkSearchResult, elapsed: Duration) {
         self.completed_work = self
             .completed_work
@@ -1403,6 +1426,7 @@ fn mine_production_v4_pool_session(
     let mut job_id = None;
     let mut next_nonce = 0_u64;
     let mut remote_credited_atoms = 0_u64;
+    let mut share_in_flight: Option<([u8; 32], u64)> = None;
     let mut job_started = Instant::now();
     let mut job_completed_work_base = statistics.completed_work;
     let mut job_search_time_base = statistics.search_time;
@@ -1479,13 +1503,23 @@ fn mine_production_v4_pool_session(
                     report_interval,
                     gpu,
                 );
-                // Take the jobs that arrived during the batch without waiting
-                // for one: the GPU is idle until the next search starts.
+                // Take what arrived during the batch without waiting for it,
+                // because the GPU is idle until the next search starts: new
+                // jobs, and the pool's answer to the share in flight.
                 while let Some(event) = client.try_receive()? {
-                    if matches!(event, PoolClientEvent::ShareResult(_)) {
+                    let PoolClientEvent::ShareResult(submitted) = event else {
+                        continue;
+                    };
+                    let Some((share_job_id, share_nonce)) = share_in_flight.take() else {
                         return Err(PoolError::InvalidMessage(
                             "pool sent an unsolicited share result".to_owned(),
                         ));
+                    };
+                    if pool_asks_to_resend_share(&submitted, share_job_id, client) {
+                        client.send_share(share_job_id, share_nonce)?;
+                        share_in_flight = Some((share_job_id, share_nonce));
+                    } else {
+                        statistics.record_share(&submitted, &mut remote_credited_atoms);
                     }
                 }
                 continue;
@@ -1501,42 +1535,64 @@ fn mine_production_v4_pool_session(
             );
         }
 
-        let Some(mut submitted) = client.submit_share_interruptible(job.job_id, nonce, stop)?
-        else {
-            return Ok(());
-        };
-        while matches!(
-            submitted.code.as_str(),
-            "verifier_busy" | "share_rate_limited"
-        ) && !stop.load(Ordering::Acquire)
+        // The search goes on while the pool checks a share, so one share is in
+        // flight at a time: the answer to an earlier one is awaited first.
+        if let Some(earlier) = share_in_flight.take()
+            && !settle_pool_share(client, stop, statistics, &mut remote_credited_atoms, earlier)?
         {
-            if !pool_interruptible_sleep(stop, Duration::from_millis(250)) {
+            return Ok(());
+        }
+        client.send_share(job.job_id, nonce)?;
+        let share = (job.job_id, nonce);
+        if yield_gpu_on_share {
+            // The pool checks shares on this GPU and has it until it answers.
+            if !settle_pool_share(client, stop, statistics, &mut remote_credited_atoms, share)? {
                 return Ok(());
             }
-            let Some(result) = client.submit_share_interruptible(job.job_id, nonce, stop)? else {
-                return Ok(());
-            };
-            submitted = result;
-        }
-        if submitted.accepted {
-            statistics.accepted = statistics.accepted.saturating_add(1);
         } else {
-            statistics.rejected = statistics.rejected.saturating_add(1);
-            if submitted.code == "stale_job" {
-                statistics.stale = statistics.stale.saturating_add(1);
-            }
+            share_in_flight = Some(share);
         }
-        if submitted.block_accepted {
-            statistics.blocks = statistics.blocks.saturating_add(1);
-        }
-        let newly_credited = submitted
-            .session
-            .credited_devnet_atoms
-            .saturating_sub(remote_credited_atoms);
-        remote_credited_atoms = submitted.session.credited_devnet_atoms;
-        statistics.credited_atoms = statistics.credited_atoms.saturating_add(newly_credited);
     }
     Ok(())
+}
+
+/// Whether the pool was too busy to check a share of the job it still offers.
+#[cfg(feature = "production-v4")]
+fn pool_asks_to_resend_share(
+    submitted: &PoolShareResult,
+    share_job_id: [u8; 32],
+    client: &PoolClient,
+) -> bool {
+    matches!(
+        submitted.code.as_str(),
+        "verifier_busy" | "share_rate_limited"
+    ) && client.current_job().job_id == share_job_id
+}
+
+/// Waits for the pool's answer to the share in flight and counts it, sending
+/// the share again while the pool is too busy to check it. Returns false when
+/// `stop` was set first.
+#[cfg(feature = "production-v4")]
+fn settle_pool_share(
+    client: &mut PoolClient,
+    stop: &AtomicBool,
+    statistics: &mut PoolMinerStatistics,
+    remote_credited_atoms: &mut u64,
+    (share_job_id, share_nonce): ([u8; 32], u64),
+) -> Result<bool, PoolError> {
+    loop {
+        let Some(submitted) = client.wait_for_share_result(stop)? else {
+            return Ok(false);
+        };
+        if !pool_asks_to_resend_share(&submitted, share_job_id, client) {
+            statistics.record_share(&submitted, remote_credited_atoms);
+            return Ok(true);
+        }
+        if !pool_interruptible_sleep(stop, Duration::from_millis(250)) {
+            return Ok(false);
+        }
+        client.send_share(share_job_id, share_nonce)?;
+    }
 }
 
 #[cfg(feature = "production-v4")]

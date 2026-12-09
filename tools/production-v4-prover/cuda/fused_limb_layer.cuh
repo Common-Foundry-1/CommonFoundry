@@ -43,6 +43,7 @@ struct LayerArgs {
     uint32_t layer = 0;
     uint32_t m_rows = 0;                   // batch * 512
     uint32_t* tile_counters = nullptr;     // persistent kernels: per-layer tile tickets
+    uint32_t* row_done = nullptr;          // all-layer kernel: finished tiles per [layer][row block]
 };
 
 __device__ __forceinline__ uint32_t smem_addr(const void* pointer) {

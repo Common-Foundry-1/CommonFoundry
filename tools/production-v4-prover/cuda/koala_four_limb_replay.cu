@@ -1220,7 +1220,20 @@ void run_production_search_batch(ProductionModel& model, uint32_t batch_size,
             static_cast<uint32_t>((size_t(lanes) * cells + THREADS - 1) / THREADS), THREADS>>>(
             model.base(), limbs, nullptr, group_coefficients, PRODUCTION_ROWS,
             PRODUCTION_WIDTH, lanes);
-        for (uint32_t layer = 0; layer < PRODUCTION_LAYERS; ++layer) {
+        bool all_layers_done = false;
+        if (fused_config == wide::CHAIN_CONFIG) {
+            fused::LayerArgs args;
+            args.limbs_in = limbs;
+            args.limbs_out = limbs_next;
+            args.weights = model.weights();
+            args.activations_out = activations + size_t(first) * cells;
+            args.row_sums = model.row_sums();
+            args.coefficients = group_coefficients;
+            args.layer = 0;
+            args.m_rows = lanes * PRODUCTION_ROWS * 4;
+            all_layers_done = wide::launch_all_layers(args);
+        }
+        for (uint32_t layer = 0; layer < PRODUCTION_LAYERS && !all_layers_done; ++layer) {
             fused::LayerArgs args;
             args.limbs_in = (layer & 1) ? limbs_next : limbs;
             args.limbs_out = (layer & 1) ? limbs : limbs_next;

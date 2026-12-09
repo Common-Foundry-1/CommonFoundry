@@ -3781,7 +3781,7 @@ while read -r line; do [ "$line" = QUIT ] && exit 0; echo CMFD_V4_PROOF_DONE; do
         );
         assert_eq!(
             hex::encode(production_v4_release_replay_worker_sha256()),
-            "33ce76f3832e7703d5aa8200ed51acfe3becfcfb2c2b063886aaf1db5ab1f9f0"
+            "62399f5767e7779366acf1d69da8d557380b5fb6ba96b73b8b18e4cad981b421"
         );
     }
 

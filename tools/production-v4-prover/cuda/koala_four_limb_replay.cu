@@ -1392,7 +1392,13 @@ void run_fused_self_check(ProductionModel& model) {
             // the wide kernel takes groups of 3 lanes
             if (configured_sub_batch != 0) fused_sub_batch = wide::config_exists(config) ? 3 : 2;
             run_production_search_batch(model, check_lanes, (batch + ".bin").c_str(), batch.c_str());
-            if (read_whole_file(batch + "-final-activation.bin") != classic) outcome = "MISMATCH";
+            if (read_whole_file(batch + "-final-activation.bin") != classic) {
+                outcome = "MISMATCH";
+                std::fprintf(stderr,
+                             "fused self-check: configuration %d differs from the original path; "
+                             "using the original path\n",
+                             config);
+            }
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "fused self-check failed: %s\n", error.what());

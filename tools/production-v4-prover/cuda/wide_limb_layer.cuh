@@ -511,11 +511,13 @@ inline void launch_layer(const LayerArgs& args) {
     wide::launch_config<192, 256, 128, 64, 2, 4, 8>(args);
 }
 
-// Measured on one card only: RTX 4070 Ti SUPER at a 230 W limit, batch 33, runs 40.8 FW/s
-// with the wide configuration against 39.2 with configuration 13. Every other card keeps the
-// default it had.
+// Measured on two cards only, batch 33: RTX 4070 Ti SUPER at a 230 W limit, 40.8 FW/s with the
+// wide configuration against 39.2 with configuration 13; RTX 4090 at its 450 W limit, 87.6
+// against 83.9. Every other card keeps the default it had. The 4090 name is matched whole, so
+// the RTX 4090 D and the laptop RTX 4090 (other chips) are not included.
 inline int default_config(const cudaDeviceProp& properties, int narrow_default) {
-    const bool measured_card = std::strstr(properties.name, "4070 Ti SUPER") != nullptr;
+    const bool measured_card = std::strstr(properties.name, "4070 Ti SUPER") != nullptr ||
+                               std::strcmp(properties.name, "NVIDIA GeForce RTX 4090") == 0;
     return measured_card && narrow_default == NARROW_FALLBACK ? WIDE_CONFIG : narrow_default;
 }
 

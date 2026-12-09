@@ -28,8 +28,10 @@ const SEARCH_BATCH_ATTEMPTS: u64 = 4_096;
 const POOL_RECONNECT_INITIAL: Duration = Duration::from_millis(250);
 const POOL_RECONNECT_MAX: Duration = Duration::from_secs(4);
 const POOL_RECONNECT_POLL: Duration = Duration::from_millis(25);
+/// A multiple of 3: the replay worker's 192-row search kernel takes the
+/// nonces of a batch three at a time.
 #[cfg(feature = "production-v4")]
-const PRODUCTION_V4_POOL_SEARCH_BATCH_SIZE: u32 = 32;
+const PRODUCTION_V4_POOL_SEARCH_BATCH_SIZE: u32 = 33;
 /// How often a held Solo miner reads the node status again.
 #[cfg(not(test))]
 const SOLO_HOLD_RECHECK: Duration = Duration::from_secs(5);
@@ -1230,9 +1232,19 @@ fn mine_production_v4_pool_connection(
             } => (*attempts_completed, *next_nonce),
         };
         cursor.next_nonce = next_nonce;
+        // A GPU batch that holds a share is read over several calls, and only
+        // the first of them waits for the GPU: a call that returns a whole
+        // batch is the one that times the search.
+        #[cfg(feature = "production-v4")]
+        let times_search = production_v4_pool_searcher.is_none()
+            || attempts_completed == u64::from(PRODUCTION_V4_POOL_SEARCH_BATCH_SIZE);
+        #[cfg(not(feature = "production-v4"))]
+        let times_search = true;
         if let Ok(mut current) = status.lock() {
             current.session_attempts = current.session_attempts.saturating_add(attempts_completed);
-            current.matrix_attempts_per_second = attempts_completed as f64 / elapsed;
+            if times_search {
+                current.matrix_attempts_per_second = attempts_completed as f64 / elapsed;
+            }
         }
 
         let nonce = match search {

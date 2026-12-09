@@ -1,12 +1,13 @@
 # Common Foundry for HiveOS
 
-This is the NVIDIA mainnet custom-miner package. Version 1.0.22 adds pool-client
-support for the exact planned compact-mainnet consensus fingerprint while
-remaining compatible with existing mainnet pools. It does not activate the
-fork or replace the pool's proof generator. See `MINER-COMPATIBILITY.md`.
+This is the NVIDIA mainnet custom-miner package. Version 1.0.26 searches
+faster: the GPU keeps searching while shares are with the pool, and RTX 30, 40
+and 50 cards use a faster search kernel. Pools, shares and proofs are
+unchanged. Leave the GPU memory clock at stock: a low memory clock lock, such
+as 810 MHz, halves the rate.
 
 In your flight sheet, choose **Custom** and use the installation URL for
-`commonfoundry-mainnet-hiveos-1.0.22.tar.gz` from the official compatibility prerelease.
+`commonfoundry-mainnet-hiveos-1.0.26.tar.gz` from the official release.
 
 - **Wallet template:** `%WAL%` (your CMFD receive address: a checksummed `cmfd1...` address or the 64-character destination public key)
 - **Pool URL:** the complete `cmfd+tls://IP:PORT?pin=...` URL supplied by the pool
@@ -47,7 +48,7 @@ wallet address and the correct pool certificate pin are required.
 For manual installation, run HiveOS's own installer with the official asset URL:
 
 ```sh
-/hive/miners/custom/custom-get 'https://github.com/Common-Foundry-1/CommonFoundry-Binaries/releases/download/pool-miner-v1.0.22-compact.1/commonfoundry-mainnet-hiveos-1.0.22.tar.gz'
+/hive/miners/custom/custom-get 'https://github.com/Common-Foundry-1/CommonFoundry-Binaries/releases/download/v1.0.26/commonfoundry-mainnet-hiveos-1.0.26.tar.gz'
 ```
 
 Verify the archive against the release's signed checksum manifest. Allow the

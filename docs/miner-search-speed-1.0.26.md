@@ -23,12 +23,14 @@ runs. Other cards were not measured.
 **The miner no longer lets the GPU wait.** 1.0.25 replayed part of a batch again after every share, waited for
 the pool's answer before searching on, and paused between batches, so the GPU sat idle a quarter of the time.
 Now the worker hashes its results on the GPU, a share is sent without stopping the search, and up to eight
-shares can wait for the pool at once. The rate over wall time now equals the reported rate.
+shares can wait for the pool at once. The rate over wall time now equals the reported rate. This applies to the
+`cmfd-miner` program; the wallet's built-in pool mining gets the new kernel and the GPU hashing, but still waits
+for the pool's answer to each share.
 
-**One kernel per layer.** The search kernel does the int8 tensor-core multiply and the layer's reduction in one
-pass, with blocks that stay resident and draw their work from a counter. It comes from FreeForgeMiner (MIT
-licence), whose authors we thank. Every RTX 30, 40 and 50 card uses it, with FreeForgeMiner's setting for the
-card's cache size. Reported rate on the test card: 30.8 to 38.8 FW/s.
+**A newer one-pass kernel.** Since 1.0.25 the search does the int8 tensor-core multiply and the layer's
+reduction in one pass, with a kernel from FreeForgeMiner (MIT licence), whose authors we thank. 1.0.26 takes
+FreeForgeMiner's newer version, whose blocks stay resident and draw their work from a counter, and its setting
+for each card's cache size, on every RTX 30, 40 and 50 card. Reported rate on the test card: 30.8 to 38.8 FW/s.
 
 **A larger tile on the RTX 4070 Ti SUPER.** A new kernel works on 192 x 256 tiles instead of 128 x 256. It is
 the default on this card only. 38.8 to 40.6 FW/s. The miner now searches 33 nonces per batch instead of 32,
@@ -61,13 +63,18 @@ if any result differs.
 
 ## Settings
 
-The miner changes no clock or power setting. On Linux and HiveOS the environment variable `CMFD_FUSED=13`
-selects the 128 x 256 kernel where the larger tile is the default, and `CMFD_FUSED=-1` the original path.
+The miner changes no clock or power setting. On Linux the environment variable `CMFD_FUSED=13` selects the
+128 x 256 kernel where the larger tile is the default, and `CMFD_FUSED=-1` the original path. The Windows
+package and the HiveOS flight sheet have no setting for it.
 
 ## GPU pools
 
 The node checks block work on the GPU only through the replay worker shipped with its own release. A pool
 that updates its node to 1.0.26 takes the `cmfd-v4-replay` file from the 1.0.26 package as well.
+
+With that worker, shares checked in batches or on a second replay GPU, and the GPU block work check, run on
+the new kernels. A single share checked on the first replay GPU still takes the original path. To keep every
+check on the original path, set `CMFD_FUSED=-1` in the pool service's environment.
 
 ## Build and test record
 
@@ -79,4 +86,6 @@ that updates its node to 1.0.26 takes the `cmfd-v4-replay` file from the 1.0.26 
   128 x 256 kernel, 34.0 with the small-cache setting, 27.1 with the original path. Every batch's results were
   the same in all four, as were batches of 32 nonces and single nonces.
 - Compared with the 1.0.25 worker by `tools/production-v4-prover/check-replay.py`: identical.
-- Not run for this release: other GPU models.
+- Not run for this release: the Windows package (its worker runs inside WSL), the HiveOS package, the
+  wallet's built-in GPU pool mining, a GPU pool with the new worker, and GPU models other than the RTX 4070 Ti
+  SUPER and the RTX 4090.

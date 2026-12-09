@@ -1,8 +1,9 @@
 # Common Foundry for HiveOS
 
 This is the NVIDIA mainnet custom-miner package. Version 1.0.26 searches
-faster: the GPU keeps searching while shares are with the pool, and RTX 30, 40
-and 50 cards use a faster search kernel. Pools, shares and proofs are
+faster: the GPU keeps searching while shares are with the pool, and the search
+kernel is newer. The speed-up was measured on an RTX 4070 Ti SUPER and an
+RTX 4090; other cards were not measured. Pools, shares and proofs are
 unchanged. Leave the GPU memory clock at stock: a low memory clock lock, such
 as 810 MHz, halves the rate.
 

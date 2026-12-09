@@ -96,6 +96,13 @@ requires identical final activations (`fused_self_check=EXACT`); any
 difference or failure disables the fused kernel for that process.
 `CMFD_FUSED=-1` forces the classic path and `CMFD_FUSED=<n>` picks a fused tile
 configuration; `CMFD_GEMM=<1..7>` overrides the classic GEMM tile for tuning.
+The default configuration follows the card's L2 cache size (13, or 0 for 8 MB
+or less; `CMFD_MODE=eco` picks 13 there too), and `CMFD_SUBBATCH=<n>` sets the
+lanes per kernel launch (0 = the whole batch). On an RTX 4070 Ti SUPER the
+default is configuration 17, a 192 x 256 tile that takes the lanes of a batch
+three at a time: the miner searches 33 lanes per batch, and a batch that is
+not a multiple of three runs configuration 13, which the self-check covers
+as well.
 `RUNBATCHDIGEST` returns 32-byte GPU final-activation digests per lane. The
 miner's pool search uses it once the running worker has returned, for one
 fixed batch, the same digests as the miner computes from that worker's final

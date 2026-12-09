@@ -1349,7 +1349,9 @@ std::vector<char> read_whole_file(const std::string& path) {
 // difference or failure disables the fused kernel for this process, and the
 // classic path then serves every request. With lane groups in use the check
 // batch runs as a group of two lanes and a group of one, so it covers both a
-// multi-lane group and a group that does not start at lane 0.
+// multi-lane group and a group that does not start at lane 0. Where the wide
+// kernel is in use, the configuration that serves its other batch sizes is
+// checked in the same way.
 void run_fused_self_check(ProductionModel& model) {
     namespace fs = std::filesystem;
     const fs::path directory =
@@ -1359,8 +1361,9 @@ void run_fused_self_check(ProductionModel& model) {
     const char* outcome = "EXACT";
     constexpr uint32_t check_lanes = 3;
     const uint32_t configured_sub_batch = fused_sub_batch;
-    // the wide kernel takes groups of 3 lanes
-    if (fused_sub_batch != 0) fused_sub_batch = wide::config_exists(fused_config) ? 3 : 2;
+    const int configured_config = fused_config;
+    std::vector<int> configs{fused_config};
+    if (wide::config_exists(fused_config)) configs.push_back(wide::NARROW_FALLBACK);
     try {
         fs::create_directory(directory);
         const size_t lane_bytes = size_t(PRODUCTION_LAYERS + 1) * MASK_COEFFICIENTS;
@@ -1378,20 +1381,25 @@ void run_fused_self_check(ProductionModel& model) {
         }
         const std::string batch = (directory / "batch").string();
         std::ofstream(batch + ".bin", std::ios::binary).write(both.data(), both.size());
-        run_production_search_batch(model, check_lanes, (batch + ".bin").c_str(), batch.c_str());
-        const auto fused = read_whole_file(batch + "-final-activation.bin");
         std::vector<char> classic;
         for (uint32_t lane = 0; lane < check_lanes; ++lane) {
             const auto single = read_whole_file(
                 (directory / ("lane" + std::to_string(lane) + "-final-activation.bin")).string());
             classic.insert(classic.end(), single.begin(), single.end());
         }
-        if (fused != classic) outcome = "MISMATCH";
+        for (const int config : configs) {
+            fused_config = config;
+            // the wide kernel takes groups of 3 lanes
+            if (configured_sub_batch != 0) fused_sub_batch = wide::config_exists(config) ? 3 : 2;
+            run_production_search_batch(model, check_lanes, (batch + ".bin").c_str(), batch.c_str());
+            if (read_whole_file(batch + "-final-activation.bin") != classic) outcome = "MISMATCH";
+        }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "fused self-check failed: %s\n", error.what());
         outcome = "FAILED";
     }
     fused_sub_batch = configured_sub_batch;
+    fused_config = configured_config;
     std::error_code ignored;
     fs::remove_all(directory, ignored);
     if (std::strcmp(outcome, "EXACT") != 0) fused_config = -1;

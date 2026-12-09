@@ -1,3 +1,7 @@
+// Builds on fused_limb_layer.cuh from FreeForgeMiner
+// (https://github.com/pepsykolya/freeforgeminer), MIT License,
+// Copyright (c) 2026 FreeForgeMiner contributors. See THIRD_PARTY_NOTICES.md.
+//
 // One kernel per ForgeMatrix layer (int8 tensor-core GEMM + layer reduce), like
 // fused_limb_layer.cuh, with a 192 x 256 block tile.
 //

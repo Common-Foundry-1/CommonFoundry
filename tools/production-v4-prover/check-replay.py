@@ -23,7 +23,7 @@ import time
 
 LANE_BYTES = 128 * 4096 * 4          # one final activation
 PER_LANE = (384 + 1) * 20            # one coefficient set
-SIZES = (1, 2, 3, 4, 8, 16, 32, 64)
+SIZES = (1, 2, 3, 4, 8, 16, 32, 33, 64)  # 33 = the miner's search batch
 
 
 class Worker:

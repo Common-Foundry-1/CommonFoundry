@@ -21,8 +21,8 @@
 // - Every copy asks L2 for the whole 128-byte line.
 // - 192 limb rows do not divide a nonce's 512, so a tile can hold rows of two nonces. The
 //   boundary always falls between 16-row MMA blocks (192 and 512 are multiples of 64), and the
-//   epilogue keeps two sets of mask terms. The batch must be a multiple of 3 nonces; any other
-//   batch runs the 128 x 256 kernel.
+//   epilogue keeps two sets of mask terms. A lane group must be a multiple of 3 nonces; any
+//   other group runs the 128 x 256 kernel.
 // - The epilogue reads A rows permuted so that each lane holds all four limbs of its cells.
 // - Configuration 18 runs every layer of a lane group in one launch (CHAIN below): the GPU
 //   starts the next layer's tiles while the last tiles of a layer finish.

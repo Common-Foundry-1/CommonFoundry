@@ -448,7 +448,7 @@ class MainnetPackageTests(unittest.TestCase):
     def test_replay_worker_pin_is_read_from_the_node_source(self):
         source = (self.repo / packages.REPLAY_WORKER_PIN_SOURCE).read_bytes()
         self.assertEqual(packages.replay_worker_pin(source),
-                         "62399f5767e7779366acf1d69da8d557380b5fb6ba96b73b8b18e4cad981b421")
+                         "5264ff4fd75543aff2253bf076dfa7e32b684da4833d2358598d8271b9aba91b")
         constant = b"pub const PRODUCTION_V4_REPLAY_WORKER_SHA256: [u8; 32] = ["
         for broken in (b"", source + source, constant + b"0x01, 0x02];",
                        constant + b"0x01, " * 31 + b"0x02, x];"):

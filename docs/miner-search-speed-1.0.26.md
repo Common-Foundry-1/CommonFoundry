@@ -16,7 +16,17 @@ same pool for every run, two-minute runs, December 2026. "Reported" is the rate 
 
 Against 1.0.25 that is +32% as reported and +73% in nonces actually searched. Against Aria Energy 2.0.0 it is
 +11% as reported. Aria Energy was measured once, on the same card and settings, a few hours before the 1.0.26
-runs. Other cards were not measured.
+runs.
+
+Two more cards, 1.0.25 against 1.0.26 back to back, each at its own power limit with the core clock locked
+near 2600 MHz and the memory clock at stock:
+
+| Card | 1.0.25 reported / searched FW/s | 1.0.26 reported / searched FW/s |
+|---|---|---|
+| RTX 4090, 450 W | 59.4 / 36.9 | **85.4 / 85.4** (+44% / +131%) |
+| RTX 5070 Ti, 250 W | 43.9 / 32.2 | **49.0 / 48.9** (+12% / +52%) |
+
+Other cards were not measured.
 
 ## What changed
 
@@ -32,9 +42,10 @@ reduction in one pass, with a kernel from FreeForgeMiner (MIT licence), whose au
 FreeForgeMiner's newer version, whose blocks stay resident and draw their work from a counter, and its setting
 for each card's cache size, on every RTX 30, 40 and 50 card. Reported rate on the test card: 30.8 to 38.8 FW/s.
 
-**A larger tile on the RTX 4070 Ti SUPER.** A new kernel works on 192 x 256 tiles instead of 128 x 256. It is
-the default on this card only. 38.8 to 40.6 FW/s. The miner now searches 33 nonces per batch instead of 32,
-because this kernel takes them three at a time.
+**A larger tile on the RTX 4070 Ti SUPER and the RTX 4090.** A new kernel works on 192 x 256 tiles instead of
+128 x 256. It is the default on these two cards only: 38.8 to 40.6 FW/s on the 4070 Ti SUPER, and on the 4090
+83.7 to 87.7 FW/s for the worker alone. The miner now searches 33 nonces per batch instead of 32, because this
+kernel takes them three at a time.
 
 ## Findings
 
@@ -56,8 +67,8 @@ because this kernel takes them three at a time.
 
 ## Correctness
 
-On the test card the released worker gives byte-identical results to the 1.0.25 worker: single nonces, batches
-of 1 to 64 nonces including the miner's 33, and a full proof-path replay. At start-up the worker replays three
+On all three test cards the released worker gives byte-identical results to the 1.0.25 worker: single nonces,
+batches of 1 to 64 nonces including the miner's 33 and every multiple of three, and a full proof-path replay. At start-up the worker replays three
 fixed inputs through each fast kernel it may use and through the original path, and keeps the original path
 if any result differs.
 
@@ -78,14 +89,19 @@ check on the original path, set `CMFD_FUSED=-1` in the pool service's environmen
 
 ## Build and test record
 
-- Replay worker `cmfd-v4-replay`: SHA-256 `62399f5767e7779366acf1d69da8d557380b5fb6ba96b73b8b18e4cad981b421`,
+- Replay worker `cmfd-v4-replay`: SHA-256 `5264ff4fd75543aff2253bf076dfa7e32b684da4833d2358598d8271b9aba91b`,
   built twice byte for byte with `build-replay.sh --reproducible`, CUDA 12.9.1 and CUTLASS 3.9.2 at commit
   `ad7b2f5e84fcfa124cb02b91d5bd26d238c0459e`.
-- Test card: RTX 4070 Ti SUPER, NVIDIA driver 580.173.02, Linux 5.15.
-- Worker alone, 33 nonces per batch, same settings: 41.0 FW/s with the 192 x 256 kernel, 39.3 with the
-  128 x 256 kernel, 34.0 with the small-cache setting, 27.1 with the original path. Every batch's results were
-  the same in all four, as were batches of 32 nonces and single nonces.
-- Compared with the 1.0.25 worker by `tools/production-v4-prover/check-replay.py`: identical.
+- Test cards, all on Linux: RTX 4070 Ti SUPER (NVIDIA driver 580.173.02), RTX 4090 (580.142), RTX 5070 Ti
+  (610.57.04).
+- Worker alone, 33 nonces per batch, this file:
+  - RTX 4070 Ti SUPER: 41.0 FW/s with the 192 x 256 kernel, 39.3 with the 128 x 256 kernel, 33.9 with the
+    small-cache setting, 27.1 with the original path.
+  - RTX 4090: 87.7 with the 192 x 256 kernel, 83.7 with the 128 x 256 kernel, 59.1 with the original path.
+  - RTX 5070 Ti: 49.3 with its default 128 x 256 kernel, 49.2 with the small-cache setting, 38.0 with the
+    original path.
+  On each card every batch's results were the same with every kernel, as were batches of 32 nonces and single
+  nonces.
+- Compared with the 1.0.25 worker by `tools/production-v4-prover/check-replay.py` on each card: identical.
 - Not run for this release: the Windows package (its worker runs inside WSL), the HiveOS package, the
-  wallet's built-in GPU pool mining, a GPU pool with the new worker, and GPU models other than the RTX 4070 Ti
-  SUPER and the RTX 4090.
+  wallet's built-in GPU pool mining, a GPU pool with the new worker, and GPU models other than the three above.

@@ -1037,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "cmfd-launch"
-version = "1.0.25"
+version = "1.0.26"
 dependencies = [
  "clap",
  "ctrlc",
@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "cmfd-miner"
-version = "1.0.25"
+version = "1.0.26"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1080,7 +1080,7 @@ dependencies = [
 
 [[package]]
 name = "cmfd-node"
-version = "1.0.25"
+version = "1.0.26"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -1173,7 +1173,7 @@ dependencies = [
 
 [[package]]
 name = "common-foundry-wallet"
-version = "1.0.25"
+version = "1.0.26"
 dependencies = [
  "base64 0.22.1",
  "cmfd-consensus",

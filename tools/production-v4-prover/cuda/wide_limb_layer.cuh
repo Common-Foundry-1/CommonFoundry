@@ -672,7 +672,7 @@ inline void launch_layer(const LayerArgs& args) {
 // Measured on two cards only, batch 33, outputs identical to the original path: on the RTX 4070
 // Ti SUPER at a 230 W limit configuration 17 is the fastest, on the RTX 4090 at its 450 W limit
 // configuration 18, then 17. Every other card keeps the default it had. The 4090 name is
-// matched whole, so the RTX 4090 D and the laptop RTX 4090 (other chips) are not included.
+// matched whole, so the RTX 4090 D and the laptop RTX 4090 (not measured) are not included.
 inline int default_config(const cudaDeviceProp& properties, int narrow_default) {
     if (narrow_default != NARROW_FALLBACK) return narrow_default;
     if (std::strcmp(properties.name, "NVIDIA GeForce RTX 4090") == 0) return CHAIN_CONFIG;

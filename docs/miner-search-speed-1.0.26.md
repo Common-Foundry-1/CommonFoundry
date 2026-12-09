@@ -56,15 +56,17 @@ the 4070 Ti SUPER, 83.2 to 94.9 FW/s on the 4090.
   lower clock. Only changes that saved energy made it faster.
 - **Copying data inside the GPU costs more energy than the arithmetic.** Each tensor-core instruction needs
   bytes copied from the L2 cache into shared memory. A larger tile copies fewer bytes per instruction: 37 for
-  192 x 256 against 48 for 128 x 256, and the new kernel needs 4% less energy per forward. The tile cannot
-  grow further on this architecture: its running sums already fill every register.
+  192 x 256 against 48 for 128 x 256. With the copy placement below, the new kernel needs 6% less energy per
+  forward (42.0 against 39.5 FW/s at 230 W). The tile cannot grow further on this architecture: its running
+  sums already fill every register.
 - **Issue copies where they hold nothing up.** A copy issued right after a barrier delayed the multiplies the
   barrier had just released. Issuing it a few rows of multiplies later, with the activations in a copy group of
   their own so that a barrier which needs only the weights does not wait for them, made the RTX 4090 6.6% faster.
 - **On the RTX 4090 the limit is now power.** At 450 W the card holds its clock in a short run but averages about
   2545 MHz over two minutes of mining, which is why the miner reports 92.3 FW/s against 94.9 for the worker alone.
-  One launch for all layers is 3% faster than one launch per layer on the 4090. On the 4070 Ti SUPER, held to
-  230 W, it is slower (41.7 against 42.0), so that card keeps one launch per layer.
+  With this file the 4090 does 94.9 FW/s with one launch for all layers and 92.3 with one launch per layer. On
+  the 4070 Ti SUPER, held to 230 W, one launch for all layers is slower (41.7 against 42.0), so that card keeps
+  one launch per layer.
 - **Ask the cache for whole lines.** The compiler emits the whole-128-byte-line form of the copy by itself for
   some kernels and not for others with the same source text. Asking for it explicitly was worth up to 1%.
 - **The activations want whole lines more than the weights do.** The activations pass through GPU memory
@@ -118,3 +120,5 @@ check on the original path, set `CMFD_FUSED=-1` in the pool service's environmen
 - Compared with the 1.0.25 worker by `tools/production-v4-prover/check-replay.py` on each card: identical.
 - Not run for this release: the Windows package (its worker runs inside WSL), the HiveOS package, the
   wallet's built-in GPU pool mining, a GPU pool with the new worker, and GPU models other than the three above.
+  The one-launch kernel has not run under WSL; if WSL refuses its cooperative launch, an RTX 4090 runs one
+  launch per layer (92.3 FW/s for the worker alone instead of 94.9).

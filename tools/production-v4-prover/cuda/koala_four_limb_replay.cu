@@ -1555,6 +1555,7 @@ int main(int argc, char** argv) {
             else if (fused::config_exists(requested) || wide::config_exists(requested))
                 fused_config = requested;
         }
+        fused_sub_batch = wide::default_sub_batch(properties, fused_config, fused_sub_batch);
         if (const char* v = std::getenv("CMFD_SUBBATCH")) {
             const int requested = std::atoi(v);
             if (requested >= 0 && requested <= 64) fused_sub_batch = uint32_t(requested);

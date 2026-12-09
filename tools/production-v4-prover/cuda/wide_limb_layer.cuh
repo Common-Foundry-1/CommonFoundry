@@ -680,4 +680,13 @@ inline int default_config(const cudaDeviceProp& properties, int narrow_default) 
     return narrow_default;
 }
 
+// Configuration 18 on the RTX 4090 takes the lanes of a batch nine at a time (three groups of 9 and
+// one of 6 for 33). Measured on one card, batch 33, outputs identical, against the whole batch in one
+// group: +0.4% at its 450 W limit and +1.7% at a 360 W limit with the memory clock at stock, +1.2% at
+// 360 W with the memory clock locked at 5001 MHz. Other cards and configurations keep their default.
+inline uint32_t default_sub_batch(const cudaDeviceProp& properties, int config, uint32_t narrow_default) {
+    if (config == CHAIN_CONFIG && std::strcmp(properties.name, "NVIDIA GeForce RTX 4090") == 0) return 9;
+    return narrow_default;
+}
+
 }  // namespace wide

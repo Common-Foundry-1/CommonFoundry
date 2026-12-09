@@ -101,10 +101,10 @@ or less; `CMFD_MODE=eco` picks 13 there too), and `CMFD_SUBBATCH=<n>` sets the
 lanes per kernel launch (0 = the whole batch). On an RTX 4070 Ti SUPER the
 default is configuration 17, a 192 x 256 tile that takes the lanes of a batch
 three at a time; on an RTX 4090 it is configuration 18, the same tile with all
-layers of a lane group in one cooperative launch (a refused launch runs
-configuration 17 layer by layer). The miner searches 33 lanes per batch, and a
-batch that is not a multiple of three runs configuration 13, which the
-self-check covers as well.
+layers of a lane group in one cooperative launch, in lane groups of 9 (a
+refused launch runs configuration 17 layer by layer). The miner searches 33
+lanes per batch, and a batch or lane group that is not a multiple of three runs
+configuration 13, which the self-check covers as well.
 `RUNBATCHDIGEST` returns 32-byte GPU final-activation digests per lane. The
 miner's pool search uses it once the running worker has returned, for one
 fixed batch, the same digests as the miner computes from that worker's final

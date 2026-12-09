@@ -18,12 +18,12 @@ Against 1.0.25 that is +35% as reported and +77% in nonces actually searched. Ag
 +14% as reported. Aria Energy was measured once, on the same card and settings, 13 hours before the 1.0.26
 run.
 
-Two more cards, 1.0.25 against 1.0.26 back to back, each at its own power limit with the core clock locked
+Two more cards, 1.0.25 against 1.0.26, each at its own power limit with the core clock locked
 near 2600 MHz and the memory clock at stock:
 
 | Card | 1.0.25 reported / searched FW/s | 1.0.26 reported / searched FW/s |
 |---|---|---|
-| RTX 4090, 450 W, +200 MHz core offset | 58.1 / 35.8 | **92.3 / 92.3** (+59% / +158%) |
+| RTX 4090, 450 W, +200 MHz core offset | 58.1 / 35.8 | **92.7 / 92.7** (+60% / +159%) |
 | RTX 5070 Ti, 250 W | 43.9 / 32.2 | **49.0 / 48.9** (+12% / +52%) |
 
 Other cards were not measured.
@@ -46,8 +46,8 @@ for each card's cache size, on every RTX 30, 40 and 50 card. Reported rate on th
 128 x 256. It is the default on these two cards only. The miner now searches 33 nonces per batch instead of 32,
 because this kernel takes them three at a time. On the RTX 4090 it runs all 384 layers of a batch in one launch:
 a tile starts as soon as the rows it reads from the layer before are done, so the GPU no longer waits for the
-slowest tile at the end of every layer. Worker alone, 128 x 256 kernel against the new one: 39.5 to 42.0 FW/s on
-the 4070 Ti SUPER, 83.2 to 94.9 FW/s on the 4090.
+slowest tile at the end of every layer, and a batch runs in groups of 9 nonces. Worker alone, 128 x 256 kernel
+against the new one: 39.5 to 42.0 FW/s on the 4070 Ti SUPER, 83.1 to 95.3 FW/s on the 4090.
 
 ## Findings
 
@@ -63,10 +63,14 @@ the 4070 Ti SUPER, 83.2 to 94.9 FW/s on the 4090.
   barrier had just released. Issuing it a few rows of multiplies later, with the activations in a copy group of
   their own so that a barrier which needs only the weights does not wait for them, made the RTX 4090 6.6% faster.
 - **On the RTX 4090 the limit is now power.** At 450 W the card holds its clock in a short run but averages about
-  2545 MHz over two minutes of mining, which is why the miner reports 92.3 FW/s against 94.9 for the worker alone.
-  With this file the 4090 does 94.9 FW/s with one launch for all layers and 92.3 with one launch per layer. On
+  2560 MHz over two minutes of mining, which is why the miner reports 92.7 FW/s against 95.3 for the worker alone.
+  With this file the 4090 does 95.3 FW/s with one launch for all layers and 92.2 with one launch per layer. On
   the 4070 Ti SUPER, held to 230 W, one launch for all layers is slower (41.7 against 42.0), so that card keeps
   one launch per layer.
+- **Smaller groups help more under a lower power limit.** On the RTX 4090 the one-launch kernel takes a batch of
+  33 nonces in groups of 9 rather than all at once. Worker alone, with the memory clock at stock, that is 0.4%
+  faster at 450 W and 1.7% faster at a 360 W limit, with the same results. The miner at 360 W: 83.5 FW/s,
+  against 82.2 with the whole batch.
 - **Ask the cache for whole lines.** The compiler emits the whole-128-byte-line form of the copy by itself for
   some kernels and not for others with the same source text. Asking for it explicitly was worth up to 1%.
 - **The activations want whole lines more than the weights do.** The activations pass through GPU memory
@@ -91,7 +95,8 @@ between layers need, or refuses the launch, and the worker then launches one lay
 
 The miner changes no clock or power setting. On Linux the environment variable `CMFD_FUSED=13` selects the
 128 x 256 kernel where the larger tile is the default, `CMFD_FUSED=17` the larger tile with one launch per layer,
-and `CMFD_FUSED=-1` the original path. The Windows package and the HiveOS flight sheet have no setting for it.
+and `CMFD_FUSED=-1` the original path; `CMFD_SUBBATCH=0` runs the RTX 4090's one-launch kernel on the whole batch
+instead of groups of 9. The Windows package and the HiveOS flight sheet have no setting for these.
 
 ## GPU pools
 
@@ -104,21 +109,25 @@ check on the original path, set `CMFD_FUSED=-1` in the pool service's environmen
 
 ## Build and test record
 
-- Replay worker `cmfd-v4-replay`: SHA-256 `e45eb71988bafe2fbd0f5412a4886345b260564b069191d63892e9ef83a702f1`,
+- Replay worker `cmfd-v4-replay`: SHA-256 `7c2016a4063e97bcaeb32360c5adf5ae4cce8f9c867fb3f1604b7d111cf306bd`,
   built twice byte for byte with `build-replay.sh --reproducible`, CUDA 12.9.1 and CUTLASS 3.9.2 at commit
   `ad7b2f5e84fcfa124cb02b91d5bd26d238c0459e`.
 - Test cards, all on Linux: RTX 4070 Ti SUPER (NVIDIA driver 580.173.02), RTX 4090 (580.142), RTX 5070 Ti
   (610.57.04). The RTX 4090 ran with its core clock locked at 2610 MHz and a +200 MHz offset.
-- Worker alone, 33 nonces per batch, this file:
+- Worker alone, 33 nonces per batch:
+  - RTX 4090, this file: 95.3 FW/s with the 192 x 256 kernel in one launch for all layers in groups of 9,
+    92.2 with one launch per layer, 83.1 with the 128 x 256 kernel, 59.5 with the original path.
   - RTX 4070 Ti SUPER: 42.0 FW/s with the 192 x 256 kernel, 41.7 with it in one launch for all layers, 39.5
     with the 128 x 256 kernel.
-  - RTX 4090: 94.9 with the 192 x 256 kernel in one launch for all layers, 92.3 with one launch per layer,
-    83.2 with the 128 x 256 kernel, 59.6 with the original path.
   - RTX 5070 Ti: 49.3 with its default 128 x 256 kernel, 37.8 with the original path.
-  On each card every batch's results were the same with every kernel, as were batches of 32 nonces and single
-  nonces.
-- Compared with the 1.0.25 worker by `tools/production-v4-prover/check-replay.py` on each card: identical.
+  The 4070 Ti SUPER and 5070 Ti figures come from the previous build of this file, whose GPU code is
+  byte-identical; it differs only in the RTX 4090's group size. On the 4070 Ti SUPER this file and the previous
+  build ran 41.8 FW/s each, side by side. On each card every batch's results were the same with every kernel, as
+  were batches of 32 nonces and single nonces.
+- Compared with the 1.0.25 worker by `tools/production-v4-prover/check-replay.py`: identical, with this file on
+  the RTX 4090 and the RTX 4070 Ti SUPER and with the previous build on the RTX 5070 Ti.
 - Not run for this release: the Windows package (its worker runs inside WSL), the HiveOS package, the
   wallet's built-in GPU pool mining, a GPU pool with the new worker, and GPU models other than the three above.
   The one-launch kernel has not run under WSL; if WSL refuses its cooperative launch, an RTX 4090 runs one
-  launch per layer (92.3 FW/s for the worker alone instead of 94.9).
+  launch per layer in groups of 9, which has not been measured (on the whole batch, one launch per layer does
+  92.2 FW/s for the worker alone against 95.3).

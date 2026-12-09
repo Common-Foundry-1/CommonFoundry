@@ -454,6 +454,7 @@ void launch_stacked_limb_gemm(const int8_t* limbs, const int8_t* weights,
 }
 
 #include "fused_limb_layer.cuh"
+#include "wide_limb_layer.cuh"
 
 // fork: -1 = classic CUTLASS GEMM + reduce kernel, otherwise fused configuration id.
 int fused_config = -1;
@@ -1230,7 +1231,8 @@ void run_production_search_batch(ProductionModel& model, uint32_t batch_size,
             args.coefficients = group_coefficients;
             args.layer = layer;
             args.m_rows = lanes * PRODUCTION_ROWS * 4;
-            fused::launch_fused_layer(fused_config, args);
+            if (wide::config_exists(fused_config)) wide::launch_layer(args);
+            else fused::launch_fused_layer(fused_config, args);
         }
     }
     for (uint32_t layer = 0; layer < PRODUCTION_LAYERS && fused_config < 0; ++layer) {
@@ -1357,7 +1359,8 @@ void run_fused_self_check(ProductionModel& model) {
     const char* outcome = "EXACT";
     constexpr uint32_t check_lanes = 3;
     const uint32_t configured_sub_batch = fused_sub_batch;
-    if (fused_sub_batch != 0) fused_sub_batch = 2;
+    // the wide kernel takes groups of 3 lanes
+    if (fused_sub_batch != 0) fused_sub_batch = wide::config_exists(fused_config) ? 3 : 2;
     try {
         fs::create_directory(directory);
         const size_t lane_bytes = size_t(PRODUCTION_LAYERS + 1) * MASK_COEFFICIENTS;
@@ -1516,13 +1519,14 @@ int main(int argc, char** argv) {
         // CMFD_SUBBATCH=<n> the lanes per group (0 = the whole batch).
         if (!use_dp4a_gemm && fork_gemm_variant == 0 && fused::fused_available(properties)) {
             const fused::Tuning tuning = fused::default_tuning(properties);
-            fused_config = tuning.config;
+            fused_config = wide::default_config(properties, tuning.config);
             fused_sub_batch = tuning.sub_batch;
         }
         if (const char* v = std::getenv("CMFD_FUSED")) {
             const int requested = std::atoi(v);
             if (requested < 0 || !fused::fused_available(properties)) fused_config = -1;
-            else if (fused::config_exists(requested)) fused_config = requested;
+            else if (fused::config_exists(requested) || wide::config_exists(requested))
+                fused_config = requested;
         }
         if (const char* v = std::getenv("CMFD_SUBBATCH")) {
             const int requested = std::atoi(v);

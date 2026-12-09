@@ -44,6 +44,8 @@ reduce kernel in `tools/production-v4-prover/cuda/fused_limb_layer.cuh`, with
 its persistent tile scheduling, and in
 `koala_four_limb_replay.cu` the persistent batch buffers, interleaved limb
 rows, GPU final-activation digest and extra SM80 GEMM tile choices.
+`wide_limb_layer.cuh` in the same folder builds on that kernel's layer reduce
+and tile scheduling.
 
 Copyright (c) 2026 FreeForgeMiner contributors.
 SPDX-License-Identifier: MIT. The MIT permission and disclaimer are reproduced

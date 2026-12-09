@@ -127,8 +127,10 @@ const PEER_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// Covers the external verifier's bounded 900-second authenticated restart
 /// while still placing a hard ceiling on retaining one exact candidate.
 const FOUND_BLOCK_RETRY_BUDGET: Duration = Duration::from_secs(20 * 60);
+/// A multiple of 3: the replay worker's 192-row search kernel takes the
+/// nonces of a batch three at a time.
 #[cfg(feature = "production-v4")]
-const PRODUCTION_V4_POOL_SEARCH_BATCH_SIZE: u32 = 32;
+const PRODUCTION_V4_POOL_SEARCH_BATCH_SIZE: u32 = 33;
 #[cfg(feature = "production-v4")]
 const POOL_RECONNECT_INITIAL: Duration = Duration::from_millis(250);
 #[cfg(feature = "production-v4")]

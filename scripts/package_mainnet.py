@@ -497,13 +497,13 @@ def release_replay_worker_sha256(repo: Path, commit: str) -> str:
 
 
 def validate_unsigned_windows_exception(data: bytes, version: str, commit: str) -> dict:
-    """The release owner's v1.0.25 exception is pinned to exact build inputs."""
+    """The release owner's v1.0.26 exception is pinned to exact build inputs."""
     value = strict_json(data, "Windows release exception")
     if (set(value) != {"schema", "package_version", "source_commit", "files"}
             or value.get("schema") != "CMFD_WINDOWS_RELEASE_EXCEPTION_V1"
-            or version != "1.0.25" or value.get("package_version") != version
+            or version != "1.0.26" or value.get("package_version") != version
             or value.get("source_commit") != commit):
-        raise Error("Windows release exception does not match v1.0.25 and its source")
+        raise Error("Windows release exception does not match v1.0.26 and its source")
     files = value["files"]
     roles = {name + ".exe" for name in ("cmfd-launch", "cmfd-node", "cmfd-miner", "common-foundry-wallet")}
     if not isinstance(files, dict) or set(files) != roles:
@@ -787,7 +787,7 @@ def main() -> None:
     parser.add_argument("--compact-worker-sha256")
     parser.add_argument("--compact-worker-source-commit")
     parser.add_argument("--unsigned-windows-exception", type=Path,
-                        help="Owner-authorized v1.0.25 exception pinned to all four executable hashes")
+                        help="Owner-authorized v1.0.26 exception pinned to all four executable hashes")
     args = parser.parse_args()
     for name, value in vars(args).items():
         if isinstance(value, Path):

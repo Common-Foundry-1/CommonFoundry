@@ -5,11 +5,11 @@ Some(MainnetReleaseConfiguration {
     initial_target: [0x00, 0x0c, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcb],
     steward_reward_destination: [0x53, 0x21, 0x22, 0x9f, 0x3d, 0x3e, 0x3f, 0xcc, 0xb9, 0x00, 0xf9, 0x5c, 0x7b, 0xae, 0xe2, 0xb2, 0x7a, 0x92, 0x9a, 0xfe, 0x70, 0xf9, 0x5a, 0x0b, 0xde, 0x03, 0x94, 0xdb, 0xa7, 0x9c, 0x96, 0x84],
     community_reward_destination: [0xfb, 0xe3, 0x6f, 0x76, 0xca, 0xd9, 0x22, 0xc1, 0xc9, 0x11, 0xd8, 0xce, 0xcc, 0x2e, 0xed, 0x21, 0xc8, 0x53, 0xd1, 0x0f, 0xb9, 0x9e, 0x45, 0x0f, 0xc1, 0x4a, 0xc7, 0xe5, 0x4b, 0xf5, 0x9a, 0x3f],
-    approval_manifest_sha256: "8d7d822db42119fe16e9d88f53799ee4b435d409740973811afdd864abf5752a",
+    approval_manifest_sha256: "0068b2bcd5c9427221240807a7d40dcf9bb0a0bb6716fc3abdd9be5dd193e75e",
     activation: ProductionV4ActivationEvidence {
         schema: "CMFD_MAINNET_SINGLE_SIGNER_PROOF_ACTIVATION_V1",
-        qualification_source_commit: "47b3dfe607b712ecd52253a02791b39baff5e086",
-        qualification_manifest_sha256: "b56ea765a4fb88799c7f84d6b3334e0f79cd2cba46a73ae914deb9b22ad1dd81",
+        qualification_source_commit: "6a988b951f2b4ab4248d86166b5c6034ee97626f",
+        qualification_manifest_sha256: "05899d29fbcd172b84161ef949ee6e7abf9ad7e41518797734f87c524034cd49",
         fresh_process_verifier_binary_sha256: "73a82ea556e367e39f822b19333cfefb827d7979486eeebf44e11d4854c2c3ac",
         fresh_process_verifier_report_sha256: "5f38e158058064da9d7d079572b08ca5dd409ddd96e815b26c3b4bc5fb04e211",
         core_spec_sha256: "507075fb6d22b7ac0968508b18c48a09a017806e7d4e0454b71f8ae88440df84",
@@ -17,7 +17,7 @@ Some(MainnetReleaseConfiguration {
         proof_algebra_sha256: "5a686ad518a7d957b8af908fb52cd58056e63da4dab578a40d4ef097654aaf33",
         approval_trust: ProductionV4ActivationApprovalTrust {
             contract_schema: "CMFD_MAINNET_SINGLE_SIGNER_APPROVAL_SUBJECT_V1",
-            qualification_binding_sha256: "b56ea765a4fb88799c7f84d6b3334e0f79cd2cba46a73ae914deb9b22ad1dd81",
+            qualification_binding_sha256: "05899d29fbcd172b84161ef949ee6e7abf9ad7e41518797734f87c524034cd49",
             ssh_keygen_sha256: "47f009c35523b6997aff0f0528dae84f1545465479d722292499941cd5cb83b5",
             producer: ProductionV4ActivationSignerTrust {
                 signer_identity: "commonfoundry-mainnet-owner",

@@ -71,6 +71,14 @@ seconds. Answers `503` when the exchange feed is unavailable.
 `GET /api/richlist` — JSON with the largest balances at a stated block. Cached
 for 60 seconds.
 
+## Node map
+
+`GET /api/nodes` — JSON with the places where mainnet nodes were seen in the
+last 24 hours: node counts by city, how many of them listen for connections and
+how many are at the chain tip. It holds no addresses. Cached for 60 seconds.
+Answers `503` when the feed is missing or more than 15 minutes old. Places come
+from [IP Geolocation by DB-IP](https://db-ip.com).
+
 ## Explorer
 
 | Endpoint | Response |

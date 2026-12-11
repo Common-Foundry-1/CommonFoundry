@@ -1,7 +1,7 @@
 import { demoBlock, demoSnapshot, demoTransactions } from "./demoData";
-import type { ExplorerAddress, ExplorerBlockDetail, ExplorerSnapshot, ExplorerTransactionDetail, RichList } from "./types";
+import type { ExplorerAddress, ExplorerBlockDetail, ExplorerSnapshot, ExplorerTransactionDetail, NodeMap, RichList } from "./types";
 import { MAINNET_NETWORK_ID, NETWORK_HEADER } from "../shared/network";
-import { isExplorerAddress, isExplorerBlockDetail, isExplorerSnapshot, isExplorerTransactionDetail, isRichList } from "./validation";
+import { isExplorerAddress, isExplorerBlockDetail, isExplorerSnapshot, isExplorerTransactionDetail, isNodeMap, isRichList } from "./validation";
 import { ADDRESS_HASH, isAddressCursor } from "../shared/address";
 
 export type ExplorerLoad = { data: ExplorerSnapshot; preview: boolean };
@@ -71,6 +71,18 @@ export async function loadRichList(preview: boolean): Promise<RichList> {
   } catch (error) {
     if (error instanceof ExplorerRequestError && error.message === "richlist_unavailable") {
       throw new ExplorerRequestError("The rich list is being updated. Please try again in a minute.", error.status, "richlist_unavailable");
+    }
+    throw error;
+  }
+}
+
+export async function loadNodeMap(preview: boolean): Promise<NodeMap> {
+  if (preview) throw new Error("The node map requires a live mainnet node; preview nodes are never generated.");
+  try {
+    return await fetchJson("/api/nodes", isNodeMap);
+  } catch (error) {
+    if (error instanceof ExplorerRequestError && error.message === "nodes_unavailable") {
+      throw new ExplorerRequestError("The node map is being updated. Please try again in a minute.", error.status, "nodes_unavailable");
     }
     throw error;
   }

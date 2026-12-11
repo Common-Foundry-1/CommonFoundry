@@ -8,15 +8,17 @@ type HeaderProps = {
   connected: boolean;
   onHome: () => void;
   onRichList?: () => void;
+  onNodes?: () => void;
   onSearch: (query: string, kind: ExplorerSearchKind) => void;
 };
 
-export function Header({ network, connected, onHome, onRichList, onSearch }: HeaderProps) {
+export function Header({ network, connected, onHome, onRichList, onNodes, onSearch }: HeaderProps) {
   const [query, setQuery] = useState("");
   const [searchKind, setSearchKind] = useState<ExplorerSearchKind>("chain");
   const [mobileOpen, setMobileOpen] = useState(false);
   const home = () => { setMobileOpen(false); onHome(); };
   const richList = () => { setMobileOpen(false); onRichList?.(); };
+  const nodes = () => { setMobileOpen(false); onNodes?.(); };
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -40,6 +42,7 @@ export function Header({ network, connected, onHome, onRichList, onSearch }: Hea
         <a href="#transactions" onClick={() => setMobileOpen(false)}>Transactions</a>
         <a href="#network" onClick={() => setMobileOpen(false)}>Network</a>
         {onRichList && <button type="button" onClick={richList}>Rich list</button>}
+        {onNodes && <button type="button" onClick={nodes}>Nodes</button>}
         <a href="https://wallet.commonfoundry.ai" target="_blank" rel="noopener noreferrer">Wallet</a>
       </nav>
 

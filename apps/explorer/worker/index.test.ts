@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import worker, { blockReward, formatCmfd, FUND_ADDRESSES, isExplorerApiPath, mintedAtoms, parseRichList, SECURITY_HEADERS } from "./index";
+import worker, { blockReward, formatCmfd, FUND_ADDRESSES, isExplorerApiPath, mintedAtoms, parseNodes, parseRichList, SECURITY_HEADERS } from "./index";
 import { MAINNET_NETWORK_ID, NETWORK_HEADER } from "../shared/network";
 
 function environment(overrides: Partial<Env> = {}): Env {
@@ -421,6 +421,79 @@ describe("rich list", () => {
     const rc = await worker.fetch(new Request("https://explorer.test/api/richlist"), environment({ EXPLORER_NETWORK: "rc", EXPLORER_EXPECTED_NETWORK_ID: "" }));
     expect(rc.status).toBe(404);
     expect((await worker.fetch(new Request("https://explorer.test/api/richlist", { method: "POST" }), environment())).status).toBe(405);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+});
+
+describe("node map", () => {
+  const place = (overrides: Record<string, unknown> = {}) => ({
+    country: "DE", region: "Bavaria", city: "Munich", lat: 48.1, lon: 11.6, nodes: 3, listening: 1, at_tip: 2, labels: ["Seed"], ...overrides,
+  });
+  const feed = (overrides: Record<string, unknown> = {}) => ({
+    schema: "CMFD_NODES_V1", generated_at: Math.floor(Date.now() / 1000) - 120, window_seconds: 86400, observer: "Singapore relay",
+    height: 94328, unlocated: 1,
+    places: [place(), place({ country: "SG", region: "", city: "Singapore", lat: 1.35, lon: 103.82, nodes: 1, listening: 1, at_tip: 1, labels: [] })],
+    ...overrides,
+  });
+
+  it("serves places and counts, and nothing the feed did not promise", async () => {
+    const upstream = vi.fn().mockImplementation(async () => Response.json(feed({
+      nodes: 99, address: "203.0.113.7", places: [place({ ip: "203.0.113.7", address: "203.0.113.7:29444" })],
+    })));
+    vi.stubGlobal("fetch", upstream);
+    const response = await worker.fetch(new Request("https://explorer.test/api/nodes"), environment());
+    expect(response.status).toBe(200);
+    expect(response.headers.get(NETWORK_HEADER)).toBe(MAINNET_NETWORK_ID);
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=60");
+    const text = await response.text();
+    expect(text).not.toContain("203.0.113.7");
+    const body = JSON.parse(text) as Record<string, unknown>;
+    expect(body).toMatchObject({ network: "mainnet", observer: "Singapore relay", height: 94328, window_seconds: 86400,
+      nodes: 3, listening: 1, at_tip: 2, countries: 1, unlocated: 1, places: [place()] });
+    expect(body.location_source).toContain("DB-IP");
+    const [url, options] = upstream.mock.calls[0];
+    expect(String(url)).toBe("https://sg-rpc.commonfoundry.ai/stats/nodes.json");
+    expect(options.redirect).toBe("manual");
+  });
+
+  it("adds the totals up from the places", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => Response.json(feed())));
+    const body = await (await worker.fetch(new Request("https://explorer.test/api/nodes"), environment())).json() as Record<string, unknown>;
+    expect(body).toMatchObject({ nodes: 4, listening: 2, at_tip: 3, countries: 2 });
+  });
+
+  it("refuses malformed feeds and any text that holds an address", () => {
+    expect(parseNodes(feed())).not.toBeNull();
+    expect(parseNodes(feed({ places: [] }))).not.toBeNull();
+    expect(parseNodes(feed({ schema: "CMFD_NODES_V2" }))).toBeNull();
+    expect(parseNodes(feed({ observer: "" }))).toBeNull();
+    expect(parseNodes(feed({ observer: "relay at 203.0.113.7" }))).toBeNull();
+    expect(parseNodes(feed({ window_seconds: 0 }))).toBeNull();
+    expect(parseNodes(feed({ height: "94328" }))).toBeNull();
+    expect(parseNodes(feed({ places: Array.from({ length: 2001 }, () => place()) }))).toBeNull();
+    for (const bad of [{ country: "de" }, { country: "DEU" }, { city: "203.0.113.7" }, { region: "x".repeat(81) }, { lat: 90.5 }, { lon: -181 },
+      { lat: "48.1" }, { lat: Number.NaN }, { nodes: 0 }, { nodes: 1.5 }, { listening: 4 }, { at_tip: 4 }, { labels: "Seed" },
+      { labels: [""] }, { labels: ["203.0.113.7"] }, { labels: ["a", "b", "c", "d"] }]) {
+      expect(parseNodes(feed({ places: [place(bad)] }))).toBeNull();
+    }
+    expect(parseNodes(feed({ places: [null] }))).toBeNull();
+    expect(parseNodes([])).toBeNull();
+  });
+
+  it("answers 503 for a stale, bad or missing feed, and only on mainnet", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => Response.json(feed({ generated_at: Math.floor(Date.now() / 1000) - 16 * 60 }))));
+    const stale = await worker.fetch(new Request("https://explorer.test/api/nodes"), environment());
+    expect(stale.status).toBe(503);
+    expect(stale.headers.get(NETWORK_HEADER)).toBe(MAINNET_NETWORK_ID);
+    expect(await stale.json()).toEqual({ error: "nodes_unavailable" });
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => Response.json(feed({ schema: "other" }))));
+    expect((await worker.fetch(new Request("https://explorer.test/api/nodes"), environment())).status).toBe(503);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("not found", { status: 404 })));
+    expect((await worker.fetch(new Request("https://explorer.test/api/nodes"), environment())).status).toBe(503);
+    const upstream = vi.fn(); vi.stubGlobal("fetch", upstream);
+    const rc = await worker.fetch(new Request("https://explorer.test/api/nodes"), environment({ EXPLORER_NETWORK: "rc", EXPLORER_EXPECTED_NETWORK_ID: "" }));
+    expect(rc.status).toBe(404);
+    expect((await worker.fetch(new Request("https://explorer.test/api/nodes", { method: "POST" }), environment())).status).toBe(405);
     expect(upstream).not.toHaveBeenCalled();
   });
 });

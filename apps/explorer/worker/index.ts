@@ -13,6 +13,13 @@ const RICHLIST_PATH = "/api/richlist";
 // own output-set total before every publication (schema CMFD_RICHLIST_V1).
 const RICHLIST_URL = "https://sg-rpc.commonfoundry.ai/stats/richlist.json";
 const RICHLIST_MAX_ENTRIES = 1000;
+const NODES_PATH = "/api/nodes";
+// Published by the node-map job beside the hosted exchange RPC: places and counts, never an
+// address (schema CMFD_NODES_V1).
+const NODES_URL = "https://sg-rpc.commonfoundry.ai/stats/nodes.json";
+const NODES_MAX_PLACES = 2000;
+const NODES_MAX_AGE_SECONDS = 15 * 60;
+const DOTTED_QUAD = /[0-9]{1,3}(?:\.[0-9]{1,3}){3}/;
 const ATOMS_PER_CMFD = 100_000_000n;
 const ATOMS_PATTERN = /^(0|[1-9][0-9]{0,30})$/;
 const BLOCK_PATH = /^\/v1\/explorer\/block\/(?:[0-9]+|[0-9a-fA-F]{64})$/;
@@ -421,6 +428,95 @@ async function richListResponse(request: Request, env: Env): Promise<Response> {
   }
 }
 
+type NodePlace = {
+  country: string; region: string; city: string; lat: number; lon: number;
+  nodes: number; listening: number; at_tip: number; labels: string[];
+};
+
+/** The published node map, or null when it is malformed. Only the fields named here are kept. */
+export function parseNodes(value: unknown): {
+  generated_at: number; window_seconds: number; observer: string; height: number; unlocated: number; places: NodePlace[];
+} | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const feed = value as Record<string, unknown>;
+  const count = (field: unknown): field is number => Number.isSafeInteger(field) && (field as number) >= 0;
+  const text = (field: unknown): field is string => typeof field === "string" && field.length <= 80 && !DOTTED_QUAD.test(field);
+  const within = (field: unknown, limit: number): field is number => typeof field === "number" && Math.abs(field) <= limit;
+  if (feed.schema !== "CMFD_NODES_V1" || !count(feed.generated_at) || !count(feed.window_seconds) || feed.window_seconds < 1
+      || !text(feed.observer) || !feed.observer || !count(feed.height) || !count(feed.unlocated)
+      || !Array.isArray(feed.places) || feed.places.length > NODES_MAX_PLACES) {
+    return null;
+  }
+  const places: NodePlace[] = [];
+  for (const item of feed.places) {
+    if (typeof item !== "object" || item === null) return null;
+    const place = item as Record<string, unknown>;
+    if (typeof place.country !== "string" || !/^[A-Z]{2}$/.test(place.country) || !text(place.region) || !text(place.city)
+        || !within(place.lat, 90) || !within(place.lon, 180) || !count(place.nodes) || place.nodes < 1
+        || !count(place.listening) || place.listening > place.nodes || !count(place.at_tip) || place.at_tip > place.nodes
+        || !Array.isArray(place.labels) || place.labels.length > place.nodes || !place.labels.every((label) => text(label) && label)) {
+      return null;
+    }
+    places.push({
+      country: place.country, region: place.region, city: place.city, lat: place.lat, lon: place.lon,
+      nodes: place.nodes, listening: place.listening, at_tip: place.at_tip, labels: place.labels as string[],
+    });
+  }
+  return {
+    generated_at: feed.generated_at, window_seconds: feed.window_seconds, observer: feed.observer,
+    height: feed.height, unlocated: feed.unlocated, places,
+  };
+}
+
+/** Where mainnet nodes are, by place: counts only, rebuilt from the checked feed. */
+async function nodesResponse(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "GET") {
+    return Response.json({ error: "method_not_allowed" }, { status: 405, headers: { Allow: "GET" } });
+  }
+  if (env.EXPLORER_NETWORK !== "mainnet") return Response.json({ error: "not_found" }, { status: 404 });
+  if (env.EXPLORER_EXPECTED_NETWORK_ID !== MAINNET_NETWORK_ID) {
+    return Response.json({ error: "explorer_configuration_invalid" }, { status: 503, headers: { "Cache-Control": "no-store" } });
+  }
+  const unavailable = () => Response.json({ error: "nodes_unavailable" }, {
+    status: 503, headers: { "Cache-Control": "no-store", [NETWORK_HEADER]: MAINNET_NETWORK_ID },
+  });
+  try {
+    const upstream = await fetch(NODES_URL, {
+      headers: { Accept: "application/json" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(10_000),
+      cf: { cacheTtl: 60, cacheEverything: true },
+    });
+    if (!upstream.ok) {
+      await upstream.body?.cancel();
+      return unavailable();
+    }
+    const feed = parseNodes(await upstream.json());
+    if (!feed || Date.now() / 1000 - feed.generated_at > NODES_MAX_AGE_SECONDS) return unavailable();
+    const total = (field: "nodes" | "listening" | "at_tip") => feed.places.reduce((sum, place) => sum + place[field], 0);
+    const hours = Math.round(feed.window_seconds / 3600);
+    return Response.json({
+      network: env.EXPLORER_NETWORK,
+      generated_at: feed.generated_at,
+      window_seconds: feed.window_seconds,
+      observer: feed.observer,
+      height: feed.height,
+      nodes: total("nodes"),
+      listening: total("listening"),
+      at_tip: total("at_tip"),
+      countries: new Set(feed.places.map((place) => place.country)).size,
+      unlocated: feed.unlocated,
+      places: feed.places,
+      definition: `Nodes are the distinct addresses that completed a session with the ${feed.observer} in the last ${hours} hours, placed by city from an IP location database. Listening nodes are those the ${feed.observer} reached at their own port. A node is at the tip when its last session, within the past five minutes, showed it within five blocks of the ${feed.observer}. One node keeps a short peer list and nodes that share an address count once, so the counts are a minimum. No address is published.`,
+      location_source: "IP Geolocation by DB-IP (https://db-ip.com)",
+    }, {
+      headers: { "Cache-Control": "public, max-age=60", "Access-Control-Allow-Origin": "*", [NETWORK_HEADER]: MAINNET_NETWORK_ID },
+    });
+  } catch {
+    return unavailable();
+  }
+}
+
 // Always fetch the full page: a 304 would pair a cached page with a fresh nonce.
 function fetchAsset(request: Request, env: Env): Promise<Response> {
   const headers = new Headers(request.headers);
@@ -442,7 +538,9 @@ export default {
             ? await miningResponse(request, env)
             : url.pathname === RICHLIST_PATH
               ? await richListResponse(request, env)
-              : await fetchAsset(request, env);
+              : url.pathname === NODES_PATH
+                ? await nodesResponse(request, env)
+                : await fetchAsset(request, env);
     return withSecurityHeaders(response);
   },
 } satisfies ExportedHandler<Env>;

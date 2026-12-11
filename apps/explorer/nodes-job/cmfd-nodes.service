@@ -1,0 +1,22 @@
+[Unit]
+Description=Common Foundry mainnet node map feed (places and counts of the relay's peers)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cmfd-nodes
+Group=cmfd-nodes
+ExecStart=/usr/bin/python3 /opt/cmfd-nodes/cmfd-nodes.py --state /var/lib/cmfd-nodes/state --geo /var/lib/cmfd-nodes/geo/dbip-city-lite.csv.gz --config /etc/cmfd-nodes/nodes.conf --output /var/lib/cmfd-nodes/public/nodes.json --interval 120
+Restart=always
+RestartSec=30
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/cmfd-nodes
+
+[Install]
+WantedBy=multi-user.target

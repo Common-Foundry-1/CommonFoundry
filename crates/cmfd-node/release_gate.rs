@@ -10,6 +10,7 @@ pub enum CompiledNetworkProfile {
         any(
             feature = "production-v3-testnet",
             feature = "production-v4-testnet",
+            feature = "direct-proof-testnet",
             feature = "production-rc",
             feature = "production-mainnet"
         ),
@@ -20,6 +21,8 @@ pub enum CompiledNetworkProfile {
     ProductionV3Testnet,
     #[cfg_attr(not(feature = "production-v4-testnet"), allow(dead_code))]
     ProductionV4Testnet,
+    #[cfg(feature = "direct-proof-testnet")]
+    DirectProofTestnet,
     Rcnet,
     #[allow(dead_code)]
     Mainnet,
@@ -31,6 +34,7 @@ pub enum ConsensusProofSelection {
         any(
             feature = "production-v3-testnet",
             feature = "production-v4-testnet",
+            feature = "direct-proof-testnet",
             feature = "production-rc",
             feature = "production-mainnet"
         ),
@@ -39,6 +43,8 @@ pub enum ConsensusProofSelection {
     DevnetV2Reference,
     ProductionV3,
     ProductionV4,
+    #[cfg(feature = "direct-proof-testnet")]
+    ProductionV4Direct,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +173,43 @@ pub const MAINNET_NETWORK_ID: Option<[u8; 32]> =
 pub const MAINNET_RELEASE_CONFIGURATION: Option<MainnetReleaseConfiguration> =
     include!("mainnet_release_pin.inc.rs");
 
+/// The release work checkpoint as pinned in `cmfd-consensus`, read here from
+/// the same files so the build gate can refuse a release without one. Mirrors
+/// `cmfd_consensus::work_rule::WorkCheckpointPin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkCheckpointPin {
+    pub height: u64,
+    pub block_id: [u8; 32],
+    pub ids: &'static [u8],
+    pub ids_blake3: [u8; 32],
+}
+
+pub const MAINNET_WORK_CHECKPOINT: Option<WorkCheckpointPin> =
+    include!("../cmfd-consensus/mainnet_work_checkpoint.inc.rs");
+pub const RCNET1_WORK_CHECKPOINT: Option<WorkCheckpointPin> =
+    include!("../cmfd-consensus/rcnet1_work_checkpoint.inc.rs");
+
+/// A release build must pin its work checkpoint. The list's BLAKE3 digest is
+/// checked by the consensus crate's tests and when the rule is first built.
+pub fn validate_work_checkpoint(pin: Option<WorkCheckpointPin>) -> Result<(), &'static str> {
+    let pin = pin.ok_or("work checkpoint is not pinned")?;
+    let expected_bytes = usize::try_from(pin.height)
+        .ok()
+        .and_then(|height| height.checked_mul(32));
+    if pin.height == 0 || expected_bytes != Some(pin.ids.len()) {
+        return Err(
+            "work checkpoint id list does not hold 32 bytes per height up to the checkpoint",
+        );
+    }
+    if pin.block_id == [0; 32] || pin.ids_blake3 == [0; 32] {
+        return Err("work checkpoint block id or list digest is zero");
+    }
+    if pin.ids[pin.ids.len() - 32..] != pin.block_id {
+        return Err("work checkpoint id list does not end at the checkpoint block id");
+    }
+    Ok(())
+}
+
 /// The exact ceremony artifacts accepted by the private ProductionV3 test
 /// network. `RCNET1-MODEL-V2.bank` and its manifest are the miner-side inputs;
 /// `RCNET1-MODEL-RECORD-V2.json` is the small verifier record carried by nodes
@@ -285,10 +328,35 @@ pub const PRODUCTION_V4_ARTIFACT_PINS: ProductionV4ArtifactIdentityPins =
         },
     };
 
+/// SHA-256 of the `cmfd-v4-replay` worker shipped with the release: the
+/// Linux x86_64 build, which a Windows pool runs through WSL. A pool's
+/// block work checks use its replay workers only while they run this exact
+/// file; its shares may use any replay worker.
+#[cfg(feature = "production-v4")]
+#[allow(dead_code)] // build.rs includes this module without starting pool workers.
+pub const PRODUCTION_V4_REPLAY_WORKER_SHA256: [u8; 32] = [
+    0x7c, 0x20, 0x16, 0xa4, 0x06, 0x3e, 0x97, 0xbc, 0xae, 0xb3, 0x23, 0x60, 0xc5, 0xad, 0xf5, 0xae,
+    0x4c, 0xce, 0x8f, 0x9c, 0x86, 0x7f, 0xb3, 0xf1, 0x60, 0x4b, 0x7d, 0x11, 0x1c, 0xf3, 0x06, 0xbd,
+];
+
 #[cfg(feature = "production-v4-testnet")]
 pub const COMPILED_RELEASE_PROFILE: CompiledReleaseProfile = CompiledReleaseProfile {
     network: CompiledNetworkProfile::ProductionV4Testnet,
     proof: ConsensusProofSelection::ProductionV4,
+    activation: None,
+    production_v3_artifacts: None,
+    production_v3_verifier_workers: None,
+    production_v4_activation: None,
+    production_v4_artifacts: Some(PRODUCTION_V4_ARTIFACT_PINS),
+    production_network_identity: None,
+};
+
+/// A fresh testnet identity for the six-commitment direct proof. The compiled
+/// mainnet and RC release profiles retain their existing proof selection.
+#[cfg(feature = "direct-proof-testnet")]
+pub const COMPILED_RELEASE_PROFILE: CompiledReleaseProfile = CompiledReleaseProfile {
+    network: CompiledNetworkProfile::DirectProofTestnet,
+    proof: ConsensusProofSelection::ProductionV4Direct,
     activation: None,
     production_v3_artifacts: None,
     production_v3_verifier_workers: None,
@@ -376,6 +444,7 @@ pub const COMPILED_RELEASE_PROFILE: CompiledReleaseProfile = CompiledReleaseProf
 #[cfg(not(any(
     feature = "production-v3-testnet",
     feature = "production-v4-testnet",
+    feature = "direct-proof-testnet",
     feature = "production-rc",
     feature = "production-mainnet"
 )))]
@@ -1903,6 +1972,60 @@ mod tests {
             validate_production_rc(profile(Some(identity)), BUILD_SOURCE_COMMIT)
                 .unwrap_err()
                 .contains("insecure development key")
+        );
+    }
+
+    #[test]
+    fn release_work_checkpoint_must_be_pinned_and_complete() {
+        static IDS: [[u8; 32]; 2] = [[0x11; 32], [0x22; 32]];
+        let ids: &'static [u8] = IDS.as_flattened();
+        let pin = WorkCheckpointPin {
+            height: 2,
+            block_id: [0x22; 32],
+            ids,
+            ids_blake3: [0x33; 32],
+        };
+        assert_eq!(validate_work_checkpoint(Some(pin)), Ok(()));
+        assert_eq!(
+            validate_work_checkpoint(None),
+            Err("work checkpoint is not pinned")
+        );
+        for wrong in [
+            WorkCheckpointPin { height: 3, ..pin },
+            WorkCheckpointPin { height: 0, ..pin },
+            WorkCheckpointPin {
+                ids: &ids[..32],
+                ..pin
+            },
+        ] {
+            assert!(
+                validate_work_checkpoint(Some(wrong))
+                    .unwrap_err()
+                    .contains("32 bytes per height")
+            );
+        }
+        for wrong in [
+            WorkCheckpointPin {
+                block_id: [0; 32],
+                ..pin
+            },
+            WorkCheckpointPin {
+                ids_blake3: [0; 32],
+                ..pin
+            },
+        ] {
+            assert!(
+                validate_work_checkpoint(Some(wrong))
+                    .unwrap_err()
+                    .contains("zero")
+            );
+        }
+        assert_eq!(
+            validate_work_checkpoint(Some(WorkCheckpointPin {
+                block_id: [0x11; 32],
+                ..pin
+            })),
+            Err("work checkpoint id list does not end at the checkpoint block id")
         );
     }
 }

@@ -3,9 +3,10 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use cmfd_consensus::forgematrix::target_with_leading_zero_bits;
@@ -35,21 +36,25 @@ use cmfd_node::p2p::{
 };
 use cmfd_node::peer::{PeerAddressPolicy, PeerLimits, StaticPeerConfig};
 use cmfd_node::pool::{
-    DEFAULT_POOL_CONCURRENT_SHARE_VERIFICATIONS, DEFAULT_POOL_CONNECTIONS_PER_SOURCE,
+    DEFAULT_POOL_BONUS_RATE_BPS, DEFAULT_POOL_CONCURRENT_SHARE_VERIFICATIONS,
+    DEFAULT_POOL_CONNECTIONS, DEFAULT_POOL_CONNECTIONS_PER_SOURCE, DEFAULT_POOL_LEDGER_MAX_BYTES,
     DEFAULT_POOL_MINIMUM_PAYOUT_ATOMS, DEFAULT_POOL_OPERATOR_FEE_BPS,
     DEFAULT_POOL_PAYOUT_FEE_ATOMS, DEFAULT_POOL_QUEUED_SHARE_VERIFICATIONS,
-    DEFAULT_POOL_SOCKET_ADDRESS, DEFAULT_PPLNS_WINDOW_SHARES, DEFAULT_SHARE_LEADING_ZERO_BITS,
-    PoolPayoutPolicy, PoolPayoutReconciliationRequest, PoolPplnsPolicy, PoolServerConfig,
-    certificate_sha256, generate_pool_certificate, inspect_pool_payout_protection,
-    reconcile_pool_payout_protection, require_existing_pool_ledger, spawn_pool_server,
+    DEFAULT_POOL_SHARE_BATCH_SIZE, DEFAULT_POOL_SHARE_BATCH_WAIT_MS, DEFAULT_POOL_SOCKET_ADDRESS,
+    DEFAULT_PPLNS_WINDOW_SHARES, DEFAULT_SHARE_LEADING_ZERO_BITS, MAX_POOL_BONUS_RATE_BPS,
+    PoolBonusPolicy, PoolPayoutPolicy, PoolPayoutReconciliationRequest, PoolPplnsPolicy,
+    PoolServerConfig, certificate_sha256, generate_pool_certificate,
+    inspect_pool_payout_protection_with_limit, rebind_pool_ledger_fingerprint,
+    reconcile_pool_payout_protection_with_limit, require_existing_pool_ledger, spawn_pool_server,
 };
 use cmfd_node::pool_dashboard::{
     DEFAULT_POOL_DASHBOARD_ADDRESS, PoolDashboardConfig, spawn_pool_dashboard,
 };
+use cmfd_node::pool_ram_witness::validate as validate_pool_ram_witness_directory;
 #[cfg(feature = "production-v4")]
 use cmfd_node::production_v4_pool::{
     ProductionV4PersistentPoolVerifier, ProductionV4PoolVerifierConfig,
-    ProductionV4PoolWorkerCommand,
+    ProductionV4PoolWorkerCommand, ReplayWorkerPin,
 };
 #[cfg(feature = "production-v4")]
 use cmfd_node::rcnet_candidate::{
@@ -57,7 +62,10 @@ use cmfd_node::rcnet_candidate::{
     write_mainnet_plan_create_new,
 };
 use cmfd_node::seed_peers::{SeedSet, SystemSeedResolver};
-use cmfd_node::storage::{inspect_block_log, repair_partial_block_log_tail};
+use cmfd_node::storage::{
+    inspect_block_log, quarantine_block_log_from_block, reconsider_work_block,
+    repair_partial_block_log_tail,
+};
 #[cfg(test)]
 use cmfd_node::wallet_backup::MAXIMUM_PASSPHRASE_BYTES;
 #[cfg(feature = "production-v4-testnet")]
@@ -95,6 +103,43 @@ fn parse_hex32(value: &str) -> Result<[u8; 32], String> {
         .map_err(|_| "expected a 32-byte hexadecimal value".to_owned())?
         .try_into()
         .map_err(|_| "expected a 32-byte hexadecimal value".to_owned())
+}
+
+fn verify_rebind_target_fingerprint(
+    network_info: &[u8],
+    expected: [u8; 32],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let info: serde_json::Value = serde_json::from_slice(network_info)?;
+    let compiled = info["consensus"]["consensus_fingerprint"]
+        .as_str()
+        .ok_or("network-info has no consensus fingerprint")?;
+    if parse_hex32(compiled)? != expected {
+        return Err(
+            "target fingerprint does not match this binary's authenticated network-info".into(),
+        );
+    }
+    Ok(())
+}
+
+/// A reward destination: 64 lowercase hex characters or a checksummed address
+/// with `hrp`. The plan builder checks the key itself.
+#[cfg(feature = "production-v4")]
+fn reward_destination(hrp: &str, value: &str) -> Result<[u8; 32], String> {
+    cmfd_node::address::decode_payload(hrp, value)
+        .map(|(key, _)| key)
+        .map_err(|error| error.to_string())
+}
+
+/// Mainnet plans pay mainnet (`cmfd1...`) addresses.
+#[cfg(feature = "production-v4")]
+fn parse_mainnet_reward_destination(value: &str) -> Result<[u8; 32], String> {
+    reward_destination(cmfd_node::address::MAINNET_HRP, value)
+}
+
+/// RCNet candidates pay test-network (`tcmfd1...`) addresses.
+#[cfg(feature = "production-v4")]
+fn parse_test_network_reward_destination(value: &str) -> Result<[u8; 32], String> {
+    reward_destination(cmfd_node::address::TEST_NETWORK_HRP, value)
 }
 
 #[cfg(feature = "production-v4-testnet")]
@@ -321,10 +366,43 @@ fn parse_distinct_password_frame(
 }
 
 #[derive(Debug, Subcommand)]
+enum WorkCheckpointCommand {
+    /// Write the active chain's block ids at heights 1..=HEIGHT to a new file
+    /// (32 bytes each) after checking that each links to the one before, and
+    /// print the checkpoint block id and the file's BLAKE3. HEIGHT must be at
+    /// least 100 blocks below the tip. Opens the data directory exclusively:
+    /// run it on a stopped node or a copy of its data directory.
+    Export {
+        #[arg(long)]
+        height: u64,
+        #[arg(long)]
+        out: PathBuf,
+        /// Accept a checkpoint less than 100 blocks below the tip (development
+        /// networks and tests only).
+        #[arg(long)]
+        allow_shallow: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)] // Parsed once at startup; boxing CLI fields adds needless indirection.
 enum Command {
     /// Print the compiled network identity and consensus manifest.
     NetworkInfo,
+    /// Print the compiled mainnet fork schedule without opening node data.
+    #[cfg(feature = "compact-mainnet")]
+    CompactForkInfo,
+    /// Check a complete frozen mainnet proof without opening node data.
+    #[cfg(feature = "compact-mainnet")]
+    VerifyForkProof {
+        #[arg(long)]
+        template: PathBuf,
+        #[arg(long)]
+        proof: PathBuf,
+        /// Optionally replay the mining work after proof verification.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=256))]
+        audit_work_threads: Option<u16>,
+    },
     /// Print pinned mainnet launch identity before the future beacon is available.
     #[cfg(feature = "production-v4")]
     MainnetLaunchInfo,
@@ -374,9 +452,11 @@ enum Command {
         /// First-block target; must be nonzero and no larger than pow-limit.
         #[arg(long, value_parser = parse_hex32)]
         initial_target: [u8; 32],
-        #[arg(long, value_parser = parse_hex32)]
+        /// 64 lowercase hex characters or a cmfd1... address.
+        #[arg(long, value_parser = parse_mainnet_reward_destination)]
         steward_reward_destination: [u8; 32],
-        #[arg(long, value_parser = parse_hex32)]
+        /// 64 lowercase hex characters or a cmfd1... address.
+        #[arg(long, value_parser = parse_mainnet_reward_destination)]
         community_reward_destination: [u8; 32],
     },
     /// Derive a canonical RCNet identity candidate from authenticated ProductionV4 artifacts.
@@ -392,9 +472,11 @@ enum Command {
         virtual_genesis_timestamp: u64,
         #[arg(long, value_parser = parse_hex32)]
         pow_limit: [u8; 32],
-        #[arg(long, value_parser = parse_hex32)]
+        /// 64 lowercase hex characters or a tcmfd1... address.
+        #[arg(long, value_parser = parse_test_network_reward_destination)]
         steward_reward_destination: [u8; 32],
-        #[arg(long, value_parser = parse_hex32)]
+        /// 64 lowercase hex characters or a tcmfd1... address.
+        #[arg(long, value_parser = parse_test_network_reward_destination)]
         community_reward_destination: [u8; 32],
     },
     /// Create a dedicated encrypted RCNet-1 wallet and independent backup offline.
@@ -461,12 +543,72 @@ enum Command {
         /// Explicitly allow unauthenticated, unencrypted public P2P addresses.
         #[arg(long)]
         allow_public_peers: bool,
+        /// Opt-in proof pruning: keep full blocks only for this many newest
+        /// blocks (at least 288). Older blocks keep their transactions but
+        /// drop their proofs, cutting storage from about 12 MB to a few KB
+        /// per block. A pruned node cannot serve old blocks to peers or follow
+        /// a reorganization deeper than this window.
+        #[arg(long)]
+        prune_keep_blocks: Option<u64>,
+        /// Compute threads for the CPU work engine, which re-executes each
+        /// new block's work above the release checkpoint (default: the
+        /// logical processors, at most 16). A block checked alone uses them
+        /// all; blocks a sync session checks at once share them.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=256))]
+        work_threads: Option<u16>,
+        /// Blocks a sync session from an operator-configured or bootstrap
+        /// peer may check at once, sharing `--work-threads` (default: one per
+        /// four work threads, at most 4; 1 checks one block at a time).
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=64))]
+        sync_work_jobs: Option<u16>,
+        /// How the CPU work engine reads the model bank: `resident` loads
+        /// its layers into memory once (about 6 GiB), so a block's check
+        /// reads no disk; `streamed` reads them from the bank file for each
+        /// block; `auto` holds it resident when the memory available leaves
+        /// 2 GiB beside it.
+        #[arg(long, value_enum, default_value_t = WorkBank::Auto)]
+        work_bank: WorkBank,
     },
     /// Generate a create-new raw 32-byte withdrawal-journal authentication key.
     ExchangeWithdrawalKeygen {
         /// Absolute output path. Existing files are never overwritten.
         #[arg(long)]
         output: PathBuf,
+    },
+    /// Create a new exchange deposit or hot-wallet key file (offline; no node
+    /// or data directory). Prints the key's destination (x-only public key) in
+    /// hex and as a checksummed address.
+    ExchangeKeyNew {
+        /// Output path for the secret key. Existing files are never overwritten.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Print the destination (x-only public key) of an existing exchange key
+    /// file, in hex and as a checksummed address.
+    ExchangeKeyShow {
+        #[arg(long)]
+        key: PathBuf,
+    },
+    /// Run a Bitcoin Core-compatible wallet daemon for exchanges. It keeps
+    /// the exchange's keys in --wallet-dir and reads the chain from an
+    /// exchange RPC endpoint (the hosted endpoint or your own node), so no
+    /// chain is stored locally. Settings come from cmfd-wallet.conf.
+    ExchangeWallet {
+        /// Directory holding wallet.json (the keys) and the wallet's state.
+        #[arg(long)]
+        wallet_dir: PathBuf,
+        /// Settings file [default: <wallet-dir>/cmfd-wallet.conf].
+        #[arg(long)]
+        conf: Option<PathBuf>,
+    },
+    /// Build and sign a withdrawal from a JSON request (offline; no node or
+    /// data directory). Prints the transaction hex for sendrawtransaction.
+    ExchangeTxSign {
+        /// JSON request: network_id, inputs (txid, vout, value_atoms,
+        /// destination_hex, key_file), outputs (destination_hex, value_atoms),
+        /// optional change_destination_hex and fee_atoms.
+        #[arg(long)]
+        request: PathBuf,
     },
     /// Qualify an installed v0.5 custody package under the configured service identity.
     ExchangeV3AclQualify {
@@ -665,7 +807,8 @@ enum Command {
     },
     /// Mine, validate, persist, and apply one bounded reference block locally.
     MineOnce {
-        /// 32-byte x-only Schnorr public key as 64 hex characters.
+        /// 32-byte x-only Schnorr public key: a checksummed address (cmfd1...)
+        /// or 64 hex characters.
         #[arg(long)]
         miner: Option<String>,
         #[arg(long, default_value_t = DEFAULT_MINING_ATTEMPTS)]
@@ -697,18 +840,63 @@ enum Command {
         #[arg(long)]
         quarantine_output: PathBuf,
     },
+    /// Remove a stored block and every record stored after it from the block
+    /// log of a stopped node, keeping the removed bytes as evidence. The next
+    /// start replays the log and opens at the block's parent. With no
+    /// --block-id, the block named by the work-check halt marker is removed
+    /// and the marker cleared.
+    StorageQuarantineBlock {
+        /// Create-new evidence file that receives the exact removed bytes.
+        #[arg(long)]
+        quarantine_output: PathBuf,
+        /// The first block to remove, in hex.
+        #[arg(long, value_parser = parse_block_id_hex)]
+        block_id: Option<[u8; 32]>,
+    },
+    /// Forget what the work check recorded about a block of a stopped node
+    /// (verified, invalid, or found not to match on this node's one engine),
+    /// so the next start checks it again, and clear a work-check halt marker
+    /// that names it.
+    WorkReconsider {
+        /// The block, in hex.
+        #[arg(value_parser = parse_block_id_hex)]
+        block_id: [u8; 32],
+    },
     /// Replay storage and write a locally authenticated fast-start checkpoint.
     StorageCheckpoint,
+    /// Release work checkpoint tools.
+    WorkCheckpoint {
+        #[command(subcommand)]
+        action: WorkCheckpointCommand,
+    },
     /// Offline pool accounting inspection; records holds but never sends payments.
     PoolPayoutStatus {
         /// Use the same fee as pool-serve. Amount is in atomic units.
         #[arg(long)]
         pool_payout_fee_atoms: u64,
+        /// Use the same ledger size limit as pool-serve.
+        #[arg(long, default_value_t = DEFAULT_POOL_LEDGER_MAX_BYTES)]
+        pool_ledger_max_bytes: usize,
+        /// Use the same minimum as pool-serve; the report lists the payouts the
+        /// next automatic run would make at it, without sending anything.
+        #[arg(long, default_value_t = DEFAULT_POOL_MINIMUM_PAYOUT_ATOMS)]
+        pool_minimum_payout_atoms: u64,
+        /// Use the same bonus rate as pool-serve: a pool block that reaches
+        /// maturity during this command is distributed at this rate, once.
+        #[arg(long, default_value_t = DEFAULT_POOL_BONUS_RATE_BPS)]
+        pool_bonus_rate_bps: u16,
     },
     /// Resolve funded payout holds offline without sending or replacing payments.
     PoolPayoutReconcile {
         #[arg(long)]
         pool_payout_fee_atoms: u64,
+        /// Use the same ledger size limit as pool-serve.
+        #[arg(long, default_value_t = DEFAULT_POOL_LEDGER_MAX_BYTES)]
+        pool_ledger_max_bytes: usize,
+        /// Use the same bonus rate as pool-serve: a pool block that reaches
+        /// maturity during this command is distributed at this rate, once.
+        #[arg(long, default_value_t = DEFAULT_POOL_BONUS_RATE_BPS)]
+        pool_bonus_rate_bps: u16,
         #[arg(long, value_parser = parse_hex32)]
         expected_tip: [u8; 32],
         #[arg(long)]
@@ -719,6 +907,23 @@ enum Command {
         /// Confirm that the incident and all outstanding signed payments were reviewed.
         #[arg(long, required = true)]
         acknowledge_reconciliation: bool,
+    },
+    /// Copy a stopped, guarded v2 pool ledger to a new consensus fingerprint.
+    PoolLedgerRebind {
+        #[arg(long)]
+        source_ledger: PathBuf,
+        /// New directory; the source ledger remains unchanged.
+        #[arg(long)]
+        output_ledger: PathBuf,
+        #[arg(long, value_parser = parse_hex32)]
+        source_fingerprint: [u8; 32],
+        /// Expected value from this binary's authenticated network-info.
+        #[arg(long, value_parser = parse_hex32)]
+        target_fingerprint: [u8; 32],
+        #[arg(long)]
+        expected_generation: u64,
+        #[arg(long, default_value_t = DEFAULT_POOL_LEDGER_MAX_BYTES)]
+        pool_ledger_max_bytes: usize,
     },
     /// Generate a self-signed TLS certificate and print its required SHA-256 pin.
     PoolCertificate {
@@ -756,7 +961,8 @@ enum Command {
         /// DER-encoded PKCS#8 private key generated by pool-certificate.
         #[arg(long)]
         private_key: PathBuf,
-        /// Pool-owned 32-byte x-only Schnorr block-reward destination.
+        /// Pool-owned 32-byte x-only Schnorr block-reward destination: a
+        /// checksummed address (cmfd1...) or 64 hex characters.
         #[arg(long)]
         miner: Option<String>,
         /// Easier reference-pool share target; chain work starts at 8 leading zero bits.
@@ -765,12 +971,46 @@ enum Command {
         /// Absolute native path to the persistent ProductionV4 CUDA replay worker.
         #[arg(long)]
         production_v4_pool_replay_worker: Option<PathBuf>,
+        /// Run one replay (share check) worker on this GPU, a CUDA device index
+        /// or GPU UUID. Repeat to check shares on several GPUs at once. Omit to
+        /// run one replay worker on the pool's own GPU.
+        #[arg(long = "production-v4-pool-replay-gpu")]
+        production_v4_pool_replay_gpus: Vec<String>,
+        /// Run the proof worker on this GPU, a CUDA device index or GPU UUID.
+        /// Omit to use the pool process's default CUDA device. Reserve enough
+        /// VRAM for the selected prover, or use serial mode to evict replay.
+        #[arg(long)]
+        production_v4_pool_proof_gpu: Option<String>,
+        /// Split one compact proof across two GPUs, for example 0,1. Use the
+        /// multi-GPU coordinator as proof-worker. Replay can use separate GPUs,
+        /// or one of these GPUs with serial mode.
+        #[arg(long, conflicts_with = "production_v4_pool_proof_gpu")]
+        production_v4_pool_proof_gpus: Option<String>,
+        /// Share one GPU sequentially: evict replay weights before proving and
+        /// prevent share replay from reloading them until the proof is finished.
+        /// For split proving, replay must use the first proving GPU; the second
+        /// keeps fixed weights resident.
+        #[arg(long)]
+        production_v4_pool_serial_gpu: bool,
+        /// Keep replay resident between ordinary shares on GPUs dedicated to
+        /// this pool. Native Linux only; excludes local CMFD miners and still
+        /// evicts replay before proving. Mining clients must use other GPUs.
+        #[arg(long, requires = "production_v4_pool_serial_gpu")]
+        production_v4_pool_keep_replay_resident: bool,
+        /// Compact Linux pool: share the second proving GPU's resident model
+        /// with its serial replay worker, as in launch.py --shared-model.
+        #[arg(long, requires_all = ["production_v4_pool_proof_gpus", "production_v4_pool_serial_gpu"])]
+        shared_model: bool,
         /// Absolute native path to the persistent ProductionV4 proof worker.
         #[arg(long)]
         production_v4_pool_proof_worker: Option<PathBuf>,
         /// Absolute native scratch directory shared by the V4 pool workers.
         #[arg(long)]
         production_v4_pool_scratch: Option<PathBuf>,
+        /// Launcher-compatible RAM witness path: existing private Linux tmpfs
+        /// mount, capped at 2 GiB with at least 1.65 GB free.
+        #[arg(long, conflicts_with = "production_v4_pool_scratch")]
+        ram_witness_dir: Option<PathBuf>,
         /// Run the V4 pool workers through this WSL distribution.
         #[arg(long)]
         production_v4_pool_wsl_distribution: Option<String>,
@@ -789,10 +1029,28 @@ enum Command {
         /// Operator fee in basis points, deducted from each mature pool block before PPLNS distribution.
         #[arg(long, default_value_t = DEFAULT_POOL_OPERATOR_FEE_BPS)]
         pool_operator_fee_bps: u16,
+        /// Sponsor-funded bonus in basis points added to each mature block's
+        /// PPLNS credits while the bonus reserve lasts (1 to 10000); zero
+        /// disables the bonus and requires no sponsor.
+        #[arg(long, default_value_t = DEFAULT_POOL_BONUS_RATE_BPS)]
+        pool_bonus_rate_bps: u16,
+        /// 32-byte x-only key (cmfd1... or 64 hex characters) whose confirmed
+        /// transfers to the pool wallet fund the bonus reserve. Required with a
+        /// bonus rate above zero.
+        #[arg(long)]
+        pool_bonus_sponsor: Option<String>,
+        /// First chain height scanned for sponsor transfers when the pool
+        /// ledger has no bonus scan mark yet; omitted, scanning starts at the
+        /// current tip.
+        #[arg(long)]
+        pool_bonus_scan_from_height: Option<u64>,
         /// Fixed PPLNS share count; zero automatically uses one block of expected share work.
         #[arg(long, default_value_t = DEFAULT_PPLNS_WINDOW_SHARES)]
         pool_pplns_window_shares: usize,
-        /// Maximum simultaneous pool connections accepted from one source IP.
+        /// Maximum simultaneous pool connections in total (1 to 4096).
+        #[arg(long, default_value_t = DEFAULT_POOL_CONNECTIONS)]
+        pool_max_connections: usize,
+        /// Maximum simultaneous pool connections accepted from one source IP (1 to 256).
         #[arg(long, default_value_t = DEFAULT_POOL_CONNECTIONS_PER_SOURCE)]
         pool_max_connections_per_source: usize,
         /// Maximum share replays evaluated concurrently by the pool verifier.
@@ -801,19 +1059,79 @@ enum Command {
         /// Maximum authenticated shares waiting for a pool verifier slot.
         #[arg(long, default_value_t = DEFAULT_POOL_QUEUED_SHARE_VERIFICATIONS)]
         pool_max_queued_share_verifications: usize,
+        /// Shares replayed together in one GPU batch (1 to 64). The default 1
+        /// keeps the original one-share-at-a-time verification.
+        #[arg(long, default_value_t = DEFAULT_POOL_SHARE_BATCH_SIZE)]
+        pool_share_batch_size: usize,
+        /// Longest a share waits for its batch to fill, in milliseconds (1 to 1000).
+        #[arg(long, default_value_t = DEFAULT_POOL_SHARE_BATCH_WAIT_MS)]
+        pool_share_batch_wait_ms: u64,
+        /// Largest pool ledger snapshot loaded or written, in bytes (1 MiB to
+        /// 1 GiB). Raise it when a large pool's ledger outgrows the default;
+        /// pass the same value to pool-payout-status and pool-payout-reconcile.
+        #[arg(long, default_value_t = DEFAULT_POOL_LEDGER_MAX_BYTES)]
+        pool_ledger_max_bytes: usize,
         /// Built dashboard directory containing index.html and its static assets.
-        #[arg(long)]
+        #[arg(long, requires = "pool_public_url")]
         pool_dashboard_assets: Option<PathBuf>,
         /// Public cmfd+tls pool URL displayed by the dashboard.
-        #[arg(long)]
+        #[arg(long, requires = "pool_dashboard_assets")]
         pool_public_url: Option<String>,
-        /// Loopback-only address for the read-only pool dashboard.
-        #[arg(long, default_value_t = DEFAULT_POOL_DASHBOARD_ADDRESS)]
-        pool_dashboard_bind: SocketAddr,
+        /// Loopback-only dashboard address (default 127.0.0.1:22446 when
+        /// enabled). Requires dashboard assets and the public pool URL.
+        #[arg(long, requires_all = ["pool_dashboard_assets", "pool_public_url"])]
+        pool_dashboard_bind: Option<SocketAddr>,
         /// Absolute create-new request file used by local operator controls for graceful shutdown.
         #[arg(long)]
         shutdown_request_file: Option<PathBuf>,
+        /// Opt-in proof pruning, as for `run`: keep full blocks only for this
+        /// many newest blocks (at least 288). Mining jobs, block maturity and
+        /// payouts only need recent blocks and transactions, which pruned
+        /// blocks keep.
+        #[arg(long)]
+        prune_keep_blocks: Option<u64>,
+        /// Compute threads per block for the CPU work engine, which
+        /// re-executes each new block's work above the release checkpoint
+        /// (default: half the logical processors, at most 8).
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=256))]
+        work_threads: Option<u16>,
+        /// Engines that re-execute block work: `auto` adds, beside the CPU
+        /// engine, a GPU engine that borrows this pool's replay workers while
+        /// they are idle and falls back to the CPU when they are not; `cpu`
+        /// keeps the replay workers for shares only.
+        #[arg(long, value_enum, default_value_t = PoolWorkEngine::Auto)]
+        work_engine: PoolWorkEngine,
+        /// How the CPU work engine reads the model bank, as for `run`. The
+        /// default streams it: a pool's CPU engine stands behind its replay
+        /// workers, and its proof worker needs the memory.
+        #[arg(long, value_enum, default_value_t = WorkBank::Streamed)]
+        work_bank: WorkBank,
     },
+}
+
+/// The engines `pool-serve` re-executes block work with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum PoolWorkEngine {
+    Auto,
+    Cpu,
+}
+
+/// How the CPU work engine reads the model bank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum WorkBank {
+    Auto,
+    Resident,
+    Streamed,
+}
+
+impl From<WorkBank> for cmfd_node::work_gate::WorkBankMode {
+    fn from(bank: WorkBank) -> Self {
+        match bank {
+            WorkBank::Auto => Self::Auto,
+            WorkBank::Resident => Self::Resident,
+            WorkBank::Streamed => Self::Streamed,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -838,7 +1156,92 @@ fn parse_cli() -> Result<Cli, Box<dyn std::error::Error>> {
     Ok(Cli::parse())
 }
 
+/// The exit status of a node that does not start because block admission is
+/// halted by the work rule, so that a service manager can be told not to
+/// restart it (`RestartPreventExitStatus=`).
+const WORK_HALT_EXIT_STATUS: i32 = 3;
+
+/// A node that does not start its services because block admission is
+/// halted.
+#[derive(Debug)]
+struct WorkHaltRefusal(String);
+
+impl std::fmt::Display for WorkHaltRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WorkHaltRefusal {}
+
+/// The exit status of a node that does not start for a reason a restart
+/// does not change (its stored chain conflicts with the release checkpoint,
+/// needs a resync, its work-status store cannot be opened, or a release
+/// input is not the pinned one), so that a service manager can be told not
+/// to restart it (`RestartPreventExitStatus=`) instead of reading the model
+/// bank again and again.
+const STARTUP_REFUSAL_EXIT_STATUS: i32 = 4;
+
+/// A node that does not start, with the operator's instructions, for a
+/// reason [`STARTUP_REFUSAL_EXIT_STATUS`] covers.
+#[derive(Debug)]
+struct StartupRefusal(String);
+
+impl std::fmt::Display for StartupRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StartupRefusal {}
+
+/// Whether `error` stops a start for a reason a restart does not change. A
+/// work-status store that cannot be opened counts only when it is refused
+/// for its permissions, a read-only file system or its contents; a failed
+/// read or write, a full disk or a lack of resources may pass.
+fn is_lasting_startup_refusal(error: &cmfd_node::NodeError) -> bool {
+    match error {
+        cmfd_node::NodeError::WorkCheckpointConflict { .. }
+        | cmfd_node::NodeError::WorkRuleResyncRequired(_)
+        | cmfd_node::NodeError::ProductionV4ArtifactIdentityMismatch(_) => true,
+        cmfd_node::NodeError::Io {
+            operation: "open the work-status store",
+            source,
+            ..
+        } => matches!(
+            source.kind(),
+            std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::ReadOnlyFilesystem
+                | std::io::ErrorKind::InvalidData
+        ),
+        _ => false,
+    }
+}
+
+/// The exit status for an error `main` stops with, if it is not the default.
+fn exit_status_for(error: &(dyn std::error::Error + 'static)) -> Option<i32> {
+    if error.is::<WorkHaltRefusal>() {
+        return Some(WORK_HALT_EXIT_STATUS);
+    }
+    (error.is::<StartupRefusal>()
+        || error
+            .downcast_ref::<cmfd_node::NodeError>()
+            .is_some_and(is_lasting_startup_refusal))
+    .then_some(STARTUP_REFUSAL_EXIT_STATUS)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let result = run_command();
+    if let Err(error) = &result
+        && let Some(status) = exit_status_for(error.as_ref())
+    {
+        eprintln!("Error: {error}");
+        std::process::exit(status);
+    }
+    result
+}
+
+fn run_command() -> Result<(), Box<dyn std::error::Error>> {
     if cmfd_proof_worker::verifier_worker_mode_requested() {
         std::process::exit(cmfd_proof_worker::worker_main());
     }
@@ -872,6 +1275,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .into());
         }
+        return Ok(());
+    }
+    if let Command::ExchangeKeyNew { output } = &cli.command {
+        let destination = cmfd_node::exchange_tx_tool::create_key_file(output)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "status": "created",
+                "key_file": output,
+                "destination_hex": hex::encode(destination),
+                "address": cmfd_node::address::encode(cmfd_node::address_hrp(), &destination),
+                "warning": "the key file is the only copy of this secret; back it up and keep it private"
+            }))?
+        );
+        return Ok(());
+    }
+    if let Command::ExchangeKeyShow { key } = &cli.command {
+        let key = cmfd_node::exchange_tx_tool::read_key_file(key)?;
+        let destination = cmfd_node::exchange_tx_tool::destination_of(&key);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "destination_hex": hex::encode(destination),
+                "address": cmfd_node::address::encode(cmfd_node::address_hrp(), &destination),
+            }))?
+        );
+        return Ok(());
+    }
+    if let Command::ExchangeWallet { wallet_dir, conf } = &cli.command {
+        let _log_guard = cmfd_node::logging::init_tracing(wallet_dir, cli.verbose.max(2));
+        let conf = conf
+            .clone()
+            .unwrap_or_else(|| wallet_dir.join(cmfd_node::exchange_wallet_rpc::CONFIG_FILE));
+        cmfd_node::exchange_wallet_rpc::run(
+            wallet_dir,
+            &conf,
+            COMPILED_NETWORK_PROFILE.network_id,
+            COMPILED_NETWORK_PROFILE.short_name(),
+        )?;
+        return Ok(());
+    }
+    if let Command::ExchangeTxSign { request } = &cli.command {
+        let request: cmfd_node::exchange_tx_tool::SignRequest =
+            serde_json::from_slice(&std::fs::read(request)?)?;
+        let signed = cmfd_node::exchange_tx_tool::sign_request(
+            &request,
+            COMPILED_NETWORK_PROFILE.network_id,
+        )?;
+        println!("{}", serde_json::to_string_pretty(&signed)?);
         return Ok(());
     }
     if let Command::ExchangeWithdrawalKeygen { output } = &cli.command {
@@ -1041,6 +1493,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         io::stdout()
             .lock()
             .write_all(&cmfd_node::mainnet_runtime::canonical_mainnet_launch_info_json()?)?;
+        return Ok(());
+    }
+    #[cfg(feature = "compact-mainnet")]
+    if matches!(&cli.command, Command::CompactForkInfo) {
+        let mut info: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/compact-proof-testnet/MAINNET-FORK-IDENTITY-67535.json"
+        ))?;
+        info["source_commit"] = json!(option_env!("CMFD_BUILD_SOURCE_COMMIT"));
+        info["compiled_rules_enabled"] = json!(true);
+        info["legacy_peer_fingerprint_before_activation"] = json!(hex::encode(
+            cmfd_consensus::compact_mainnet_fork::COMPACT_MAINNET_PREDECESSOR_FINGERPRINT
+        ));
+        println!("{}", serde_json::to_string_pretty(&info)?);
         return Ok(());
     }
     #[cfg(feature = "production-v4")]
@@ -1307,6 +1772,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
+    if let Command::StorageQuarantineBlock {
+        quarantine_output,
+        block_id,
+    } = &cli.command
+    {
+        let report = quarantine_block_log_from_block(
+            &cli.data_dir,
+            COMPILED_NETWORK_PROFILE,
+            *block_id,
+            quarantine_output,
+        )?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "status": "quarantined",
+                "quarantine": report,
+            }))?
+        );
+        return Ok(());
+    }
+    if let Command::WorkReconsider { block_id } = &cli.command {
+        let report = reconsider_work_block(&cli.data_dir, COMPILED_NETWORK_PROFILE, *block_id)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "status": if report.record_cleared || report.halt_cleared {
+                    "reconsidered"
+                } else {
+                    "nothing_recorded"
+                },
+                "reconsider": report,
+            }))?
+        );
+        return Ok(());
+    }
     if let Command::StorageRepairTail { quarantine_output } = &cli.command {
         let repaired = repair_partial_block_log_tail(
             &cli.data_dir,
@@ -1325,6 +1825,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     validate_production_v3_override_set(&cli)?;
     let production_v3_record = production_v3_record(&cli)?;
     let production_v4_artifacts = production_v4_artifacts(&cli)?;
+    #[cfg(feature = "compact-mainnet")]
+    if let Command::VerifyForkProof {
+        template,
+        proof,
+        audit_work_threads,
+    } = &cli.command
+    {
+        fn input(path: &Path, limit: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?
+                .take((limit + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > limit {
+                return Err("proof-check input exceeds its size limit".into());
+            }
+            Ok(bytes)
+        }
+        let artifacts = production_v4_artifacts
+            .as_ref()
+            .ok_or("proof checking requires authenticated V4 artifacts")?;
+        let report = cmfd_node::compact_proof_check::check(
+            artifacts,
+            &input(template, 128 * 1024 * 1024)?,
+            &input(proof, 13 * 1024 * 1024)?,
+            audit_work_threads.map(usize::from),
+        )?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    if let Command::PoolLedgerRebind {
+        source_ledger,
+        output_ledger,
+        source_fingerprint,
+        target_fingerprint,
+        expected_generation,
+        pool_ledger_max_bytes,
+    } = &cli.command
+    {
+        let bytes = match production_v4_artifacts.as_ref() {
+            Some(artifacts) => canonical_network_info_json_with_v4_artifacts(artifacts)?,
+            None => canonical_network_info_json_with_record(production_v3_record.as_ref())?,
+        };
+        verify_rebind_target_fingerprint(&bytes, *target_fingerprint)?;
+        let report = rebind_pool_ledger_fingerprint(
+            source_ledger,
+            output_ledger,
+            COMPILED_NETWORK_PROFILE.network_id,
+            *source_fingerprint,
+            *target_fingerprint,
+            *expected_generation,
+            *pool_ledger_max_bytes,
+        )?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
     if matches!(&cli.command, Command::NetworkInfo) {
         let bytes = match production_v4_artifacts.as_ref() {
             Some(artifacts) => canonical_network_info_json_with_v4_artifacts(artifacts)?,
@@ -1357,8 +1913,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let _log_guard = cmfd_node::logging::init_tracing(&cli.data_dir, cli.verbose);
+    let backlog_mode = startup_backlog_mode(&cli.command);
+    let work_priority = work_thread_priority(&cli.command);
     match cli.command {
         Command::NetworkInfo => unreachable!("network-info exits before node initialization"),
+        #[cfg(feature = "compact-mainnet")]
+        Command::CompactForkInfo => {
+            unreachable!("compact-fork-info exits before node initialization")
+        }
+        #[cfg(feature = "compact-mainnet")]
+        Command::VerifyForkProof { .. } => {
+            unreachable!("proof checking exits before node initialization")
+        }
         #[cfg(feature = "production-v4")]
         Command::MainnetLaunchInfo => {
             unreachable!("mainnet-launch-info exits before node initialization")
@@ -1380,6 +1946,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::ExchangeWithdrawalKeygen { .. } => {
             unreachable!("withdrawal journal key generation exits before node initialization")
+        }
+        Command::ExchangeKeyNew { .. }
+        | Command::ExchangeKeyShow { .. }
+        | Command::ExchangeWallet { .. }
+        | Command::ExchangeTxSign { .. } => {
+            unreachable!("exchange key and withdrawal tools exit before node initialization")
         }
         Command::ExchangeV3AclQualify { .. } | Command::ExchangeV3AclFixtureQualify { .. } => {
             unreachable!("ACL qualification exits before node initialization")
@@ -1591,6 +2163,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             peers,
             no_default_seeds,
             allow_public_peers,
+            prune_keep_blocks,
+            work_threads,
+            sync_work_jobs,
+            work_bank,
         } => {
             let shutdown = install_shutdown_handler()?;
             let (peers, allow_public_peers) =
@@ -1605,8 +2181,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 exchange_withdrawal_security.as_ref(),
             )?;
             node.set_public_peer_mode(allow_public_peers);
+            node.configure_pruning(prune_keep_blocks)?;
+            let work_threads = work_threads
+                .map_or_else(cmfd_node::work_gate::default_node_work_threads, usize::from);
+            cmfd_node::work_gate::set_sync_work_jobs(sync_work_jobs.map_or_else(
+                || cmfd_node::work_gate::default_sync_work_jobs(work_threads),
+                usize::from,
+            ));
+            install_work_engines(
+                &mut node,
+                u16::try_from(work_threads).ok(),
+                work_priority,
+                work_bank,
+                None,
+            )?;
+            if prune_keep_blocks.is_some()
+                && let Some(report) = node.prune_block_log()?
+            {
+                eprintln!("{}", serde_json::to_string(&prune_report_json(&report))?);
+            }
             let discovery_hello = node.peer_hello();
             let shared = Arc::new(Mutex::new(node));
+            // Its services open at once, and stored blocks are checked in
+            // the background. A halted node still starts: its exchange RPC
+            // serves chain reads only up to the validated height and answers
+            // them with a retryable error while admission is halted.
+            let Some((work_backlog, halted_at_start)) =
+                start_work_backlog(&shared, &shutdown, backlog_mode, None)?
+            else {
+                if let Ok(node) = shared.lock() {
+                    node.shutdown_proof_verifier();
+                }
+                return Ok(());
+            };
+            // The startup prune above already ran; the next check is one
+            // interval later.
+            let pruner = prune_keep_blocks
+                .map(|_| {
+                    cmfd_node::spawn_pruner(Arc::clone(&shared), cmfd_node::PRUNE_CHECK_INTERVAL)
+                })
+                .transpose()?;
+            let history_scrub = cmfd_node::spawn_history_scrub(Arc::clone(&shared))?;
             let exchange_withdrawals_enabled = exchange_rpc_withdrawal_auth_file.is_some();
             let exchange_custody_v3_active = exchange_custody_v3.is_some();
             let exchange_rpc = match (exchange_rpc_bind, exchange_rpc_auth_file) {
@@ -1689,8 +2304,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .insert("exchange_rpc_custody".to_owned(), json!("v3"));
             }
             println!("{}", serde_json::to_string_pretty(&startup)?);
+            let halted_while_running = work_halt_watch(
+                shared
+                    .lock()
+                    .map_err(|_| cmfd_node::NodeError::SharedNodePoisoned)?
+                    .work_rule_halt_flag(),
+                halted_at_start,
+            );
             let service_exit = shutdown.wait_for_service_exit(|| {
-                if rpc.is_finished() {
+                if halted_while_running() {
+                    Some(WORK_HALT_SERVICE)
+                } else if rpc.is_finished() {
                     Some("RPC")
                 } else if exchange_rpc.as_ref().is_some_and(|rpc| rpc.is_finished()) {
                     Some("exchange RPC")
@@ -1702,11 +2326,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None
                 }
             })?;
+            let halt_exit = work_halt_exit(service_exit, &shared);
+            // The work lane closes first: a remote check the background
+            // thread may be waiting behind then ends.
+            if let Ok(node) = shared.lock() {
+                node.shutdown_proof_verifier();
+            }
+            if let Some(work_backlog) = work_backlog {
+                work_backlog.stop();
+            }
             if let Ok(node) = shared.lock() {
                 if let Err(error) = node.persist_startup_snapshot() {
                     eprintln!("startup checkpoint not written: {error}");
                 }
-                node.shutdown_proof_verifier();
+                if let Err(error) = node.persist_index_cache() {
+                    eprintln!("startup index cache not written: {error}");
+                }
             }
             let exchange_rpc_result = match exchange_rpc {
                 Some(exchange_rpc) => exchange_rpc.stop(),
@@ -1718,11 +2353,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None => Ok(()),
             };
             let inbound_result = inbound.stop();
+            if let Some(pruner) = pruner {
+                pruner.stop();
+            }
+            history_scrub.stop();
             drop(shared);
             exchange_rpc_result?;
             rpc_result?;
             poll_result?;
             inbound_result?;
+            if let Some(halt_exit) = halt_exit {
+                return Err(halt_exit.into());
+            }
             if let Some(service) = service_exit {
                 return Err(format!("{service} service exited unexpectedly").into());
             }
@@ -1770,8 +2412,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&node.status()?)?);
             Ok(())
         }
+        Command::PoolLedgerRebind { .. } => unreachable!("handled before opening node state"),
         Command::PoolPayoutStatus {
             pool_payout_fee_atoms,
+            pool_ledger_max_bytes,
+            pool_minimum_payout_atoms,
+            pool_bonus_rate_bps,
         } => {
             let mut node = open_node(
                 &cli.data_dir,
@@ -1781,12 +2427,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 wallet_passphrase.as_ref().map(|value| value.as_slice()),
                 exchange_withdrawal_security.as_ref(),
             )?;
-            let report = inspect_pool_payout_protection(&mut node, pool_payout_fee_atoms)?;
+            let report = inspect_pool_payout_protection_with_limit(
+                &mut node,
+                pool_payout_fee_atoms,
+                pool_ledger_max_bytes,
+                pool_minimum_payout_atoms,
+                pool_bonus_rate_bps,
+            )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         Command::PoolPayoutReconcile {
             pool_payout_fee_atoms,
+            pool_ledger_max_bytes,
+            pool_bonus_rate_bps,
             expected_tip,
             expected_ledger_generation,
             note,
@@ -1803,7 +2457,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 wallet_passphrase.as_ref().map(|value| value.as_slice()),
                 exchange_withdrawal_security.as_ref(),
             )?;
-            let report = reconcile_pool_payout_protection(
+            let report = reconcile_pool_payout_protection_with_limit(
                 &mut node,
                 PoolPayoutReconciliationRequest {
                     expected_tip,
@@ -1811,6 +2465,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     fee_atoms: pool_payout_fee_atoms,
                     operator_note: note,
                 },
+                pool_ledger_max_bytes,
+                pool_bonus_rate_bps,
             )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
@@ -1825,6 +2481,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 exchange_withdrawal_security.as_ref(),
             )?;
             node.persist_startup_snapshot()?;
+            node.persist_index_cache()?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -1835,10 +2492,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             Ok(())
         }
+        Command::WorkCheckpoint {
+            action:
+                WorkCheckpointCommand::Export {
+                    height,
+                    out,
+                    allow_shallow,
+                },
+        } => {
+            let node = open_node(
+                &cli.data_dir,
+                production_v3_record.as_ref(),
+                production_v4_artifacts.as_ref(),
+                verifier_worker.as_ref(),
+                wallet_passphrase.as_ref().map(|value| value.as_slice()),
+                exchange_withdrawal_security.as_ref(),
+            )?;
+            let export = node.export_work_checkpoint(height, &out, allow_shallow)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "status": "exported",
+                    "network": COMPILED_NETWORK_PROFILE.short_name(),
+                    "out": out,
+                    "checkpoint_height": export.checkpoint_height,
+                    "checkpoint_block_id": hex::encode(export.checkpoint_block_id),
+                    "ids_blake3": hex::encode(export.ids_blake3),
+                    "bytes": export.bytes,
+                    "tip_height": export.tip_height,
+                    "depth": export.depth,
+                }))?
+            );
+            Ok(())
+        }
         Command::WalletBackup { .. }
         | Command::WalletRestore { .. }
         | Command::StorageInspect
-        | Command::StorageRepairTail { .. } => {
+        | Command::StorageRepairTail { .. }
+        | Command::StorageQuarantineBlock { .. }
+        | Command::WorkReconsider { .. } => {
             unreachable!("offline maintenance commands exit before node initialization")
         }
         Command::PoolCertificate {
@@ -1874,24 +2566,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             miner,
             share_leading_zero_bits,
             production_v4_pool_replay_worker,
+            production_v4_pool_replay_gpus,
+            production_v4_pool_proof_gpu,
+            production_v4_pool_proof_gpus,
+            production_v4_pool_serial_gpu,
+            production_v4_pool_keep_replay_resident,
+            shared_model,
             production_v4_pool_proof_worker,
             production_v4_pool_scratch,
+            ram_witness_dir,
             production_v4_pool_wsl_distribution,
             enable_testnet_payouts,
             enable_mainnet_payouts,
             pool_minimum_payout_atoms,
             pool_payout_fee_atoms,
             pool_operator_fee_bps,
+            pool_bonus_rate_bps,
+            pool_bonus_sponsor,
+            pool_bonus_scan_from_height,
             pool_pplns_window_shares,
+            pool_max_connections,
             pool_max_connections_per_source,
             pool_max_concurrent_share_verifications,
             pool_max_queued_share_verifications,
+            pool_share_batch_size,
+            pool_share_batch_wait_ms,
+            pool_ledger_max_bytes,
             pool_dashboard_assets,
             pool_public_url,
             pool_dashboard_bind,
             shutdown_request_file,
+            prune_keep_blocks,
+            work_threads,
+            work_engine,
+            work_bank,
         } => {
             require_pool_mining_profile()?;
+            let shared_model =
+                shared_model || std::env::var("CMFD_SHARED_MODEL").as_deref() == Ok("1");
+            let production_v4_pool_scratch = match ram_witness_dir {
+                Some(path) => Some(validate_pool_ram_witness_directory(&path)?),
+                None => production_v4_pool_scratch,
+            };
             let automatic_payouts = pool_payouts_enabled(
                 enable_testnet_payouts,
                 enable_mainnet_payouts,
@@ -1930,17 +2646,107 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 exchange_withdrawal_security.as_ref(),
             )?;
             node_instance.set_public_peer_mode(allow_public_peers);
-            let discovery_hello = node_instance.peer_hello();
+            node_instance.configure_pruning(prune_keep_blocks)?;
             let miner_destination = match miner.as_deref() {
                 Some(value) => parse_miner_destination(value)?,
                 None => node_instance.wallet_destination(),
             };
             let used_insecure_default_miner =
                 miner.is_none() && node_instance.wallet_is_insecure_demo();
+            let bonus_policy = pool_bonus_policy(
+                pool_bonus_rate_bps,
+                pool_bonus_sponsor.as_deref(),
+                pool_bonus_scan_from_height,
+                miner_destination,
+                node_instance.wallet_destination(),
+            )?;
             let certificate_der = std::fs::read(&certificate)?;
             let private_key_der = std::fs::read(&private_key)?;
             let pin = certificate_sha256(&certificate_der);
+            let mut config =
+                PoolServerConfig::devnet(bind, certificate_der, private_key_der, miner_destination);
+            config.share_target = target_with_leading_zero_bits(share_leading_zero_bits);
+            config.ledger_directory = Some(cli.data_dir.join("pool-ledger"));
+            config.max_connections = pool_max_connections;
+            config.max_connections_per_source = pool_max_connections_per_source;
+            config.max_concurrent_share_verifications = pool_max_concurrent_share_verifications;
+            config.max_queued_share_verifications = pool_max_queued_share_verifications;
+            config.share_batch_size = pool_share_batch_size;
+            config.share_batch_wait = Duration::from_millis(pool_share_batch_wait_ms);
+            config.ledger_max_bytes = pool_ledger_max_bytes;
+            config.allow_public_clients = allow_public_pool_clients;
+            config.allow_address_only_payouts = allow_address_only_payouts;
+            config.pplns_policy = Some(PoolPplnsPolicy {
+                operator_fee_bps: pool_operator_fee_bps,
+                window_shares: pool_pplns_window_shares,
+            });
+            config.bonus_policy = bonus_policy;
+            if automatic_payouts {
+                config.payout_policy = Some(PoolPayoutPolicy {
+                    minimum_payout_atoms: pool_minimum_payout_atoms,
+                    fee_atoms: pool_payout_fee_atoms,
+                });
+            }
+            // Until the replay workers run and the engines are installed,
+            // every block above the release checkpoint is answered as busy;
+            // no known answer or stored-block check runs before then.
+            let replay_workers = configure_production_v4_pool_verifier(
+                &mut config,
+                production_v4_artifacts.as_ref(),
+                production_v4_pool_replay_worker.as_ref(),
+                &production_v4_pool_replay_gpus,
+                production_v4_pool_proof_gpu.as_deref(),
+                production_v4_pool_proof_gpus.as_deref(),
+                production_v4_pool_serial_gpu,
+                production_v4_pool_keep_replay_resident,
+                shared_model,
+                production_v4_pool_proof_worker.as_ref(),
+                production_v4_pool_scratch.as_ref(),
+                production_v4_pool_wsl_distribution.as_deref(),
+            )?;
+            // Whether block work checks use the release replay worker; the
+            // startup report shows it next to the worker options.
+            let work_checks_use_replay_workers = matches!(
+                COMPILED_NETWORK_PROFILE.proof,
+                ProofProfile::ProductionV4 | ProofProfile::ProductionV4Direct
+            )
+            .then_some(
+                node_instance.work_validated_height().is_some()
+                    && replay_workers.is_some()
+                    && work_engine == PoolWorkEngine::Auto,
+            );
+            install_work_engines(
+                &mut node_instance,
+                work_threads,
+                work_priority,
+                work_bank,
+                replay_workers.filter(|_| work_engine == PoolWorkEngine::Auto),
+            )?;
+            // AriaPool: prepares the CPU share verifier in the background (no effect when it is not enabled).
+            #[cfg(feature = "production-v4")]
+            cmfd_node::production_v4_pool::aria_prepare_cpu_shares();
+            if prune_keep_blocks.is_some()
+                && let Some(report) = node_instance.prune_block_log()?
+            {
+                eprintln!("{}", serde_json::to_string(&prune_report_json(&report))?);
+            }
+            let discovery_hello = node_instance.peer_hello();
             let node = Arc::new(Mutex::new(node_instance));
+            let Some((work_backlog, halted_at_start)) =
+                start_work_backlog(&node, &shutdown, backlog_mode, Some("pool"))?
+            else {
+                if let Ok(node) = node.lock() {
+                    node.shutdown_proof_verifier();
+                }
+                return Ok(());
+            };
+            // The startup prune above already ran; the next check is one
+            // interval later.
+            let pruner = prune_keep_blocks
+                .map(|_| {
+                    cmfd_node::spawn_pruner(Arc::clone(&node), cmfd_node::PRUNE_CHECK_INTERVAL)
+                })
+                .transpose()?;
             let limits = PeerLimits::default();
             let p2p_socket = TcpListener::bind(p2p_bind)?;
             let p2p_address = p2p_socket.local_addr()?;
@@ -1968,39 +2774,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Duration::from_secs(2),
                 discovery,
             )?);
-            let mut config =
-                PoolServerConfig::devnet(bind, certificate_der, private_key_der, miner_destination);
-            config.share_target = target_with_leading_zero_bits(share_leading_zero_bits);
-            config.ledger_directory = Some(cli.data_dir.join("pool-ledger"));
-            config.max_connections_per_source = pool_max_connections_per_source;
-            config.max_concurrent_share_verifications = pool_max_concurrent_share_verifications;
-            config.max_queued_share_verifications = pool_max_queued_share_verifications;
-            config.allow_public_clients = allow_public_pool_clients;
-            config.allow_address_only_payouts = allow_address_only_payouts;
-            config.pplns_policy = Some(PoolPplnsPolicy {
-                operator_fee_bps: pool_operator_fee_bps,
-                window_shares: pool_pplns_window_shares,
-            });
-            if automatic_payouts {
-                config.payout_policy = Some(PoolPayoutPolicy {
-                    minimum_payout_atoms: pool_minimum_payout_atoms,
-                    fee_atoms: pool_payout_fee_atoms,
-                });
+            // The node follows its peers meanwhile, so a heavier branch can
+            // replace a stored block that does not check here.
+            let services_exited = || {
+                if inbound.is_finished() {
+                    Some("inbound P2P")
+                } else if poller.as_ref().is_some_and(|poller| poller.is_finished()) {
+                    Some("static-peer polling")
+                } else {
+                    None
+                }
+            };
+            let waited = wait_for_validated_tip(&node, &shutdown, services_exited)?;
+            if waited != ValidatedTipWait::Validated {
+                let halt_exit = match waited {
+                    ValidatedTipWait::Stopped(service) => work_halt_exit(Some(service), &node),
+                    _ => None,
+                };
+                // The work lane closes first: a remote check the background
+                // thread may be waiting behind then ends.
+                if let Ok(node) = node.lock() {
+                    node.shutdown_proof_verifier();
+                }
+                if let Some(work_backlog) = work_backlog {
+                    work_backlog.stop();
+                }
+                if let Ok(node) = node.lock() {
+                    if let Err(error) = node.persist_startup_snapshot() {
+                        eprintln!("startup checkpoint not written: {error}");
+                    }
+                    if let Err(error) = node.persist_index_cache() {
+                        eprintln!("startup index cache not written: {error}");
+                    }
+                }
+                let poll_result = match poller {
+                    Some(poller) => poller.stop(),
+                    None => Ok(()),
+                };
+                let inbound_result = inbound.stop();
+                if let Some(pruner) = pruner {
+                    pruner.stop();
+                }
+                poll_result?;
+                inbound_result?;
+                if let Some(halt_exit) = halt_exit {
+                    return Err(halt_exit.into());
+                }
+                if let ValidatedTipWait::Stopped(service) = waited {
+                    return Err(format!("{service} service exited unexpectedly").into());
+                }
+                return Ok(());
             }
-            configure_production_v4_pool_verifier(
-                &mut config,
-                production_v4_artifacts.as_ref(),
-                production_v4_pool_replay_worker.as_ref(),
-                production_v4_pool_proof_worker.as_ref(),
-                production_v4_pool_scratch.as_ref(),
-                production_v4_pool_wsl_distribution.as_deref(),
-            )?;
             let pool = spawn_pool_server(Arc::clone(&node), config)?;
             let dashboard = match dashboard_request {
                 Some((assets_directory, public_pool_url)) => Some(spawn_pool_dashboard(
                     pool.dashboard_source(),
                     PoolDashboardConfig {
-                        bind: pool_dashboard_bind,
+                        bind: pool_dashboard_bind.unwrap_or(DEFAULT_POOL_DASHBOARD_ADDRESS),
                         assets_directory,
                         public_pool_url,
                         certificate_sha256: pin,
@@ -2028,19 +2858,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "minimum_payout_atoms": pool_minimum_payout_atoms,
                     "payout_fee_atoms": pool_payout_fee_atoms,
                     "operator_fee_bps": pool_operator_fee_bps,
+                    "bonus_rate_bps": pool_bonus_rate_bps,
+                    "bonus_sponsor": bonus_policy.map(|policy| hex::encode(policy.sponsor)),
+                    "bonus_scan_from_height": bonus_policy.and_then(|policy| policy.scan_from_height),
                     "pplns_window_shares": if pool_pplns_window_shares == 0 { json!("automatic") } else { json!(pool_pplns_window_shares) },
+                    "max_connections": pool_max_connections,
                     "max_connections_per_source": pool_max_connections_per_source,
                     "max_concurrent_share_verifications": pool_max_concurrent_share_verifications,
                     "max_queued_share_verifications": pool_max_queued_share_verifications,
+                    "share_batch_size": pool_share_batch_size,
+                    "share_batch_wait_ms": pool_share_batch_wait_ms,
+                    "replay_gpus": production_v4_pool_replay_gpus,
+                    "proof_gpu": production_v4_pool_proof_gpu,
+                    "proof_gpus": production_v4_pool_proof_gpus,
+                    "serial_gpu": production_v4_pool_serial_gpu,
+                    "keep_replay_resident": production_v4_pool_keep_replay_resident,
+                    "shared_model": shared_model,
+                    "work_checks_use_replay_workers": work_checks_use_replay_workers,
+                    "ledger_max_bytes": pool_ledger_max_bytes,
                     "dashboard": dashboard.as_ref().map(|dashboard| format!("http://{}", dashboard.local_addr())),
                     "used_insecure_default_miner": used_insecure_default_miner,
                     "public_peer_mode": allow_public_peers,
                     "p2p_warning": peer_warning(allow_public_peers),
+                    "prune_keep_blocks": prune_keep_blocks,
                     "accounting": cmfd_node::pool::POOL_ACCOUNTING_SEMANTICS
                 }))?
             );
+            io::stdout().flush()?;
+            let halted_while_running = work_halt_watch(
+                node.lock()
+                    .map_err(|_| cmfd_node::NodeError::SharedNodePoisoned)?
+                    .work_rule_halt_flag(),
+                halted_at_start,
+            );
             let service_exit = shutdown.wait_for_service_exit(|| {
-                if pool.is_finished() {
+                if halted_while_running() {
+                    Some(WORK_HALT_SERVICE)
+                } else if pool.is_finished() {
                     Some("pool")
                 } else if dashboard
                     .as_ref()
@@ -2055,6 +2909,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None
                 }
             })?;
+            let halt_exit = work_halt_exit(service_exit, &node);
+            // The work lane closes first: a remote check the background
+            // thread may be waiting behind then ends.
+            if let Ok(node) = node.lock() {
+                node.shutdown_proof_verifier();
+            }
+            if let Some(work_backlog) = work_backlog {
+                work_backlog.stop();
+            }
             let dashboard_result = match dashboard {
                 Some(dashboard) => dashboard.stop().map(Some),
                 None => Ok(None),
@@ -2063,7 +2926,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Err(error) = node.persist_startup_snapshot() {
                     eprintln!("startup checkpoint not written: {error}");
                 }
-                node.shutdown_proof_verifier();
+                if let Err(error) = node.persist_index_cache() {
+                    eprintln!("startup index cache not written: {error}");
+                }
             }
             let pool_result = pool.stop();
             let poll_result = match poller {
@@ -2071,10 +2936,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None => Ok(()),
             };
             let inbound_result = inbound.stop();
+            if let Some(pruner) = pruner {
+                pruner.stop();
+            }
             dashboard_result?;
             pool_result?;
             poll_result?;
             inbound_result?;
+            if let Some(halt_exit) = halt_exit {
+                return Err(halt_exit.into());
+            }
             if let Some(service) = service_exit {
                 return Err(format!("{service} service exited unexpectedly").into());
             }
@@ -2155,6 +3026,36 @@ impl ShutdownSignal {
         Ok(true)
     }
 
+    /// Waits until `done` returns true or a shutdown is requested, and
+    /// returns whether one was. The signal stays usable afterwards.
+    fn wait_unless_shutdown(
+        &self,
+        mut done: impl FnMut() -> bool,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        loop {
+            match self.receiver.try_recv() {
+                Ok(()) => return Ok(true),
+                Err(TryRecvError::Disconnected) => {
+                    return Err("shutdown signal channel disconnected".into());
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+            if self.request_file_exists()? {
+                return Ok(true);
+            }
+            if done() {
+                return Ok(false);
+            }
+            match self.receiver.recv_timeout(SERVICE_SUPERVISION_POLL) {
+                Ok(()) => return Ok(true),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("shutdown signal channel disconnected".into());
+                }
+            }
+        }
+    }
+
     fn wait_for_service_exit(
         self,
         mut exited: impl FnMut() -> Option<&'static str>,
@@ -2182,6 +3083,436 @@ impl ShutdownSignal {
             }
         }
     }
+}
+
+fn prune_report_json(report: &cmfd_node::PruneReport) -> serde_json::Value {
+    json!({
+        "pruned_below_height": report.anchor_height,
+        "newly_pruned_blocks": report.newly_pruned_blocks,
+        "dropped_side_blocks": report.dropped_side_blocks,
+        "log_bytes_before": report.log_bytes_before,
+        "log_bytes_after": report.log_bytes_after,
+    })
+}
+
+/// Installs the CPU work engine when this node's network has a work rule,
+/// and qualifies it against the known answers before anything uses it. A
+/// failed qualification is reported and leaves every block above the
+/// checkpoint retryable, never refused. A node whose rule has no engine, or
+/// whose stored chain differs from the pinned checkpoint list, does not
+/// start.
+fn install_work_engines(
+    node: &mut Node,
+    threads: Option<u16>,
+    priority: cmfd_node::honest_work::WorkThreadPriority,
+    bank: WorkBank,
+    replay_workers: Option<Arc<dyn cmfd_node::honest_work::GpuReplayWorkers>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "production-v4")]
+    {
+        use cmfd_node::honest_work::WorkEngineHealth;
+        let threads = threads.map_or_else(cmfd_node::work_gate::default_work_threads, usize::from);
+        let gpu = replay_workers.is_some();
+        let install_started = std::time::Instant::now();
+        let installed =
+            match node.install_work_engines(threads, priority, bank.into(), replay_workers) {
+                Ok(installed) => installed,
+                Err(error @ cmfd_node::NodeError::WorkCheckpointConflict { block_id, .. }) => {
+                    return Err(Box::new(StartupRefusal(format!(
+                        "{error}; stop the node and remove that block and the blocks stored after \
+                     it with `cmfd-node storage-quarantine-block --block-id {} \
+                     --quarantine-output <new file>`",
+                        hex::encode(block_id)
+                    ))));
+                }
+                Err(error) => return Err(error.into()),
+            };
+        let install_seconds = install_started.elapsed().as_secs_f64();
+        if let Some((checker, load)) = installed {
+            let bank = node.work_rule_status().and_then(|status| status.bank);
+            let started = std::time::Instant::now();
+            let report = checker.run_known_answer_tests();
+            let ready = report.cpu == Some(WorkEngineHealth::Ready);
+            let gpu_ready = report.gpu.map(|health| health == WorkEngineHealth::Ready);
+            eprintln!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "work_rule": {
+                        "engine": if gpu { "cpu+gpu" } else { "cpu" },
+                        "threads": threads,
+                        "bank": bank,
+                        "install_seconds": install_seconds,
+                        "qualified": ready,
+                        "gpu_qualified": gpu_ready,
+                        "qualification_seconds": started.elapsed().as_secs_f64(),
+                        "store_started_empty": load.started_empty,
+                        "store_kept_checkpoint": load.kept_checkpoint,
+                        "store_damaged_records": load.damaged_records,
+                        "store_torn_bytes": load.torn_bytes,
+                    }
+                }))?
+            );
+            if !ready {
+                eprintln!(
+                    "warning: the CPU work engine did not reproduce its known answer; blocks above \
+                     the release checkpoint are not admitted until it does"
+                );
+            }
+            if gpu_ready == Some(false) {
+                eprintln!(
+                    "warning: the GPU work engine did not reproduce its known answers; blocks are \
+                     checked on the CPU until it does"
+                );
+            }
+        }
+    }
+    #[cfg(not(feature = "production-v4"))]
+    let _ = (threads, priority, bank, replay_workers);
+    if node.work_checker_missing() {
+        return Err(
+            "this network enforces the release work rule, but this build has no work engine".into(),
+        );
+    }
+    if node.work_rule_halted() {
+        eprintln!(
+            "warning: {}",
+            work_halt_instructions(node.work_halted_block())
+        );
+    }
+    Ok(())
+}
+
+/// What an operator does about a work-rule halt on `block`.
+fn work_halt_instructions(block: Option<[u8; 32]>) -> String {
+    let block_hex = block.map_or_else(|| "<block id>".to_owned(), hex::encode);
+    let block = block.map_or_else(String::new, |block| {
+        format!("--block-id {} ", hex::encode(block))
+    });
+    format!(
+        "block admission is halted: two independent work engines found that a block on this \
+         node's active chain does not match its work. Check the block against another node or \
+         the explorer, then stop this node and remove it and the blocks stored after it with \
+         `cmfd-node storage-quarantine-block {block}--quarantine-output <new file>`; the removed \
+         bytes are kept in that file. If the block matches there, `cmfd-node work-reconsider \
+         {block_hex}` on the stopped node clears the halt instead, but it only makes the next \
+         start check the block again: if this node's engines find the same, it needs a release \
+         that moves the checkpoint past the block, so report it to the release maintainers."
+    )
+}
+
+/// The service name a supervisor reports when block admission halts while
+/// the node runs.
+const WORK_HALT_SERVICE: &str = "work rule";
+
+/// Whether block admission has halted since the startup work check ended,
+/// read from the node's halt flag without the node lock. A halt already in
+/// place then (`halted_at_start`) was reported there instead.
+fn work_halt_watch(
+    flag: Option<Arc<AtomicBool>>,
+    halted_at_start: bool,
+) -> impl Fn() -> bool + use<> {
+    move || {
+        !halted_at_start
+            && flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+}
+
+/// The error a node stops with when block admission halted while it ran, so
+/// that a service manager sees a failure and an operator the instructions.
+fn work_halt_exit(service_exit: Option<&'static str>, shared: &Mutex<Node>) -> Option<String> {
+    (service_exit == Some(WORK_HALT_SERVICE)).then(|| {
+        let block = shared.lock().ok().and_then(|node| node.work_halted_block());
+        work_halt_instructions(block)
+    })
+}
+
+/// The background work check's handle, if the node has a work rule, and
+/// whether block admission was halted when the startup check ended.
+type StartupWork = (Option<cmfd_node::work_gate::WorkBacklogHandle>, bool);
+
+/// How a command checks the blocks stored above the release checkpoint
+/// before it opens its services.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupBacklogMode {
+    /// With the work lane to itself, before its services open; a pool must
+    /// not hand out work on blocks it has not checked.
+    Exclusive,
+    /// In the background, with its services open, active blocks first.
+    Background,
+}
+
+/// `run` opens its services at once: an exclusive startup check would take
+/// as long overall, and only keep them closed meanwhile. A pool keeps the
+/// exclusive check.
+fn startup_backlog_mode(command: &Command) -> StartupBacklogMode {
+    match command {
+        Command::Run { .. } => StartupBacklogMode::Background,
+        _ => StartupBacklogMode::Exclusive,
+    }
+}
+
+/// How the CPU work engine's threads are scheduled for a command. `run`
+/// gives way to the machine's other work, as a desktop wallet does; a pool
+/// keeps normal priority, since a block check that falls back to the CPU
+/// delays its next template.
+fn work_thread_priority(command: &Command) -> cmfd_node::honest_work::WorkThreadPriority {
+    match command {
+        Command::Run { .. } => cmfd_node::honest_work::WorkThreadPriority::BelowNormal,
+        _ => cmfd_node::honest_work::WorkThreadPriority::Normal,
+    }
+}
+
+/// Starts the work check of the blocks stored above the release checkpoint
+/// as `mode` says; see [`run_startup_work_backlog`] and
+/// [`start_background_work_backlog`].
+fn start_work_backlog(
+    shared: &Arc<Mutex<Node>>,
+    shutdown: &ShutdownSignal,
+    mode: StartupBacklogMode,
+    refuse_halted: Option<&str>,
+) -> Result<Option<StartupWork>, Box<dyn std::error::Error>> {
+    match mode {
+        StartupBacklogMode::Exclusive => run_startup_work_backlog(shared, shutdown, refuse_halted),
+        StartupBacklogMode::Background => start_background_work_backlog(shared).map(Some),
+    }
+}
+
+/// Starts the background work check for a node that opens its services
+/// without waiting for it: the stored active blocks above the validated
+/// height go first. Prints where it starts. A halted node starts halted,
+/// with the operator's instructions printed.
+fn start_background_work_backlog(
+    shared: &Arc<Mutex<Node>>,
+) -> Result<StartupWork, Box<dyn std::error::Error>> {
+    let (heights, halted, halted_block) = {
+        let node = shared
+            .lock()
+            .map_err(|_| cmfd_node::NodeError::SharedNodePoisoned)?;
+        (
+            cmfd_node::work_gate::work_backlog_heights(&node),
+            node.work_rule_halted(),
+            node.work_halted_block(),
+        )
+    };
+    let Some((validated, tip)) = heights else {
+        return Ok((None, false));
+    };
+    eprintln!(
+        "{}",
+        serde_json::to_string(&json!({
+            "work_backlog": {
+                "mode": "background",
+                "blocks_left": tip.saturating_sub(validated),
+                "validated_height": validated,
+                "tip_height": tip,
+                "halted": halted,
+            }
+        }))?
+    );
+    if halted {
+        eprintln!("warning: {}", work_halt_instructions(halted_block));
+    }
+    Ok((
+        Some(cmfd_node::work_gate::spawn_startup_work_backlog(
+            Arc::clone(shared),
+        )?),
+        halted,
+    ))
+}
+
+/// Checks stored blocks with the work lane to itself before the node opens
+/// its network services, then starts the background check for the rest.
+/// Returns `None` if a shutdown was requested meanwhile. A halted node fails
+/// with the operator's instructions ([`WorkHaltRefusal`]) if `refuse_halted`
+/// names a service that must not run on a halted chain (a pool must not hand
+/// out work on a chain it cannot extend); otherwise it starts halted, so its
+/// status can still be read.
+fn run_startup_work_backlog(
+    shared: &Arc<Mutex<Node>>,
+    shutdown: &ShutdownSignal,
+    refuse_halted: Option<&str>,
+) -> Result<Option<StartupWork>, Box<dyn std::error::Error>> {
+    let enforced = shared
+        .lock()
+        .map_err(|_| cmfd_node::NodeError::SharedNodePoisoned)?
+        .work_validated_height()
+        .is_some();
+    if !enforced {
+        return Ok(Some((None, false)));
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let (shared, stop) = (Arc::clone(shared), Arc::clone(&stop));
+        std::thread::Builder::new()
+            .name("cmfd-work-startup".to_owned())
+            .spawn(move || cmfd_node::work_gate::run_work_backlog_exclusive(&shared, &stop))?
+    };
+    let interrupted = shutdown.wait_unless_shutdown(|| worker.is_finished());
+    stop.store(true, Ordering::Release);
+    let report = worker
+        .join()
+        .map_err(|_| "the startup work check stopped unexpectedly")??;
+    if interrupted? {
+        return Ok(None);
+    }
+    eprintln!(
+        "{}",
+        serde_json::to_string(&json!({
+            "work_backlog": {
+                "checked": report.checked,
+                "validated_height": report.validated_height,
+                "tip_height": report.tip_height,
+                "halted": report.halted,
+            }
+        }))?
+    );
+    if report.halted {
+        let instructions = work_halt_instructions(
+            shared
+                .lock()
+                .map_err(|_| cmfd_node::NodeError::SharedNodePoisoned)?
+                .work_halted_block(),
+        );
+        if let Some(service) = refuse_halted {
+            return Err(Box::new(work_halt_refusal(service, &instructions)));
+        }
+        eprintln!("warning: {instructions}");
+    }
+    // Nothing can halt the node between the report and here: admission is
+    // not open yet and the background check starts below.
+    Ok(Some((
+        Some(cmfd_node::work_gate::spawn_work_backlog(Arc::clone(
+            shared,
+        ))?),
+        report.halted,
+    )))
+}
+
+/// How often a pool waiting for its validated tip reports its progress.
+const VALIDATED_TIP_REPORT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How a pool's wait for its validated tip ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValidatedTipWait {
+    /// Every stored active block is checked: the pool may start.
+    Validated,
+    /// Shutdown was requested.
+    Shutdown,
+    /// A service exited, or block admission halted ([`WORK_HALT_SERVICE`]):
+    /// the pool does not start.
+    Stopped(&'static str),
+}
+
+/// Where a pool's wait for its validated tip stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValidatedTipProgress {
+    /// The validated height, the tip height and the engine state.
+    Lagging(u64, u64, &'static str),
+    Validated,
+    Halted,
+}
+
+/// Waits, before a pool hands out work, until every stored active block has
+/// had its work checked here: a pool must not mine on a block it has not
+/// checked. Its P2P services are already open, so the node keeps following
+/// its peers meanwhile. Blocks admitted later are checked before they are
+/// stored. A halt, or a service that `services_exited` names, ends the wait
+/// and the pool does not start. Reports its progress every
+/// [`VALIDATED_TIP_REPORT_INTERVAL`].
+fn wait_for_validated_tip(
+    shared: &Mutex<Node>,
+    shutdown: &ShutdownSignal,
+    services_exited: impl Fn() -> Option<&'static str>,
+) -> Result<ValidatedTipWait, Box<dyn std::error::Error>> {
+    let progress = || {
+        let node = shared
+            .lock()
+            .map_err(|_| cmfd_node::NodeError::SharedNodePoisoned)?;
+        if node.work_rule_halted() {
+            return Ok(ValidatedTipProgress::Halted);
+        }
+        let tip = node.peer_hello().height;
+        Ok(match node.work_validated_height() {
+            Some(validated) if validated < tip => ValidatedTipProgress::Lagging(
+                validated,
+                tip,
+                node.work_rule_status()
+                    .map_or("pending", |status| status.engine_state),
+            ),
+            _ => ValidatedTipProgress::Validated,
+        })
+    };
+    wait_for_validated_tip_with(
+        shutdown,
+        progress,
+        services_exited,
+        VALIDATED_TIP_REPORT_INTERVAL,
+    )
+}
+
+/// [`wait_for_validated_tip`] over its parts: `progress` reads the node, and
+/// a lagging node is reported every `report_interval`.
+fn wait_for_validated_tip_with(
+    shutdown: &ShutdownSignal,
+    progress: impl Fn() -> Result<ValidatedTipProgress, cmfd_node::NodeError>,
+    services_exited: impl Fn() -> Option<&'static str>,
+    report_interval: Duration,
+) -> Result<ValidatedTipWait, Box<dyn std::error::Error>> {
+    let report = |validated: u64, tip: u64, engine_state: &str| {
+        eprintln!(
+            "{}",
+            json!({
+                "work_rule": {
+                    "waiting_for_validated_tip": true,
+                    "validated_height": validated,
+                    "tip_height": tip,
+                    "engine_state": engine_state,
+                }
+            })
+        );
+        if engine_state == "failed" {
+            eprintln!(
+                "warning: the work engines failed their known answers and are tried again; \
+                 the pool hands out no work until they pass and every stored block is checked"
+            );
+        }
+    };
+    let mut reported: Option<Instant> = None;
+    let mut ended = None;
+    let shutdown_requested = shutdown.wait_unless_shutdown(|| {
+        let outcome = match services_exited() {
+            Some(service) => Ok(ValidatedTipWait::Stopped(service)),
+            None => match progress() {
+                Ok(ValidatedTipProgress::Lagging(validated, tip, engine_state)) => {
+                    if reported.is_none_or(|at| at.elapsed() >= report_interval) {
+                        reported = Some(Instant::now());
+                        report(validated, tip, engine_state);
+                    }
+                    return false;
+                }
+                Ok(ValidatedTipProgress::Validated) => Ok(ValidatedTipWait::Validated),
+                Ok(ValidatedTipProgress::Halted) => {
+                    Ok(ValidatedTipWait::Stopped(WORK_HALT_SERVICE))
+                }
+                Err(error) => Err(error),
+            },
+        };
+        ended = Some(outcome);
+        true
+    })?;
+    if shutdown_requested {
+        return Ok(ValidatedTipWait::Shutdown);
+    }
+    Ok(ended.expect("the wait ends with an outcome unless shutdown was requested")?)
+}
+
+/// Why a node with `service` does not start while block admission is halted.
+fn work_halt_refusal(service: &str, instructions: &str) -> WorkHaltRefusal {
+    WorkHaltRefusal(format!(
+        "this node does not start its {service} while block admission is halted; {instructions}"
+    ))
 }
 
 fn install_shutdown_handler() -> Result<ShutdownSignal, ctrlc::Error> {
@@ -2283,7 +3614,10 @@ fn validate_production_v3_override_set(cli: &Cli) -> Result<(), Box<dyn std::err
 fn production_v4_artifacts(
     cli: &Cli,
 ) -> Result<Option<ProductionV4VerifierArtifacts>, Box<dyn std::error::Error>> {
-    let is_v4 = COMPILED_NETWORK_PROFILE.proof == ProofProfile::ProductionV4;
+    let is_v4 = matches!(
+        COMPILED_NETWORK_PROFILE.proof,
+        ProofProfile::ProductionV4 | ProofProfile::ProductionV4Direct
+    );
     match (
         cli.production_v4_bank.as_ref(),
         cli.production_v4_fixed_record.as_ref(),
@@ -2319,26 +3653,206 @@ fn production_v4_artifacts(
     }
 }
 
+#[cfg(feature = "production-v4")]
+fn pool_replay_matches_proof(
+    replay_gpus: &[String],
+    proof_gpu: Option<&str>,
+    split_devices: Option<&[String]>,
+    shared_model: bool,
+) -> bool {
+    match split_devices {
+        Some(devices) => replay_gpus
+            .first()
+            .is_some_and(|replay| devices.get(if shared_model { 1 } else { 0 }) == Some(replay)),
+        None => proof_gpu == replay_gpus.first().map(String::as_str),
+    }
+}
+
+#[cfg(feature = "production-v4")]
+fn split_pool_worker_environment(
+    devices: &[String],
+    shared_socket: Option<OsString>,
+) -> Vec<(OsString, OsString)> {
+    let mut environment = vec![
+        (
+            "CMFD_DIRECT_MULTI_GPU_DEVICES".into(),
+            devices.join(",").into(),
+        ),
+        ("CUDA_MODULE_LOADING".into(), "LAZY".into()),
+    ];
+    if let Some(socket) = shared_socket {
+        environment.extend([
+            ("CMFD_SHARED_MODEL".into(), "1".into()),
+            ("CMFD_SHARED_REPLAY_SOCKET".into(), socket),
+            ("CMFD_WITNESS_PIPELINE".into(), "1".into()),
+            ("CMFD_DEVICE_RELATIONS".into(), "1".into()),
+            ("CMFD_REPLAY_GPU_IPC".into(), "0".into()),
+            ("CMFD_REPLAY_SEALED_EXPORT".into(), "0".into()),
+        ]);
+    }
+    environment
+}
+
+#[cfg(feature = "production-v4")]
+fn aria_cpu_only_enabled(value: Option<&std::ffi::OsStr>) -> Result<bool, &'static str> {
+    match value {
+        None => Ok(false),
+        Some(value) if value == "0" => Ok(false),
+        Some(value) if value == "1" => Ok(true),
+        Some(_) => Err("ARIA_POOL_CPU_ONLY must be 0 or 1"),
+    }
+}
+
+#[cfg(all(test, feature = "production-mainnet"))]
+mod cpu_pool_qualification_test;
+
+#[cfg(all(test, feature = "production-v4"))]
+mod aria_cpu_only_tests {
+    use super::aria_cpu_only_enabled;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn aria_cpu_only_switch_requires_an_explicit_one() {
+        assert_eq!(aria_cpu_only_enabled(None), Ok(false));
+        assert_eq!(aria_cpu_only_enabled(Some(OsStr::new("0"))), Ok(false));
+        assert_eq!(aria_cpu_only_enabled(Some(OsStr::new("1"))), Ok(true));
+        for invalid in ["", "true", "2"] {
+            assert!(aria_cpu_only_enabled(Some(OsStr::new(invalid))).is_err());
+        }
+    }
+}
+
+// One option per worker knob; grouping them would only move the list.
+#[allow(clippy::too_many_arguments)]
 fn configure_production_v4_pool_verifier(
     config: &mut PoolServerConfig,
     artifacts: Option<&ProductionV4VerifierArtifacts>,
     replay_worker: Option<&PathBuf>,
+    replay_gpus: &[String],
+    proof_gpu: Option<&str>,
+    proof_gpus: Option<&str>,
+    serial_gpu: bool,
+    keep_replay_resident: bool,
+    shared_model_requested: bool,
     proof_worker: Option<&PathBuf>,
     scratch_directory: Option<&PathBuf>,
     wsl_distribution: Option<&str>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Option<Arc<dyn cmfd_node::honest_work::GpuReplayWorkers>>, Box<dyn std::error::Error>> {
+    #[cfg(feature = "compact-mainnet")]
+    if shared_model_requested || std::env::var("CMFD_SHARED_MODEL").as_deref() == Ok("1") {
+        return Err("the mainnet fork router uses standard serial replay/proof handoff; shared-model launch remains a compact-testnet option".into());
+    }
     let supplied = replay_worker.is_some()
+        || !replay_gpus.is_empty()
+        || proof_gpu.is_some()
+        || proof_gpus.is_some()
+        || serial_gpu
+        || keep_replay_resident
+        || shared_model_requested
         || proof_worker.is_some()
         || scratch_directory.is_some()
         || wsl_distribution.is_some();
-    if COMPILED_NETWORK_PROFILE.proof != ProofProfile::ProductionV4 {
+    if !matches!(
+        COMPILED_NETWORK_PROFILE.proof,
+        ProofProfile::ProductionV4 | ProofProfile::ProductionV4Direct
+    ) {
         if supplied {
             return Err(
                 "ProductionV4 pool worker options were supplied for a non-ProductionV4 profile"
                     .into(),
             );
         }
-        return Ok(());
+        return Ok(None);
+    }
+    // AriaPool: ARIA_POOL_CPU_ONLY starts the pool without any GPU worker. Shares are checked by the integer
+    // kernel (ARIA_POOL_CPU_SHARES) and chain shares are proved by the CPU prover (ARIA_POOL_CPU_PROVER).
+    #[cfg(feature = "production-v4")]
+    {
+        let cpu_only = aria_cpu_only_enabled(std::env::var_os("ARIA_POOL_CPU_ONLY").as_deref())?;
+        let profile = std::env::var_os("CMFD_CPU_POOL_PROFILE");
+        if profile
+            .as_ref()
+            .is_some_and(|value| value != "9950x3d" || !cfg!(windows) || !cpu_only)
+        {
+            return Err(
+                "CMFD_CPU_POOL_PROFILE=9950x3d requires native Windows and ARIA_POOL_CPU_ONLY=1"
+                    .into(),
+            );
+        }
+        if cpu_only {
+            if supplied {
+                return Err(
+                    "ARIA_POOL_CPU_ONLY: remove the ProductionV4 pool GPU worker options".into(),
+                );
+            }
+            let shares = std::env::var("ARIA_POOL_CPU_SHARES").ok();
+            let (slots, threads) = match shares.as_deref() {
+                Some(value) => cmfd_node::production_v4_pool::AriaCpuShareVerifier::parse(value)
+                    .ok_or("ARIA_POOL_CPU_SHARES must have the form slotsxthreads")?,
+                None if profile.is_some() => (1, 14),
+                None => (1, 8),
+            };
+            if profile.is_some() && (slots, threads) != (1, 14) {
+                return Err("the 9950x3d profile requires ARIA_POOL_CPU_SHARES=1x14".into());
+            }
+            let program = std::env::var_os("ARIA_POOL_CPU_PROVER")
+                .ok_or("ARIA_POOL_CPU_ONLY needs ARIA_POOL_CPU_PROVER")?;
+            let scratch = std::env::var_os("ARIA_POOL_CPU_PROVER_SCRATCH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    if cfg!(windows) {
+                        std::env::temp_dir()
+                    } else {
+                        PathBuf::from("/dev/shm")
+                    }
+                });
+            let timeout = std::env::var("ARIA_POOL_CPU_PROVER_TIMEOUT_S")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30);
+            let duration = std::time::Duration::from_secs(timeout);
+            #[cfg(windows)]
+            let prover = if profile.is_some() {
+                cmfd_node::production_v4_pool::AriaCpuProver::start_9950x3d(
+                    program.into(),
+                    scratch,
+                    duration,
+                    artifacts.ok_or(
+                        "the CPU prover profile requires the ProductionV4 model and fixed record",
+                    )?,
+                )?
+            } else {
+                cmfd_node::production_v4_pool::AriaCpuProver::start(
+                    program.into(),
+                    scratch,
+                    duration,
+                )?
+            };
+            #[cfg(not(windows))]
+            let prover = cmfd_node::production_v4_pool::AriaCpuProver::start(
+                program.into(),
+                scratch,
+                duration,
+            )?;
+            let cpu = Arc::new(
+                cmfd_node::production_v4_pool::AriaCpuShareVerifier::cpu_only(
+                    COMPILED_NETWORK_PROFILE.network_id,
+                    slots,
+                    threads,
+                )
+                .with_cpu_prover(prover),
+            );
+            cmfd_node::production_v4_pool::AriaCpuShareVerifier::register(&cpu);
+            config.production_v4_share_verifier = Some(cpu as _);
+            tracing::info!(
+                slots,
+                threads,
+                timeout,
+                "aria: CPU-only mode: share checks and block proofs on the CPU, no GPU worker"
+            );
+            let _ = artifacts;
+            return Ok(None);
+        }
     }
     let (Some(replay_worker), Some(proof_worker), Some(scratch_directory), Some(artifacts)) =
         (replay_worker, proof_worker, scratch_directory, artifacts)
@@ -2348,8 +3862,115 @@ fn configure_production_v4_pool_verifier(
 
     #[cfg(feature = "production-v4")]
     {
+        let mut split_devices = proof_gpus
+            .map(cmfd_node::production_v4_pool::production_v4_split_proof_devices)
+            .transpose()?;
+        if keep_replay_resident && (!serial_gpu || cfg!(windows) || wsl_distribution.is_some()) {
+            return Err(
+                "resident replay requires serial mode on a native Linux pool with dedicated GPUs"
+                    .into(),
+            );
+        }
+        let mut physical_replays = replay_gpus.to_vec();
+        let mut physical_proof = proof_gpu.map(str::to_owned);
+        if split_devices.is_some() || keep_replay_resident {
+            if wsl_distribution.is_some() {
+                return Err("split proving requires a native Linux pool".into());
+            }
+            let output = std::process::Command::new("nvidia-smi")
+                .args(["--query-gpu=index,uuid", "--format=csv,noheader,nounits"])
+                .output()?;
+            if !output.status.success() {
+                return Err("cannot resolve physical NVIDIA GPU identities".into());
+            }
+            let inventory = std::str::from_utf8(&output.stdout)?;
+            if let Some(devices) = &split_devices {
+                let resolved = cmfd_node::production_v4_pool::production_v4_resolve_gpu_devices(
+                    devices, inventory,
+                )?;
+                split_devices = Some(resolved.try_into().map_err(|_| "split GPU count")?);
+            }
+            physical_replays = cmfd_node::production_v4_pool::production_v4_resolve_gpu_devices(
+                replay_gpus,
+                inventory,
+            )?;
+            if keep_replay_resident && let Some(gpu) = proof_gpu {
+                physical_proof = cmfd_node::production_v4_pool::production_v4_resolve_gpu_devices(
+                    &[gpu.to_owned()],
+                    inventory,
+                )?
+                .into_iter()
+                .next();
+            }
+        }
+        let proof_gpu = physical_proof.as_deref();
+        let replay_gpus = &physical_replays;
+        let shared_model =
+            shared_model_requested || std::env::var("CMFD_SHARED_MODEL").as_deref() == Ok("1");
+        if cfg!(feature = "compact-mainnet") && shared_model {
+            return Err(
+                "mainnet fork routing requires standard serial replay/proof handoff".into(),
+            );
+        }
+        if shared_model && keep_replay_resident {
+            return Err(
+                "shared-model mode already retains its model; omit keep-replay-resident".into(),
+            );
+        }
+        if shared_model
+            && (split_devices.is_none()
+                || !serial_gpu
+                || std::env::var("CMFD_REPLAY_GPU_IPC").as_deref() == Ok("1"))
+        {
+            return Err("shared model replay requires split proving, serial mode and host preactivation transport".into());
+        }
+        if std::env::var("CMFD_REPLAY_GPU_IPC").as_deref() == Ok("1")
+            && (split_devices.is_none() || !serial_gpu)
+        {
+            return Err(
+                "GPU witness handoff requires split proving with serial replay on its first GPU"
+                    .into(),
+            );
+        }
+        if split_devices.is_some()
+            && !matches!(
+                COMPILED_NETWORK_PROFILE.proof,
+                ProofProfile::ProductionV4Direct
+            )
+            && !(cfg!(feature = "compact-mainnet")
+                && COMPILED_NETWORK_PROFILE.network_id
+                    == cmfd_consensus::compact_mainnet_fork::COMPACT_MAINNET_NETWORK_ID)
+        {
+            return Err("split proving requires a compiled compact-proof network".into());
+        }
+        if let Some(devices) = &split_devices {
+            if replay_gpus.is_empty() {
+                return Err("split proving requires explicit replay GPUs".into());
+            }
+            if !serial_gpu && replay_gpus.iter().any(|gpu| devices.contains(gpu)) {
+                return Err("overlapping replay and proof GPUs require serial GPU mode".into());
+            }
+        }
+        let replay_matches_proof = pool_replay_matches_proof(
+            replay_gpus,
+            proof_gpu,
+            split_devices.as_ref().map(|devices| devices.as_slice()),
+            shared_model,
+        );
+        if serial_gpu && (replay_gpus.len() != 1 || !replay_matches_proof) {
+            return Err(
+                "serial GPU mode requires one replay GPU matching its proving role (second GPU for shared model, first otherwise)"
+                    .into(),
+            );
+        }
         let replay_worker =
             canonical_regular_file(replay_worker, "ProductionV4 pool replay worker")?;
+        // Block work checks use the replay workers only when they run the
+        // release's replay worker; shares use whichever worker is given.
+        let (work_check_pin, warning) = release_work_check_pin(&replay_worker)?;
+        if let Some(warning) = warning {
+            eprintln!("{warning}");
+        }
         let proof_worker = canonical_regular_file(proof_worker, "ProductionV4 pool proof worker")?;
         if !scratch_directory.is_absolute() {
             return Err("ProductionV4 pool scratch directory must be absolute".into());
@@ -2359,7 +3980,50 @@ fn configure_production_v4_pool_verifier(
             .fixed_record
             .parent()
             .ok_or("ProductionV4 fixed artifact record has no parent directory")?;
+        // One replay worker per listed GPU, each pinned with its own
+        // CUDA_VISIBLE_DEVICES; none listed keeps one worker on the pool's GPU.
+        let shared_socket = if shared_model {
+            let path = PathBuf::from(
+                std::env::var_os("CMFD_SHARED_REPLAY_SOCKET")
+                    .unwrap_or_else(|| scratch_directory.join("model.sock").into_os_string()),
+            );
+            if !path.is_absolute()
+                || path.parent() != Some(scratch_directory.as_path())
+                || path.as_os_str().len() > 103
+            {
+                return Err(
+                    "shared model socket must be a short absolute path inside pool scratch".into(),
+                );
+            }
+            Some(path.into_os_string())
+        } else {
+            None
+        };
+        let replay_command = |device: Option<String>| ProductionV4PoolWorkerCommand {
+            program: replay_worker.clone(),
+            arguments: vec!["--server".into(), artifacts.bank.as_os_str().to_owned()],
+            environment: device
+                .map(|device| ("CUDA_VISIBLE_DEVICES".into(), device.into()))
+                .into_iter()
+                .chain(
+                    shared_socket
+                        .clone()
+                        .map(|socket| ("CMFD_SHARED_REPLAY_SOCKET".into(), socket)),
+                )
+                .chain(
+                    split_devices
+                        .as_ref()
+                        .map(|_| ("CUDA_MODULE_LOADING".into(), "LAZY".into())),
+                )
+                .collect(),
+        };
+        let mut extra_replays = Vec::new();
         let (replay, proof, worker_scratch_directory) = match wsl_distribution {
+            Some(_) if !replay_gpus.is_empty() || proof_gpu.is_some() || proof_gpus.is_some() => {
+                return Err(
+                    "--production-v4-pool-replay-gpu and --production-v4-pool-proof-gpu need a native Linux pool, not WSL".into(),
+                );
+            }
             Some(distribution) => production_v4_wsl_pool_workers(
                 distribution,
                 &replay_worker,
@@ -2369,10 +4033,22 @@ fn configure_production_v4_pool_verifier(
                 &scratch_directory,
             )?,
             None => (
-                ProductionV4PoolWorkerCommand {
-                    program: replay_worker,
-                    arguments: vec!["--server".into(), artifacts.bank.as_os_str().to_owned()],
-                    environment: vec![],
+                match replay_gpus.split_first() {
+                    None => replay_command(None),
+                    Some((first, rest)) => {
+                        for gpu in rest {
+                            extra_replays.push(replay_command(Some(
+                                cmfd_node::production_v4_pool::production_v4_worker_cuda_visible_device(
+                                    Some(gpu),
+                                )?,
+                            )));
+                        }
+                        replay_command(Some(
+                            cmfd_node::production_v4_pool::production_v4_worker_cuda_visible_device(
+                                Some(first),
+                            )?,
+                        ))
+                    }
                 },
                 ProductionV4PoolWorkerCommand {
                     program: proof_worker,
@@ -2380,7 +4056,29 @@ fn configure_production_v4_pool_verifier(
                         artifacts.bank.as_os_str(),
                         fixed_artifact_directory.as_os_str(),
                     ),
-                    environment: vec![],
+                    environment: match (&split_devices, proof_gpu) {
+                        (Some(devices), _) => {
+                            split_pool_worker_environment(devices, shared_socket.clone())
+                        }
+                        (None, Some(gpu)) => {
+                            let device = cmfd_node::production_v4_pool::production_v4_worker_cuda_visible_device(Some(gpu))?;
+                            if !serial_gpu && replay_gpus.iter().any(|replay| replay == gpu) {
+                                tracing::warn!(
+                                    gpu = %device,
+                                    "the proof worker shares its GPU with a replay worker; a proof needs about 7 GiB of free VRAM beside the replay worker's working set, which does not fit on 16 GB cards"
+                                );
+                            }
+                            vec![("CUDA_VISIBLE_DEVICES".into(), device.into())]
+                        }
+                        (None, None) => {
+                            if !replay_gpus.is_empty() {
+                                tracing::warn!(
+                                    "no --production-v4-pool-proof-gpu: the proof worker runs on the pool process's default CUDA device, which may also host a replay worker"
+                                );
+                            }
+                            vec![]
+                        }
+                    },
                 },
                 scratch_directory
                     .to_str()
@@ -2388,14 +4086,94 @@ fn configure_production_v4_pool_verifier(
                     .to_owned(),
             ),
         };
-        let verifier = ProductionV4PersistentPoolVerifier::start(ProductionV4PoolVerifierConfig {
-            replay,
-            proof,
-            scratch_directory,
-            worker_scratch_directory,
-        })?;
-        config.production_v4_share_verifier = Some(Arc::new(verifier));
-        Ok(())
+        // Claim every selected physical card before starting any GPU worker.
+        // The lease uses the local miner lock namespace and lives with the verifier.
+        let dedicated_gpu_lease = if keep_replay_resident {
+            let mut devices = replay_gpus.to_vec();
+            if let Some(proof) = &split_devices {
+                devices.extend(proof.iter().cloned());
+            }
+            if let Some(proof) = proof_gpu {
+                devices.push(proof.to_owned());
+            }
+            let lease = cmfd_node::pool_gpu_lease::PoolGpuLease::acquire(&devices)?;
+            let processes = std::process::Command::new("nvidia-smi")
+                .args([
+                    "--query-compute-apps=gpu_uuid,pid,process_name",
+                    "--format=csv,noheader,nounits",
+                ])
+                .output()?;
+            if !processes.status.success() {
+                return Err("cannot inspect assigned GPU workloads".into());
+            }
+            cmfd_node::pool_gpu_lease::validate_idle_devices(
+                &devices,
+                std::str::from_utf8(&processes.stdout)?,
+            )?;
+            Some(lease)
+        } else {
+            None
+        };
+        let pinned = work_check_pin.is_some();
+        let mut verifier =
+            ProductionV4PersistentPoolVerifier::start(ProductionV4PoolVerifierConfig {
+                replay,
+                extra_replays,
+                proof,
+                scratch_directory,
+                worker_scratch_directory,
+                work_check_pin,
+            })?;
+        if serial_gpu {
+            verifier.enable_serial_gpu()?;
+        }
+        if let Some(lease) = dedicated_gpu_lease {
+            verifier.keep_serial_replay_resident(lease)?;
+            tracing::info!("pool keeps replay resident between shares on its dedicated GPUs");
+        }
+        let verifier = Arc::new(verifier);
+        config.production_v4_share_verifier = Some(Arc::clone(&verifier) as _);
+        // AriaPool: ARIA_POOL_CPU_SHARES="<shares at a time>x<threads>" moves the share checks to the CPU.
+        // The GPU is then only used for the full replay and the proof of a chain share.
+        if let Some((slots, threads)) = std::env::var("ARIA_POOL_CPU_SHARES")
+            .ok()
+            .as_deref()
+            .and_then(cmfd_node::production_v4_pool::AriaCpuShareVerifier::parse)
+        {
+            let mut cpu = cmfd_node::production_v4_pool::AriaCpuShareVerifier::new(
+                Arc::clone(&verifier),
+                slots,
+                threads,
+            );
+            // AriaPool: ARIA_POOL_CPU_PROVER=<absolute path of the CPU prover launcher> proves chain shares
+            // on the CPU. The GPU path stays as the fallback.
+            if let Some(program) = std::env::var_os("ARIA_POOL_CPU_PROVER") {
+                let scratch = std::env::var_os("ARIA_POOL_CPU_PROVER_SCRATCH")
+                    .unwrap_or_else(|| std::env::temp_dir().into_os_string());
+                let timeout = std::env::var("ARIA_POOL_CPU_PROVER_TIMEOUT_S")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(30);
+                let prover = cmfd_node::production_v4_pool::AriaCpuProver::start(
+                    program.into(),
+                    scratch.into(),
+                    std::time::Duration::from_secs(timeout),
+                )?;
+                cpu = cpu.with_cpu_prover(prover);
+                tracing::info!(
+                    timeout,
+                    "aria: chain shares are proved on the CPU, GPU kept as fallback"
+                );
+            }
+            let cpu = Arc::new(cpu);
+            cmfd_node::production_v4_pool::AriaCpuShareVerifier::register(&cpu);
+            config.production_v4_share_verifier = Some(cpu as _);
+            tracing::info!(slots, threads, "aria: pool shares are checked on the CPU");
+        }
+        // Serial mode reserves replay's GPU for its share/proof lease; ordinary
+        // block work checks keep the independent CPU path instead of reloading
+        // the model while a mining client owns the shared device.
+        Ok((pinned && !serial_gpu).then_some(verifier as _))
     }
     #[cfg(not(feature = "production-v4"))]
     {
@@ -2405,9 +4183,36 @@ fn configure_production_v4_pool_verifier(
             proof_worker,
             scratch_directory,
             artifacts,
+            keep_replay_resident,
         );
         Err("ProductionV4 pool support is not compiled into this binary".into())
     }
+}
+
+/// The pin block work checks use for `replay_worker`, or, when that file is
+/// not the release's replay worker, none and the warning that names both
+/// hashes.
+#[cfg(feature = "production-v4")]
+fn release_work_check_pin(
+    replay_worker: &Path,
+) -> Result<(Option<ReplayWorkerPin>, Option<String>), Box<dyn std::error::Error>> {
+    Ok(
+        match ReplayWorkerPin::release(replay_worker.to_path_buf())? {
+            Ok(pin) => (Some(pin), None),
+            Err(sha256) => (
+                None,
+                Some(format!(
+                    "warning: the replay worker {} (SHA-256 {}) is not the release build (SHA-256 \
+                     {}); shares use it, but block work checks run on the CPU engine only",
+                    replay_worker.display(),
+                    hex::encode(sha256),
+                    hex::encode(
+                        cmfd_node::production_v4_pool::production_v4_release_replay_worker_sha256()
+                    ),
+                )),
+            ),
+        },
+    )
 }
 
 #[cfg(feature = "production-v4")]
@@ -2559,6 +4364,13 @@ fn canonical_regular_file(
         return Err(format!("{component} path is not a regular file").into());
     }
     Ok(canonical)
+}
+
+fn parse_block_id_hex(value: &str) -> Result<[u8; 32], String> {
+    let mut block_id = [0_u8; 32];
+    hex::decode_to_slice(value, &mut block_id)
+        .map_err(|_| "a block id is exactly 64 hex characters".to_owned())?;
+    Ok(block_id)
 }
 
 fn parse_worker_sha256(value: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
@@ -2824,11 +4636,14 @@ fn effective_operational_peers(
         peers,
         allow_public_peers,
         no_default_seeds,
-        cfg!(any(
+        if cfg!(any(
             feature = "production-rc",
             feature = "production-mainnet"
-        ))
-        .then(|| COMPILED_NETWORK_PROFILE.bootstrap_peer()),
+        )) {
+            COMPILED_NETWORK_PROFILE.bootstrap_peers()
+        } else {
+            Vec::new()
+        },
     )
 }
 
@@ -2836,13 +4651,14 @@ fn effective_operational_peers_for_build(
     mut peers: Vec<SocketAddr>,
     mut allow_public_peers: bool,
     no_default_seeds: bool,
-    default_seed: Option<SocketAddr>,
+    default_seeds: Vec<SocketAddr>,
 ) -> Result<(Vec<SocketAddr>, bool), Box<dyn std::error::Error>> {
-    if peers.is_empty()
-        && !no_default_seeds
-        && let Some(seed) = default_seed
-    {
-        peers = SeedSet::new(vec![seed.to_string().parse()?])?.resolve(&SystemSeedResolver)?;
+    if peers.is_empty() && !no_default_seeds && !default_seeds.is_empty() {
+        let endpoints = default_seeds
+            .iter()
+            .map(|seed| seed.to_string().parse())
+            .collect::<Result<Vec<_>, _>>()?;
+        peers = SeedSet::new(endpoints)?.resolve(&SystemSeedResolver)?;
         allow_public_peers = true;
     }
     Ok((peers, allow_public_peers))
@@ -2866,7 +4682,9 @@ fn require_bounded_reference_mining(command: &str) -> Result<(), Box<dyn std::er
 
 fn require_pool_mining_profile() -> Result<(), Box<dyn std::error::Error>> {
     match COMPILED_NETWORK_PROFILE.proof {
-        ProofProfile::DevnetV2Reference | ProofProfile::ProductionV4 => Ok(()),
+        ProofProfile::DevnetV2Reference
+        | ProofProfile::ProductionV4
+        | ProofProfile::ProductionV4Direct => Ok(()),
         ProofProfile::ProductionV3 => Err(format!(
             "pool-serve is unavailable for {} ({}); no DevnetV2 fallback is permitted",
             COMPILED_NETWORK_PROFILE.short_name(),
@@ -2894,6 +4712,54 @@ fn pool_payouts_enabled(
     Ok(enable_testnet_payouts || enable_mainnet_payouts)
 }
 
+/// Builds the pool bonus policy from the `pool-serve` flags. A rate above
+/// zero needs a sponsor, a sponsor needs a rate, and a scan height needs a
+/// sponsor; the sponsor is a valid x-only key other than the pool's own
+/// block-reward destination and its wallet key, whose transfers never fund
+/// the reserve.
+fn pool_bonus_policy(
+    rate_bps: u16,
+    sponsor: Option<&str>,
+    scan_from_height: Option<u64>,
+    miner_destination: [u8; 32],
+    wallet_destination: [u8; 32],
+) -> Result<Option<PoolBonusPolicy>, Box<dyn std::error::Error>> {
+    if rate_bps > MAX_POOL_BONUS_RATE_BPS {
+        return Err(
+            format!("pool-bonus-rate-bps must be between 0 and {MAX_POOL_BONUS_RATE_BPS}").into(),
+        );
+    }
+    let sponsor = match (rate_bps, sponsor) {
+        (0, None) => {
+            if scan_from_height.is_some() {
+                return Err("pool-bonus-scan-from-height requires --pool-bonus-sponsor".into());
+            }
+            return Ok(None);
+        }
+        (0, Some(_)) => {
+            return Err("pool-bonus-sponsor requires --pool-bonus-rate-bps above zero".into());
+        }
+        (_, None) => {
+            return Err("pool-bonus-rate-bps above zero requires --pool-bonus-sponsor".into());
+        }
+        (_, Some(sponsor)) => parse_miner_destination(sponsor)
+            .map_err(|_| {
+                "pool-bonus-sponsor must be a checksummed address or a 64-hex-character x-only public key"
+            })?,
+    };
+    if sponsor == miner_destination {
+        return Err("pool-bonus-sponsor must differ from the pool block-reward destination".into());
+    }
+    if sponsor == wallet_destination {
+        return Err("pool-bonus-sponsor must differ from the pool wallet key".into());
+    }
+    Ok(Some(PoolBonusPolicy {
+        rate_bps,
+        sponsor,
+        scan_from_height,
+    }))
+}
+
 fn peer_warning(allow_public_peers: bool) -> String {
     if allow_public_peers {
         format!(
@@ -2902,7 +4768,7 @@ fn peer_warning(allow_public_peers: bool) -> String {
         )
     } else {
         format!(
-            "{} · {}",
+            "{} Ã‚Â· {}",
             COMPILED_NETWORK_PROFILE.name,
             COMPILED_NETWORK_PROFILE.network_notice()
         )
@@ -2912,6 +4778,31 @@ fn peer_warning(allow_public_peers: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "production-v4")]
+    #[test]
+    fn a_replay_worker_that_is_not_the_release_build_gets_no_work_check_pin() {
+        let path = std::env::temp_dir().join(format!(
+            "cmfd-node-replay-worker-pin-{}",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"abc").unwrap();
+        let (pin, warning) = release_work_check_pin(&path).unwrap();
+        assert!(pin.is_none());
+        let warning = warning.unwrap();
+        assert!(
+            warning.contains("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert!(warning.contains(&hex::encode(
+            cmfd_node::production_v4_pool::production_v4_release_replay_worker_sha256()
+        )));
+        assert!(warning.contains("CPU engine only"));
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            release_work_check_pin(&path).is_err(),
+            "a missing file is an error"
+        );
+    }
 
     #[cfg(feature = "production-v4")]
     fn distinct_frame(steward: &[u8], community: &[u8]) -> Vec<u8> {
@@ -3151,7 +5042,11 @@ mod tests {
             p2p_bind,
             pool_dashboard_bind,
             pool_operator_fee_bps,
+            pool_bonus_rate_bps,
+            pool_bonus_sponsor,
+            pool_bonus_scan_from_height,
             pool_pplns_window_shares,
+            prune_keep_blocks,
             ..
         } = cli.command
         else {
@@ -3159,9 +5054,149 @@ mod tests {
         };
         assert_eq!(bind, COMPILED_NETWORK_PROFILE.pool_address());
         assert_eq!(p2p_bind, COMPILED_NETWORK_PROFILE.p2p_address());
-        assert_eq!(pool_dashboard_bind, DEFAULT_POOL_DASHBOARD_ADDRESS);
+        assert_eq!(pool_dashboard_bind, None);
         assert_eq!(pool_operator_fee_bps, 300);
+        assert_eq!(pool_bonus_rate_bps, 0);
+        assert_eq!(pool_bonus_sponsor, None);
+        assert_eq!(pool_bonus_scan_from_height, None);
         assert_eq!(pool_pplns_window_shares, 0);
+        assert_eq!(prune_keep_blocks, None);
+
+        let cli = Cli::try_parse_from([
+            "cmfd-node",
+            "pool-serve",
+            "--certificate",
+            "certificate.der",
+            "--private-key",
+            "private-key.der",
+            "--prune-keep-blocks",
+            "720",
+        ])
+        .unwrap();
+        let Command::PoolServe {
+            prune_keep_blocks, ..
+        } = cli.command
+        else {
+            unreachable!()
+        };
+        assert_eq!(prune_keep_blocks, Some(720));
+    }
+
+    #[test]
+    fn resident_pool_replay_requires_serial_mode_at_the_cli_boundary() {
+        let arguments = [
+            "cmfd-node",
+            "pool-serve",
+            "--certificate",
+            "cert.der",
+            "--private-key",
+            "key.der",
+            "--production-v4-pool-keep-replay-resident",
+        ];
+        assert!(Cli::try_parse_from(arguments).is_err());
+        let mut allowed = arguments.to_vec();
+        allowed.push("--production-v4-pool-serial-gpu");
+        let parsed = Cli::try_parse_from(allowed).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::PoolServe {
+                production_v4_pool_keep_replay_resident: true,
+                production_v4_pool_serial_gpu: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn pool_bonus_flags_parse_and_require_a_matching_sponsor_and_rate() {
+        // The secp256k1 generator's x-coordinate: a valid x-only key that is
+        // not the dev wallet.
+        let sponsor =
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".to_string();
+        let miner = cmfd_node::default_miner_destination();
+        let cli = Cli::try_parse_from([
+            "cmfd-node",
+            "pool-serve",
+            "--certificate",
+            "certificate.der",
+            "--private-key",
+            "private-key.der",
+            "--pool-bonus-rate-bps",
+            "1000",
+            "--pool-bonus-sponsor",
+            &sponsor,
+            "--pool-bonus-scan-from-height",
+            "4200",
+        ])
+        .unwrap();
+        let Command::PoolServe {
+            pool_bonus_rate_bps,
+            pool_bonus_sponsor,
+            pool_bonus_scan_from_height,
+            ..
+        } = cli.command
+        else {
+            unreachable!()
+        };
+        assert_eq!(pool_bonus_rate_bps, 1000);
+        assert_eq!(pool_bonus_sponsor.as_deref(), Some(sponsor.as_str()));
+        assert_eq!(pool_bonus_scan_from_height, Some(4200));
+
+        // A pool mining to another key still funds payouts from its wallet;
+        // 2G's x-coordinate stands in for that wallet key.
+        let wallet = parse_miner_destination(
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        )
+        .unwrap();
+        assert_eq!(
+            pool_bonus_policy(0, None, None, miner, wallet).unwrap(),
+            None
+        );
+        let policy = pool_bonus_policy(1000, Some(&sponsor), Some(4200), miner, wallet)
+            .unwrap()
+            .unwrap();
+        assert_eq!(policy.rate_bps, 1000);
+        assert_eq!(hex::encode(policy.sponsor), sponsor);
+        assert_eq!(policy.scan_from_height, Some(4200));
+        assert_eq!(
+            pool_bonus_policy(MAX_POOL_BONUS_RATE_BPS, Some(&sponsor), None, miner, wallet)
+                .unwrap()
+                .map(|policy| policy.scan_from_height),
+            Some(None)
+        );
+        let error = pool_bonus_policy(1000, Some(&hex::encode(wallet)), None, miner, wallet)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("pool wallet key"), "{error}");
+        for (rate, sponsor, scan_from_height, message) in [
+            (1000, None, None, "requires --pool-bonus-sponsor"),
+            (
+                0,
+                Some(sponsor.as_str()),
+                None,
+                "requires --pool-bonus-rate-bps",
+            ),
+            (0, None, Some(4200), "requires --pool-bonus-sponsor"),
+            (
+                MAX_POOL_BONUS_RATE_BPS + 1,
+                Some(sponsor.as_str()),
+                None,
+                "between 0 and 10000",
+            ),
+            (1000, Some("abc"), None, "64-hex-character"),
+            (1000, Some(&"zz".repeat(32)), None, "64-hex-character"),
+            (
+                1000,
+                Some(&hex::encode(miner)),
+                None,
+                "block-reward destination",
+            ),
+        ] {
+            let error = pool_bonus_policy(rate, sponsor, scan_from_height, miner, wallet)
+                .err()
+                .unwrap_or_else(|| panic!("{rate} {sponsor:?} {scan_from_height:?} accepted"));
+            assert!(error.to_string().contains(message), "{error}");
+        }
     }
 
     #[test]
@@ -3176,6 +5211,29 @@ mod tests {
             ])
             .is_ok()
         );
+        let Ok(Cli {
+            command:
+                Command::PoolPayoutStatus {
+                    pool_minimum_payout_atoms,
+                    pool_bonus_rate_bps,
+                    ..
+                },
+            ..
+        }) = Cli::try_parse_from([
+            "cmfd-node",
+            "pool-payout-status",
+            "--pool-payout-fee-atoms",
+            "1",
+            "--pool-minimum-payout-atoms",
+            "250",
+            "--pool-bonus-rate-bps",
+            "1000",
+        ])
+        else {
+            unreachable!()
+        };
+        assert_eq!(pool_minimum_payout_atoms, 250);
+        assert_eq!(pool_bonus_rate_bps, 1000);
         let tip = "11".repeat(32);
         let arguments = [
             "cmfd-node",
@@ -3201,16 +5259,124 @@ mod tests {
     }
 
     #[test]
+    fn pool_dashboard_bind_cannot_be_silently_ignored() {
+        let base = [
+            "cmfd-node",
+            "pool-serve",
+            "--certificate",
+            "cert.der",
+            "--private-key",
+            "key.der",
+        ];
+        assert!(
+            Cli::try_parse_from(
+                base.into_iter()
+                    .chain(["--pool-dashboard-bind", "127.0.0.1:23446"])
+            )
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(
+                base.into_iter()
+                    .chain(["--pool-dashboard-assets", "dashboard"])
+            )
+            .is_err()
+        );
+        let cli = Cli::try_parse_from(base.into_iter().chain([
+            "--pool-dashboard-bind",
+            "127.0.0.1:23446",
+            "--pool-dashboard-assets",
+            "dashboard",
+            "--pool-public-url",
+            "cmfd+tls://127.0.0.1:23445?pin=00",
+        ]))
+        .unwrap();
+        assert!(
+            matches!(cli.command, Command::PoolServe { pool_dashboard_bind: Some(bind), .. }
+            if bind == "127.0.0.1:23446".parse::<SocketAddr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn pool_ledger_rebind_cli_requires_both_fingerprints_and_generation() {
+        let old = "11".repeat(32);
+        let new = "22".repeat(32);
+        let args = [
+            "cmfd-node",
+            "pool-ledger-rebind",
+            "--source-ledger",
+            "old/pool-ledger",
+            "--output-ledger",
+            "new/pool-ledger",
+            "--source-fingerprint",
+            &old,
+            "--target-fingerprint",
+            &new,
+        ];
+        assert!(Cli::try_parse_from(args).is_err());
+        assert!(
+            Cli::try_parse_from(args.into_iter().chain(["--expected-generation", "5"])).is_ok()
+        );
+    }
+
+    #[test]
+    fn compact_pool_shared_model_and_ram_flags_work_in_direct_launches() {
+        let base = [
+            "cmfd-node",
+            "pool-serve",
+            "--certificate",
+            "cert.der",
+            "--private-key",
+            "key.der",
+            "--production-v4-pool-replay-gpu",
+            "1",
+            "--production-v4-pool-proof-gpus",
+            "0,1",
+            "--production-v4-pool-serial-gpu",
+            "--shared-model",
+            "--ram-witness-dir",
+            "/run/pool-witness",
+        ];
+        let cli = Cli::try_parse_from(base).unwrap();
+        assert!(
+            matches!(cli.command, Command::PoolServe { shared_model: true, ram_witness_dir: Some(path), .. }
+            if path == Path::new("/run/pool-witness"))
+        );
+        assert!(
+            Cli::try_parse_from(
+                base.into_iter()
+                    .chain(["--production-v4-pool-scratch", "/other"])
+            )
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(
+                base.into_iter()
+                    .filter(|value| *value != "--production-v4-pool-serial-gpu")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pool_ledger_rebind_requires_the_binarys_actual_fingerprint() {
+        let info = br#"{"consensus":{"consensus_fingerprint":"1111111111111111111111111111111111111111111111111111111111111111"}}"#;
+        assert!(verify_rebind_target_fingerprint(info, [0x11; 32]).is_ok());
+        assert!(verify_rebind_target_fingerprint(info, [0x22; 32]).is_err());
+    }
+
+    #[test]
     fn production_rc_seed_defaults_are_explicit_replaceable_and_disableable() {
-        let seed = Some(cmfd_node::seed_peers::PRODUCTION_RC_SEED);
+        let seed = vec![cmfd_node::seed_peers::PRODUCTION_RC_SEED];
         let (defaults, public) =
-            effective_operational_peers_for_build(Vec::new(), false, false, seed).unwrap();
+            effective_operational_peers_for_build(Vec::new(), false, false, seed.clone()).unwrap();
         assert_eq!(defaults, vec![cmfd_node::seed_peers::PRODUCTION_RC_SEED]);
         assert!(public);
 
         let explicit = vec!["10.1.2.3:19444".parse().unwrap()];
         assert_eq!(
-            effective_operational_peers_for_build(explicit.clone(), false, false, seed).unwrap(),
+            effective_operational_peers_for_build(explicit.clone(), false, false, seed.clone())
+                .unwrap(),
             (explicit, false)
         );
         assert_eq!(
@@ -3218,21 +5384,31 @@ mod tests {
             (Vec::new(), false)
         );
         assert_eq!(
-            effective_operational_peers_for_build(Vec::new(), false, false, None).unwrap(),
+            effective_operational_peers_for_build(Vec::new(), false, false, Vec::new()).unwrap(),
             (Vec::new(), false)
         );
     }
 
     #[test]
-    fn mainnet_seed_selection_keeps_the_mainnet_port() {
-        let seed = "173.249.35.251:29444".parse().unwrap();
+    fn mainnet_seed_selection_keeps_the_mainnet_port_and_dials_the_relay_too() {
+        let seed: SocketAddr = "173.249.35.251:29444".parse().unwrap();
+        let relay: SocketAddr = "209.145.48.36:29444".parse().unwrap();
         let (peers, public) =
-            effective_operational_peers_for_build(Vec::new(), false, false, Some(seed)).unwrap();
-        assert_eq!(peers, vec![seed]);
+            effective_operational_peers_for_build(Vec::new(), false, false, vec![seed, relay])
+                .unwrap();
+        assert_eq!(peers, vec![seed, relay]);
         assert!(public);
         assert_eq!(
-            effective_operational_peers_for_build(Vec::new(), false, true, Some(seed)).unwrap(),
+            effective_operational_peers_for_build(Vec::new(), false, true, vec![seed, relay])
+                .unwrap(),
             (Vec::new(), false)
+        );
+        // An explicit --peer list replaces every compiled default, relay included.
+        let explicit = vec!["203.0.113.5:29444".parse().unwrap()];
+        assert_eq!(
+            effective_operational_peers_for_build(explicit.clone(), true, false, vec![seed, relay])
+                .unwrap(),
+            (explicit, true)
         );
     }
 
@@ -3473,6 +5649,57 @@ mod tests {
                 && passphrase_file == Path::new("C:/custody-secrets/rcnet-wallet.passphrase")
         ));
         assert!(Cli::try_parse_from(["cmfd-node", "rcnet-wallet-restore"]).is_err());
+    }
+
+    #[test]
+    fn work_checkpoint_export_requires_height_and_output() {
+        let cli = Cli::try_parse_from([
+            "cmfd-node",
+            "work-checkpoint",
+            "export",
+            "--height",
+            "12",
+            "--out",
+            "checkpoint.ids",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::WorkCheckpoint {
+                action: WorkCheckpointCommand::Export {
+                    height: 12,
+                    ref out,
+                    allow_shallow: false,
+                },
+            } if out == &PathBuf::from("checkpoint.ids")
+        ));
+        let cli = Cli::try_parse_from([
+            "cmfd-node",
+            "work-checkpoint",
+            "export",
+            "--height",
+            "12",
+            "--out",
+            "checkpoint.ids",
+            "--allow-shallow",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::WorkCheckpoint {
+                action: WorkCheckpointCommand::Export {
+                    allow_shallow: true,
+                    ..
+                },
+            }
+        ));
+        for args in [
+            &["cmfd-node", "work-checkpoint", "export", "--height", "12"][..],
+            &["cmfd-node", "work-checkpoint", "export", "--out", "x.ids"][..],
+            &["cmfd-node", "work-checkpoint"][..],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
     }
 
     #[test]
@@ -3814,6 +6041,251 @@ mod tests {
                 if quarantine_output == Path::new("blocks.tail.quarantine")
         ));
         assert!(Cli::try_parse_from(["cmfd-node", "storage-repair-tail"]).is_err());
+
+        let quarantine = Cli::try_parse_from([
+            "cmfd-node",
+            "storage-quarantine-block",
+            "--quarantine-output",
+            "blocks.quarantine",
+        ])
+        .unwrap();
+        assert!(matches!(
+            quarantine.command,
+            Command::StorageQuarantineBlock { quarantine_output, block_id: None }
+                if quarantine_output == Path::new("blocks.quarantine")
+        ));
+        let id = "ab".repeat(32);
+        let quarantine = Cli::try_parse_from([
+            "cmfd-node",
+            "storage-quarantine-block",
+            "--quarantine-output",
+            "blocks.quarantine",
+            "--block-id",
+            &id,
+        ])
+        .unwrap();
+        assert!(matches!(
+            quarantine.command,
+            Command::StorageQuarantineBlock { block_id: Some(id), .. } if id == [0xab; 32]
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "cmfd-node",
+                "storage-quarantine-block",
+                "--quarantine-output",
+                "blocks.quarantine",
+                "--block-id",
+                "abcd",
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["cmfd-node", "storage-quarantine-block"]).is_err());
+
+        let reconsider = Cli::try_parse_from(["cmfd-node", "work-reconsider", &id]).unwrap();
+        assert!(matches!(
+            reconsider.command,
+            Command::WorkReconsider { block_id } if block_id == [0xab; 32]
+        ));
+        assert!(Cli::try_parse_from(["cmfd-node", "work-reconsider"]).is_err());
+        assert!(Cli::try_parse_from(["cmfd-node", "work-reconsider", "abcd"]).is_err());
+    }
+
+    #[test]
+    fn run_checks_stored_blocks_in_the_background_and_a_pool_before_it_starts() {
+        let mode = |arguments: &[&str]| {
+            startup_backlog_mode(&Cli::try_parse_from(arguments).unwrap().command)
+        };
+        assert_eq!(mode(&["cmfd-node", "run"]), StartupBacklogMode::Background);
+        assert_eq!(
+            mode(&[
+                "cmfd-node",
+                "pool-serve",
+                "--certificate",
+                "certificate.der",
+                "--private-key",
+                "private-key.der",
+            ]),
+            StartupBacklogMode::Exclusive
+        );
+    }
+
+    #[test]
+    fn run_engine_threads_give_way_and_a_pool_keeps_normal_priority() {
+        use cmfd_node::honest_work::WorkThreadPriority;
+
+        let priority = |arguments: &[&str]| {
+            work_thread_priority(&Cli::try_parse_from(arguments).unwrap().command)
+        };
+        assert_eq!(
+            priority(&["cmfd-node", "run"]),
+            WorkThreadPriority::BelowNormal
+        );
+        assert_eq!(
+            priority(&[
+                "cmfd-node",
+                "pool-serve",
+                "--certificate",
+                "certificate.der",
+                "--private-key",
+                "private-key.der",
+            ]),
+            WorkThreadPriority::Normal
+        );
+    }
+
+    #[test]
+    fn pool_serve_work_engine_defaults_to_auto_and_accepts_cpu() {
+        let engine = |extra: &[&str]| {
+            let mut arguments = vec![
+                "cmfd-node",
+                "pool-serve",
+                "--certificate",
+                "certificate.der",
+                "--private-key",
+                "private-key.der",
+            ];
+            arguments.extend_from_slice(extra);
+            match Cli::try_parse_from(arguments).map(|cli| cli.command) {
+                Ok(Command::PoolServe { work_engine, .. }) => Ok(work_engine),
+                Ok(_) => unreachable!(),
+                Err(error) => Err(error),
+            }
+        };
+        assert_eq!(engine(&[]).unwrap(), PoolWorkEngine::Auto);
+        assert_eq!(
+            engine(&["--work-engine", "cpu"]).unwrap(),
+            PoolWorkEngine::Cpu
+        );
+        assert!(engine(&["--work-engine", "gpu"]).is_err());
+    }
+
+    #[test]
+    fn run_holds_the_work_bank_resident_when_it_fits_and_pool_serve_streams_it() {
+        let bank = |command: &str, extra: &[&str]| {
+            let mut arguments = vec!["cmfd-node", command];
+            if command == "pool-serve" {
+                arguments.extend([
+                    "--certificate",
+                    "certificate.der",
+                    "--private-key",
+                    "private-key.der",
+                ]);
+            }
+            arguments.extend_from_slice(extra);
+            match Cli::try_parse_from(arguments).map(|cli| cli.command) {
+                Ok(Command::Run { work_bank, .. } | Command::PoolServe { work_bank, .. }) => {
+                    Ok(work_bank)
+                }
+                Ok(_) => unreachable!(),
+                Err(error) => Err(error),
+            }
+        };
+        assert_eq!(bank("run", &[]).unwrap(), WorkBank::Auto);
+        assert_eq!(bank("pool-serve", &[]).unwrap(), WorkBank::Streamed);
+        for command in ["run", "pool-serve"] {
+            for (name, expected) in [
+                ("auto", WorkBank::Auto),
+                ("resident", WorkBank::Resident),
+                ("streamed", WorkBank::Streamed),
+            ] {
+                assert_eq!(bank(command, &["--work-bank", name]).unwrap(), expected);
+            }
+            assert!(bank(command, &["--work-bank", "cached"]).is_err());
+        }
+    }
+
+    #[test]
+    fn a_halt_while_running_is_reported_once_the_startup_check_ended_unhalted() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let watch = work_halt_watch(Some(Arc::clone(&flag)), false);
+        assert!(!watch());
+        flag.store(true, Ordering::Release);
+        assert!(watch(), "a halt after the startup check stops the services");
+        // A node that started halted keeps running for its status.
+        assert!(!work_halt_watch(Some(Arc::clone(&flag)), true)());
+        // No work rule, no halt.
+        assert!(!work_halt_watch(None, false)());
+    }
+
+    #[test]
+    fn a_service_refused_while_halted_exits_with_its_own_status() {
+        let refusal = work_halt_refusal("pool", "block admission is halted: ...");
+        let message = refusal.to_string();
+        assert!(message.contains("does not start its pool"), "{message}");
+        assert!(
+            message.ends_with("block admission is halted: ..."),
+            "{message}"
+        );
+        let error: Box<dyn std::error::Error> = Box::new(refusal);
+        assert_eq!(exit_status_for(error.as_ref()), Some(WORK_HALT_EXIT_STATUS));
+        // Other failures keep the default status, which a service manager
+        // restarts on.
+        let other: Box<dyn std::error::Error> = "work rule halted while running".into();
+        assert_eq!(exit_status_for(other.as_ref()), None);
+        assert_ne!(WORK_HALT_EXIT_STATUS, 1);
+        assert_ne!(WORK_HALT_EXIT_STATUS, 2, "clap's usage errors exit with 2");
+
+        // A start that a restart cannot change has a status of its own.
+        let lasting: [Box<dyn std::error::Error>; 5] = [
+            Box::new(StartupRefusal("conflict; quarantine the block".to_owned())),
+            Box::new(cmfd_node::NodeError::WorkCheckpointConflict {
+                block_id: [1; 32],
+                height: 5,
+                checkpoint_height: 9,
+            }),
+            Box::new(cmfd_node::NodeError::WorkRuleResyncRequired([2; 32])),
+            Box::new(cmfd_node::NodeError::ProductionV4ArtifactIdentityMismatch(
+                "model bank",
+            )),
+            Box::new(cmfd_node::NodeError::Io {
+                operation: "open the work-status store",
+                path: PathBuf::from("work-status.v1"),
+                source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            }),
+        ];
+        for error in &lasting {
+            assert_eq!(
+                exit_status_for(error.as_ref()),
+                Some(STARTUP_REFUSAL_EXIT_STATUS),
+                "{error}"
+            );
+        }
+        // A failure that may pass keeps the default status, so the service
+        // manager restarts the node.
+        let passing: [Box<dyn std::error::Error>; 3] = [
+            Box::new(cmfd_node::NodeError::Io {
+                operation: "read the model bank for the work engine",
+                path: PathBuf::from("MODEL-V2.bank"),
+                source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            }),
+            Box::new(cmfd_node::NodeError::Io {
+                operation: "open the work-status store",
+                path: PathBuf::from("work-status.v1"),
+                source: std::io::Error::from(std::io::ErrorKind::StorageFull),
+            }),
+            Box::new(cmfd_node::NodeError::Io {
+                operation: "open the work-status store",
+                path: PathBuf::from("work-status.v1"),
+                source: std::io::Error::other("read failed"),
+            }),
+        ];
+        for error in &passing {
+            assert_eq!(exit_status_for(error.as_ref()), None, "{error}");
+        }
+        for status in [1, 2, WORK_HALT_EXIT_STATUS] {
+            assert_ne!(STARTUP_REFUSAL_EXIT_STATUS, status);
+        }
+
+        // The instructions name both ways out for the halted block.
+        let block = "ab".repeat(32);
+        let instructions = work_halt_instructions(Some([0xab; 32]));
+        assert!(instructions.contains(&format!("storage-quarantine-block --block-id {block} ")));
+        assert!(instructions.contains(&format!("work-reconsider {block}`")));
+        assert!(work_halt_instructions(None).contains("work-reconsider <block id>`"));
+        // Reconsider only has the block checked again; a block this node's
+        // engines keep refusing needs a release that moves the checkpoint.
+        assert!(instructions.contains("only makes the next start check the block again"));
+        assert!(instructions.contains("a release that moves the checkpoint past the block"));
     }
 
     #[test]
@@ -3914,6 +6386,67 @@ mod tests {
         .wait_for_service_exit(|| Some("RPC"))
         .unwrap();
         assert_eq!(reason, Some("RPC"));
+    }
+
+    #[test]
+    fn a_pool_waiting_for_its_validated_tip_does_not_start_after_a_service_exit_or_a_halt() {
+        let wait = |progress: &dyn Fn() -> ValidatedTipProgress,
+                    exited: &dyn Fn() -> Option<&'static str>| {
+            let (_sender, receiver) = sync_channel(1);
+            wait_for_validated_tip_with(
+                &ShutdownSignal {
+                    receiver,
+                    request_file: None,
+                },
+                || Ok(progress()),
+                exited,
+                Duration::from_secs(60),
+            )
+            .unwrap()
+        };
+        let lagging = || ValidatedTipProgress::Lagging(3, 9, "ready");
+        // The first poll finds the node lagging; later ones find `then`.
+        let after_first = |then: ValidatedTipProgress| {
+            let polls = std::cell::Cell::new(0);
+            move || {
+                polls.set(polls.get() + 1);
+                if polls.get() > 1 { then } else { lagging() }
+            }
+        };
+        assert_eq!(
+            wait(&after_first(ValidatedTipProgress::Validated), &|| None),
+            ValidatedTipWait::Validated
+        );
+        assert_eq!(
+            wait(&after_first(ValidatedTipProgress::Halted), &|| None),
+            ValidatedTipWait::Stopped(WORK_HALT_SERVICE)
+        );
+        let exits = std::cell::Cell::new(0);
+        let exited = || {
+            exits.set(exits.get() + 1);
+            (exits.get() > 1).then_some("inbound P2P")
+        };
+        assert_eq!(
+            wait(&lagging, &exited),
+            ValidatedTipWait::Stopped("inbound P2P")
+        );
+    }
+
+    #[test]
+    fn a_shutdown_ends_the_validated_tip_wait() {
+        let (sender, receiver) = sync_channel(1);
+        sender.send(()).unwrap();
+        let waited = wait_for_validated_tip_with(
+            &ShutdownSignal {
+                receiver,
+                request_file: None,
+            },
+            || Ok(ValidatedTipProgress::Lagging(3, 9, "ready")),
+            || None,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert_eq!(waited, ValidatedTipWait::Shutdown);
     }
 
     #[test]

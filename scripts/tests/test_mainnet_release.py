@@ -38,13 +38,16 @@ class MainnetReleaseTests(unittest.TestCase):
             target = self.repo / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes((real_repo / relative).read_bytes().replace(b"\r\n", b"\n"))
+            if relative.endswith("/h-manifest.conf"):
+                target.write_bytes(b"\n".join(b"CUSTOM_VERSION=1.0.20" if line.startswith(b"CUSTOM_VERSION=") else line
+                                             for line in target.read_bytes().split(b"\n")))
         for relative in (*package.integrity.SOURCE_LOCK_FILES, "scripts/release_integrity.py"):
             if relative == "apps/pool-dashboard/package-lock.json":
                 continue
             target = self.repo / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes((real_repo / relative).read_bytes().replace(b"\r\n", b"\n"))
-        dashboard_package = {"name": "fixture-pool-dashboard", "version": "1.0.0"}
+        dashboard_package = {"name": "fixture-pool-dashboard", "version": "1.0.20"}
         dashboard_lock = {**dashboard_package, "lockfileVersion": 3,
                           "packages": {"": dashboard_package}}
         for name, blob in {
@@ -58,12 +61,12 @@ class MainnetReleaseTests(unittest.TestCase):
             target.write_bytes(blob)
         self.inventory = self.repo / "packaging/releases/mainnet.inventory"
         self.inventory.parent.mkdir(parents=True, exist_ok=True)
-        inventory_names = release.BASE_EVIDENCE | set(release.archive_names("1.0.0").values()) | {release.REPRODUCTION, release.REPRODUCTION_SIGNATURE}
+        inventory_names = release.supplemental_names("1.0.20") | release.BASE_EVIDENCE | set(release.archive_names("1.0.20").values()) | {release.REPRODUCTION, release.REPRODUCTION_SIGNATURE}
         self.inventory.write_bytes(("\n".join(sorted(inventory_names)) + "\n").encode())
         for relative in ("crates/cmfd-node/Cargo.toml", "crates/cmfd-miner/Cargo.toml", "apps/wallet/src-tauri/Cargo.toml"):
             target = self.repo / relative
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(b'[package]\nversion="1.0.0"\n')
+            target.write_bytes(b'[package]\nversion="1.0.20"\n')
         self.git("add", ".")
         self.git("-c", "user.name=Release Test", "-c", "user.email=fixture@example.invalid", "commit", "--no-gpg-sign", "-qm", "Synthetic reviewed release tree")
         self.review_commit = self.git("rev-parse", "HEAD")
@@ -134,6 +137,8 @@ class MainnetReleaseTests(unittest.TestCase):
                 evidence[name] = self.material[key]
         for name, path in evidence.items():
             shutil.copyfile(path, self.first / name)
+        for name in release.supplemental_names("1.0.20"):
+            (self.first / name).write_bytes(b"synthetic supplemental asset: " + name.encode())
         shutil.copytree(self.first, self.second)
 
     def git(self, *arguments):
@@ -141,7 +146,7 @@ class MainnetReleaseTests(unittest.TestCase):
         return subprocess.run(["git", "-C", str(self.repo), *arguments], env=env, check=True, capture_output=True).stdout.decode().strip()
 
     def common(self):
-        return dict(repo=self.repo, commit=self.commit, version="1.0.0", verifier=self.plan_fixture.verifier,
+        return dict(repo=self.repo, commit=self.commit, version="1.0.20", verifier=self.plan_fixture.verifier,
                     expected_verifier_sha256=self.plan_fixture.trust["ssh_keygen_sha256"])
 
     def prepare(self, output=None):
@@ -167,9 +172,76 @@ class MainnetReleaseTests(unittest.TestCase):
         self.assertEqual(checked["statement"]["review_evidence"][release.DASHBOARD_BUILD_EVIDENCE],
                          package.file_identity(self.first / release.DASHBOARD_BUILD_EVIDENCE))
         # The ordinary finalizer/verification entry point must not skip mainnet.
-        package.integrity.validate_production_rc_artifacts(version="1.0.0", commit=self.commit,
+        package.integrity.validate_production_rc_artifacts(version="1.0.20", commit=self.commit,
             stage_files=files, repo=self.repo, activation_ssh_keygen=self.plan_fixture.verifier,
             activation_ssh_keygen_sha256=self.plan_fixture.trust["ssh_keygen_sha256"])
+
+    def test_supplemental_assets_are_required_and_unknown_files_are_rejected(self):
+        for name in release.supplemental_names("1.0.20"):
+            path = self.first / name
+            original = path.read_bytes()
+            path.unlink()
+            with self.assertRaisesRegex(package.Error, "inventory"):
+                self.prepare()
+            path.write_bytes(original)
+        (self.first / "unlisted-download.zip").write_bytes(b"unexpected")
+        with self.assertRaisesRegex(package.Error, "inventory"):
+            self.prepare()
+
+    def test_supplemental_assets_are_bound_to_the_owner_statement(self):
+        self.prepare()
+        self.sign_reproduction()
+        checked = release.validate_release(**self.common(), files=package.integrity._stage_files(self.first))
+        statement = checked["statement"]
+        self.assertEqual(statement["schema"], "CMFD_MAINNET_OWNER_INTERNAL_REBUILD_V2")
+        self.assertEqual(statement["supplemental_assets"], {
+            name: package.file_identity(self.first / name) for name in release.supplemental_names("1.0.20")})
+        name = sorted(release.supplemental_names("1.0.20"))[0]
+        (self.first / name).write_bytes(b"changed after signing")
+        with self.assertRaisesRegex(package.Error, "exact staged release"):
+            release.validate_release(**self.common(), files=package.integrity._stage_files(self.first))
+
+    def test_empty_or_different_supplemental_assets_are_rejected(self):
+        name = sorted(release.supplemental_names("1.0.20"))[0]
+        path = self.second / name
+        path.write_bytes(b"")
+        with self.assertRaisesRegex(package.Error, "must not be empty"):
+            self.prepare()
+        path.write_bytes(b"different supplemental bytes")
+        with self.assertRaisesRegex(package.Error, "identities differ"):
+            self.prepare()
+
+    def test_shared_supplemental_file_is_rejected(self):
+        name = sorted(release.supplemental_names("1.0.20"))[0]
+        (self.second / name).unlink()
+        os.link(self.first / name, self.second / name)
+        with self.assertRaisesRegex(package.Error, "same archive or supplemental"):
+            self.prepare()
+
+    def test_late_supplemental_change_is_rejected(self):
+        self.prepare()
+        self.sign_reproduction()
+        original = release.verify_reproduction_signature
+        path = self.first / sorted(release.supplemental_names("1.0.20"))[0]
+        def verify_then_change(**kwargs):
+            original(**kwargs)
+            path.write_bytes(b"changed after signature check")
+        with mock.patch.object(release, "verify_reproduction_signature", side_effect=verify_then_change):
+            with self.assertRaisesRegex(package.Error, "changed during signature"):
+                release.validate_release(**self.common(), files=package.integrity._stage_files(self.first))
+
+    def test_previous_release_keeps_original_inventory_and_statement(self):
+        with mock.patch.object(release, "supplemental_names", return_value=set()):
+            for stage in (self.first, self.second):
+                for name in ("common-foundry-amd-hip-v1.0.20-linux-x86_64.tar.gz", "Start-CMFD-AMD-Miner-WSL.cmd"):
+                    (stage / name).unlink()
+            self.prepare()
+            self.sign_reproduction()
+            checked = release.validate_release(**self.common(), files=package.integrity._stage_files(self.first))
+            self.assertEqual(checked["statement"]["schema"], release.REPRODUCTION_SCHEMA)
+            self.assertEqual(checked["statement"]["statement"], release.REPRODUCTION_STATEMENT)
+            self.assertNotIn("supplemental_assets", checked["statement"])
+        self.assertEqual(release.supplemental_names("1.0.15"), set())
 
     def test_unsigned_reproduction_is_not_release_authorization(self):
         self.prepare()
@@ -233,12 +305,15 @@ class MainnetReleaseTests(unittest.TestCase):
         self.sign_reproduction()
         script = Path(__file__).resolve().parents[1] / "release_integrity.py"
         command = [sys.executable, str(script), "finalize", "--repo", str(self.repo), "--expected-commit", self.commit,
-                   "--version", "1.0.0", "--stage", str(self.first), "--inventory", str(self.inventory),
+                   "--version", "1.0.20", "--stage", str(self.first), "--inventory", str(self.inventory),
                    "--activation-ssh-keygen", str(self.plan_fixture.verifier),
                    "--activation-ssh-keygen-sha256", self.plan_fixture.trust["ssh_keygen_sha256"]]
         result = subprocess.run(command, capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         self.assertTrue((self.first / package.integrity.CHECKSUM_NAME).is_file())
+        sums = (self.first / package.integrity.CHECKSUM_NAME).read_text()
+        for name in release.supplemental_names("1.0.20"):
+            self.assertIn(package.file_identity(self.first / name)["sha256"] + "  " + name, sums)
         self.assertTrue((self.first / package.integrity.SOURCE_SBOM_NAME).is_file())
         self.assertFalse((self.first / package.integrity.CHECKSUM_SIGNATURE_NAME).exists())
         command[2] = "verify"
@@ -247,21 +322,21 @@ class MainnetReleaseTests(unittest.TestCase):
 
     def test_generic_non_rc_version_cannot_bypass_mainnet_checks(self):
         with self.assertRaisesRegex(package.Error, "mainnet finalization"):
-            package.integrity.validate_production_rc_artifacts(version="1.0.0", commit=self.commit,
+            package.integrity.validate_production_rc_artifacts(version="1.0.20", commit=self.commit,
                 stage_files=package.integrity._stage_files(self.first), repo=self.repo)
 
     def test_same_stage_or_same_archive_is_not_independent_reproduction(self):
         with self.assertRaisesRegex(package.Error, "different directories"):
             release.prepare_reproduction(**self.common(), producer_stage=self.first, reproducer_stage=self.first,
                                          output=self.root / "statement.json")
-        name = next(iter(release.archive_names("1.0.0").values()))
+        name = next(iter(release.archive_names("1.0.20").values()))
         (self.second / name).unlink()
         os.link(self.first / name, self.second / name)
         with self.assertRaisesRegex(package.Error, "same archive"):
             self.prepare()
 
     def test_two_valid_but_different_package_sets_are_rejected(self):
-        name = release.archive_names("1.0.0")["windows-x86_64", "miner"]
+        name = release.archive_names("1.0.20")["windows-x86_64", "miner"]
         archive = self.second / name
         with zipfile.ZipFile(archive) as handle:
             rows = [(row, handle.read(row)) for row in handle.infolist()]
@@ -284,7 +359,7 @@ class MainnetReleaseTests(unittest.TestCase):
         self.prepare()
         self.sign_reproduction()
         original = release.verify_reproduction_signature
-        archive = self.first / next(iter(release.archive_names("1.0.0").values()))
+        archive = self.first / next(iter(release.archive_names("1.0.20").values()))
         def verify_then_change(**kwargs):
             original(**kwargs)
             archive.write_bytes(archive.read_bytes() + b"changed after signature check")

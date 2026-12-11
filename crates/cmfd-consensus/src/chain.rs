@@ -201,22 +201,51 @@ impl SuccessorHeaderPreflight {
     pub fn encode_local_snapshot(
         self,
     ) -> Result<[u8; Self::LOCAL_SNAPSHOT_BYTES], ChainStateSnapshotError> {
+        Ok(self.encode_local_snapshot_with_fingerprint(self.params.fingerprint()?))
+    }
+
+    /// The bytes of [`encode_local_snapshot`](Self::encode_local_snapshot),
+    /// for encoding many headers at once. A fingerprint depends only on the
+    /// network parameters, so each distinct set is fingerprinted once and
+    /// kept in `fingerprints` for the headers that follow.
+    pub fn encode_local_snapshot_reusing(
+        self,
+        fingerprints: &mut Vec<(NetworkParams, [u8; 32])>,
+    ) -> Result<[u8; Self::LOCAL_SNAPSHOT_BYTES], ChainStateSnapshotError> {
+        let fingerprint = match fingerprints
+            .iter()
+            .find(|(params, _)| *params == self.params)
+        {
+            Some((_, fingerprint)) => *fingerprint,
+            None => {
+                let fingerprint = self.params.fingerprint()?;
+                fingerprints.push((self.params, fingerprint));
+                fingerprint
+            }
+        };
+        Ok(self.encode_local_snapshot_with_fingerprint(fingerprint))
+    }
+
+    fn encode_local_snapshot_with_fingerprint(
+        self,
+        fingerprint: [u8; 32],
+    ) -> [u8; Self::LOCAL_SNAPSHOT_BYTES] {
         let mut bytes = [0_u8; Self::LOCAL_SNAPSHOT_BYTES];
-        bytes[..32].copy_from_slice(&self.params.fingerprint()?);
+        bytes[..32].copy_from_slice(&fingerprint);
         bytes[32..64].copy_from_slice(&self.tip);
         bytes[64..72].copy_from_slice(&self.next_height.to_le_bytes());
         bytes[72..80].copy_from_slice(&self.median_time_past.to_le_bytes());
         bytes[80..112].copy_from_slice(&self.expected_target);
-        Ok(bytes)
+        bytes
     }
 
     pub fn decode_local_snapshot(
         bytes: &[u8; Self::LOCAL_SNAPSHOT_BYTES],
         params: NetworkParams,
     ) -> Result<Self, ChainStateSnapshotError> {
-        if bytes[..32] != params.fingerprint()? {
-            return Err(ChainStateSnapshotError::WrongNetwork);
-        }
+        let stored_fingerprint: [u8; 32] = bytes[..32]
+            .try_into()
+            .map_err(|_| ChainStateSnapshotError::Truncated)?;
         let tip: [u8; 32] = bytes[32..64]
             .try_into()
             .map_err(|_| ChainStateSnapshotError::Truncated)?;
@@ -225,6 +254,9 @@ impl SuccessorHeaderPreflight {
                 .try_into()
                 .map_err(|_| ChainStateSnapshotError::Truncated)?,
         );
+        if !params.accepts_history_fingerprint(stored_fingerprint, next_height.saturating_sub(1))? {
+            return Err(ChainStateSnapshotError::WrongNetwork);
+        }
         let median_time_past = u64::from_le_bytes(
             bytes[72..80]
                 .try_into()
@@ -760,7 +792,7 @@ impl<'a> UtxoOverlay<'a> {
                 return Err(ChainError::WrongOwner);
             }
             let key =
-                VerifyingKey::from_bytes(public_key).map_err(|_| ChainError::MalformedSignature)?;
+                VerifyingKey::from_slice(public_key).map_err(|_| ChainError::MalformedSignature)?;
             let signature = Signature::try_from(signature.as_slice())
                 .map_err(|_| ChainError::MalformedSignature)?;
             key.verify(&digest, &signature)
@@ -1272,11 +1304,18 @@ impl Block {
     }
 
     pub fn coinbase_outpoint_id(&self) -> [u8; 32] {
-        let mut hasher = Hasher::new_derive_key(COINBASE_OUTPOINT_DOMAIN);
-        hasher.update(&self.challenge.network_id);
-        hasher.update(&self.block_id());
-        *hasher.finalize().as_bytes()
+        coinbase_outpoint_id(self.challenge.network_id, self.block_id())
     }
+}
+
+/// Coinbase outpoint identifier of the block with this network and identity.
+/// It depends only on the block identity, so indexes can derive it without
+/// reading the block body.
+pub fn coinbase_outpoint_id(network_id: [u8; 32], block_id: [u8; 32]) -> [u8; 32] {
+    let mut hasher = Hasher::new_derive_key(COINBASE_OUTPOINT_DOMAIN);
+    hasher.update(&network_id);
+    hasher.update(&block_id);
+    *hasher.finalize().as_bytes()
 }
 
 fn map_pow_error(error: PowError) -> ChainError {
@@ -1428,7 +1467,7 @@ fn validate_coinbase(
     else {
         return Err(ChainError::CoinbaseLayout);
     };
-    VerifyingKey::from_bytes(miner_destination).map_err(|_| ChainError::CoinbaseLayout)?;
+    VerifyingKey::from_slice(miner_destination).map_err(|_| ChainError::CoinbaseLayout)?;
     let expected = Coinbase::new(
         coinbase.height,
         allocation,
@@ -1601,7 +1640,7 @@ mod tests {
     use cmfd_marketplace::{ChannelTerms, Settlement, SignedPaymentState};
 
     fn signing_key(byte: u8) -> SigningKey {
-        SigningKey::from_bytes(&[byte; 32]).unwrap()
+        SigningKey::from_slice(&[byte; 32]).unwrap()
     }
 
     fn owner(key: &SigningKey) -> [u8; 32] {

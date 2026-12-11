@@ -16,9 +16,16 @@ export interface PeerObservation {
 
 export interface PeerSettings {
   peers: string[];
-  bootstrap_peer: string;
+  bootstrap_peers: string[];
   default_peer_port: number;
   max_peers: number;
+}
+
+/** What a resync did: where the stored chain was moved, and its size. */
+export interface ChainResyncReport {
+  custody: WalletCustodyStatus;
+  moved_to: string;
+  moved_bytes: number;
 }
 
 export interface WalletCustodyStatus {
@@ -32,12 +39,88 @@ export interface WalletCustodyStatus {
   launch?: { mining_start_utc: string; ready: boolean; error: string | null } | null;
 }
 
+export interface WalletStartupStatus {
+  phase: 'checking_inputs' | 'opening_data' | 'loading_snapshot' | 'scanning_history' | 'checking_proofs' | 'preparing_balances' | 'connecting' | 'ready' | 'waiting_for_unlock' | 'failed';
+  completed: number;
+  total: number | null;
+  elapsed_seconds: number;
+  seconds_since_progress: number;
+  active: boolean;
+  available_disk_bytes: number | null;
+  error: {code: string; message: string; retryable: boolean} | null;
+}
+
 export interface ProofAdmissionClassTelemetry {
   active: number;
   queued: number;
   wait_events: number;
   rejections: number;
   proof_failures: number;
+}
+
+export interface WorkRuleAlarms {
+  engine_divergence: number;
+  own_engine_mismatches: number;
+  engine_failures: number;
+  store_conflicts: number;
+  peers_on_invalid_chain: number;
+}
+
+/**
+ * Where a desktop wallet catching up stands. Present only on a desktop wallet
+ * started with `--work-check standard` (the default) where the catch-up is on.
+ */
+export interface WalletCatchUpStatus {
+  state:
+    | "release_stale"
+    | "single_source"
+    | "caught_up"
+    | "catching_up"
+    | "checking_newest"
+    | "waiting_for_check";
+  /** Why a check waits, or why network freshness is still unknown. */
+  reason: "earlier_blocks" | "difficulty" | "other" | "source_tip_unknown" | null;
+  /** Coins in blocks up to this height are available. */
+  available_height: number;
+  /** Highest recent relay-reported height; advisory download target. */
+  target_height?: number | null;
+  /** Missing blocks to that target; null when recent source views are absent. */
+  download_blocks_left?: number | null;
+  /** How many blocks the state still waits for; the wallet shows this number as is. */
+  blocks_left: number;
+  /** The newest blocks checked on this computer, up to `newest_needed`. */
+  newest_checked: number;
+  newest_needed: number;
+  /** Relays that reported their height recently. */
+  sources_answering: number;
+  /** A block taken without a check here lies above the available height: Solo mining waits. */
+  granted_above_available: boolean;
+}
+
+/** How the node re-executes block work, on a network with that rule. */
+export interface WorkRuleStatus {
+  enforced: boolean;
+  engines: string | null;
+  /** Whether the CPU engine holds the model bank in memory or reads it for each block; absent from nodes older than 1.0.16. */
+  bank?: "resident" | "streamed" | null;
+  engine_state: "pending" | "qualifying" | "ready" | "failed";
+  engine_ready: boolean;
+  independent_engines: boolean;
+  halted: boolean;
+  checkpoint_height: number;
+  checkpoint_hash: string;
+  activation_height: number;
+  validated_height: number;
+  pending_side_blocks: number;
+  /** The lowest unchecked active block, when one engine found its work does not match and nothing has settled it. */
+  unsettled_height: number | null;
+  /** The id of that block, in hex. */
+  unsettled_block_id: string | null;
+  /** The check of stored blocks is paused (on battery). */
+  backlog_paused: boolean;
+  alarms: WorkRuleAlarms;
+  /** Only on a desktop wallet with the catch-up on. */
+  wallet_catch_up?: WalletCatchUpStatus | null;
 }
 
 export interface NodeStatus {
@@ -80,12 +163,15 @@ export interface NodeStatus {
   storage_healthy: boolean;
   public_peer_mode: boolean;
   peers: PeerObservation[];
+  work_rule?: WorkRuleStatus | null;
 }
 
 export interface WalletBalances {
   spendable_atoms: string;
   immature_atoms: string;
   pending_atoms: string;
+  /** Coins in blocks whose work the node has not re-executed yet. */
+  verifying_atoms?: string;
 }
 
 export interface WalletHistoryEntry {
@@ -94,7 +180,7 @@ export interface WalletHistoryEntry {
   height: number | null;
   timestamp: number | null;
   confirmations: number;
-  status: "confirmed" | "immature" | "pending";
+  status: "confirmed" | "immature" | "pending" | "verifying";
   net_amount_atoms: string;
   fee_burned_atoms: string;
   counterparty: string | null;
@@ -112,6 +198,10 @@ export interface WalletSnapshot {
   spendable_utxo_count: number;
   immature_utxo_count: number;
   reserved_utxo_count: number;
+  verifying_utxo_count?: number;
+  validated_height?: number | null;
+  /** Coins in blocks up to this height are available; only on a desktop wallet with the catch-up on. */
+  available_height?: number | null;
   mempool: {
     transactions: number;
     bytes: number;
@@ -155,6 +245,7 @@ export interface WalletSendResult {
 export interface ConsolidationRequest {
   fee: string;
   max_inputs: number;
+  max_fee_basis_points?: number;
 }
 
 export interface ConsolidationResult {

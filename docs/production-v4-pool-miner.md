@@ -12,7 +12,7 @@ ProductionV4 proof only for chain-winning work.
   assembled authenticated model bank coexist; about 8 GB after setup
 - Windows: WSL2 with Ubuntu 22.04 and NVIDIA CUDA support
 - the pool operator's complete `cmfd+tls://IP:PORT?pin=...` URL
-- a 64-character RCNet-1 wallet receive address
+- an RCNet-1 wallet receive address (64 hex characters or `tcmfd1...`)
 
 On Windows, double-click `START-MINER.bat`. On Linux, run `./start-miner.sh`.
 The first run downloads four authenticated model-bank parts, reconstructs the
@@ -83,7 +83,7 @@ fresh build, native/PTX inspection, differential tests, full-model/proof checks,
 and release signatures before distribution. Physical older-card qualification
 must be reported separately from forced-PTX testing on a newer card.
 
-The resident-model 32-lane search allocates about 6.45 GiB before driver/display
+The resident-model search (33 lanes in the miner) allocates about 6.45 GiB before driver/display
 overhead. A 6 GB GPU cannot fit this path; 8 GB is a capacity target, not a claim
 that every 8 GB board/driver configuration has been tested. Pool clients need
 only the replay/search worker. Full solo proving has separate GPU requirements.

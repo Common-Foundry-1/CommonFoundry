@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -109,6 +110,39 @@ class MainnetPoolServiceTests(unittest.TestCase):
     def save_config(self):
         self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
 
+    def fork_package(self):
+        names=["cmfd-mainnet-fork-prover","fork-prover.py","cmfd-direct-multigpu-prover","coordinator.py","shared_model.py","cmfd-direct-multigpu-worker","real_bank0_relations"]
+        files={}
+        for name in names:
+            relative="production-v4/"+name;path=self.root/relative
+            if not path.exists():path.write_bytes(("fork component "+name).encode())
+            data=path.read_bytes();files[relative]={"bytes":len(data),"sha256":digest(data)}
+        v={"schema":"CMFD_MAINNET_FORK_RUNTIME_V1","network_id":self.plan["network_id"],"activation_height":67535,"consensus_fingerprint":"9009948f6eab38b5b3dcee13eda9f6ef03e0db863c435cb97c1d4c3e124eb360","compact_proof_system_digest":"d1671fc4760134bf86f0b37d8694f4827037e5cea2642e312cb2eb705f3aef0d","files":files}
+        self.write_fork_manifest(v);self.config["serial_gpu"]=True;self.save_config();return v
+
+    def write_fork_manifest(self,v):
+        data=json.dumps(v).encode();(self.root/"FORK-RUNTIME.json").write_bytes(data);self.config["expected_fork_manifest_sha256"]=digest(data)
+
+    def test_fork_package_routes_proofs_and_pins_every_loaded_component(self):
+        manifest=self.fork_package();config,_,_=self.preflight()
+        command=pool.build_command(self.root,self.state,self.credential_base,config)
+        self.assertEqual(command[command.index("--production-v4-pool-proof-worker")+1],str(self.root/"production-v4/cmfd-mainnet-fork-prover"))
+        self.assertIn("--production-v4-pool-serial-gpu",command)
+        for name in manifest["files"]:
+            with self.subTest(component=name):
+                p=self.root/name;original=p.read_bytes();p.write_bytes(original+b"changed")
+                with self.assertRaises(pool.PreflightError):self.preflight()
+                p.write_bytes(original)
+
+    def test_fork_identity_and_explicit_manifest_pin_are_required(self):
+        manifest=self.fork_package()
+        for field,value in [("activation_height",65535),("consensus_fingerprint","5b"*32),("compact_proof_system_digest","e8"*32)]:
+            with self.subTest(field=field):
+                changed=dict(manifest);changed[field]=value;self.write_fork_manifest(changed);self.save_config()
+                with self.assertRaises(pool.PreflightError):self.preflight()
+        self.write_fork_manifest(manifest);self.config.pop("expected_fork_manifest_sha256");self.save_config()
+        with self.assertRaises(pool.PreflightError):self.preflight()
+
     def preflight(self):
         actual_regular = pool.regular
         def no_owner_check(path, label, *, static=False):
@@ -137,6 +171,193 @@ class MainnetPoolServiceTests(unittest.TestCase):
         self.assertNotIn("19445", " ".join(command))
         self.assertNotIn("/var/lib/commonfoundry-pool-public", " ".join(command))
 
+    def test_optional_relays_become_additional_static_peers(self):
+        self.config["mainnet_relays"] = ["1.1.1.1:29444", "[2606:4700:4700::1111]:29444", "8.8.8.8:29454"]
+        self.save_config()
+        config, _, _ = self.preflight()
+        with mock.patch.object(pool, "CONFIG_BASE", self.config_base):
+            command = pool.build_command(self.root, self.state, self.credential_base, config)
+        peers = [command[index + 1] for index, argument in enumerate(command) if argument == "--peer"]
+        self.assertEqual(peers, ["9.9.9.9:29444", "1.1.1.1:29444", "[2606:4700:4700::1111]:29444", "8.8.8.8:29454"])
+        for bad in (["1.1.1.1:29445"], ["9.9.9.9:29444"], ["1.1.1.1:29444"] * 2,
+                    ["127.0.0.1:29444"], ["203.0.113.5:29444"], "1.1.1.1:29444", [],
+                    ["1.1.1.1:29446"], ["127.0.0.1:29454"]):
+            self.config["mainnet_relays"] = bad
+            self.save_config()
+            with self.assertRaisesRegex(pool.PreflightError, "mainnet_relays"):
+                self.preflight()
+        del self.config["mainnet_relays"]
+        self.config["unexpected_field"] = 1
+        self.save_config()
+        with self.assertRaisesRegex(pool.PreflightError, "unexpected fields"):
+            self.preflight()
+
+    def test_optional_prune_window_becomes_prune_keep_blocks(self):
+        config, _, _ = self.preflight()
+        with mock.patch.object(pool, "CONFIG_BASE", self.config_base):
+            command = pool.build_command(self.root, self.state, self.credential_base, config)
+        self.assertNotIn("--prune-keep-blocks", command)
+        self.config["prune_keep_blocks"] = 720
+        self.save_config()
+        config, _, _ = self.preflight()
+        with mock.patch.object(pool, "CONFIG_BASE", self.config_base):
+            command = pool.build_command(self.root, self.state, self.credential_base, config)
+        self.assertEqual(command[command.index("--prune-keep-blocks") + 1], "720")
+        for bad in (287, 0, -1, "720", 720.0, True, None, 2**32 + 1):
+            self.config["prune_keep_blocks"] = bad
+            self.save_config()
+            with self.assertRaisesRegex(pool.PreflightError, "prune_keep_blocks"):
+                self.preflight()
+
+    def test_optional_pool_ledger_limit_becomes_pool_ledger_max_bytes(self):
+        config, _, _ = self.preflight()
+        with mock.patch.object(pool, "CONFIG_BASE", self.config_base):
+            command = pool.build_command(self.root, self.state, self.credential_base, config)
+        self.assertNotIn("--pool-ledger-max-bytes", command)
+        self.config["pool_ledger_max_bytes"] = 256 * 1024 * 1024
+        self.save_config()
+        config, _, _ = self.preflight()
+        with mock.patch.object(pool, "CONFIG_BASE", self.config_base):
+            command = pool.build_command(self.root, self.state, self.credential_base, config)
+        self.assertEqual(command[command.index("--pool-ledger-max-bytes") + 1], str(256 * 1024 * 1024))
+        for bad in (1024 * 1024 - 1, 0, -1, "268435456", 268435456.0, True, None, 1024 * 1024 * 1024 + 1):
+            self.config["pool_ledger_max_bytes"] = bad
+            self.save_config()
+            with self.assertRaisesRegex(pool.PreflightError, "pool_ledger_max_bytes"):
+                self.preflight()
+
+    def test_optional_share_batching_becomes_pool_share_batch_flags(self):
+        config, _, _ = self.preflight()
+        with mock.patch.object(pool, "CONFIG_BASE", self.config_base):
+            command = pool.build_command(self.root, self.state, self.credential_base, config)
+        self.assertNotIn("--pool-share-batch-size", command)
+        self.assertNotIn("--pool-share-batch-wait-ms", command)
+        self.config["share_batch_size"] = 8
+        self.config["share_batch_wait_ms"] = 50
+        self.save_config()
+        config, _, _ = self.preflight()
+        with mock.patch.object(pool, "CONFIG_BASE", self.config_base):
+            command = pool.build_command(self.root, self.state, self.credential_base, config)
+        self.assertEqual(command[command.index("--pool-share-batch-size") + 1], "8")
+        self.assertEqual(command[command.index("--pool-share-batch-wait-ms") + 1], "50")
+        for field, maximum in (("share_batch_size", 64), ("share_batch_wait_ms", 1000)):
+            for bad in (0, -1, maximum + 1, "8", 8.0, True, None):
+                self.config[field] = bad
+                self.save_config()
+                with self.assertRaisesRegex(pool.PreflightError, field):
+                    self.preflight()
+            self.config[field] = 8
+
+    def test_optional_replay_gpus_become_replay_gpu_flags_and_are_checked(self):
+        config, _, _ = self.preflight()
+        with mock.patch.object(pool, "CONFIG_BASE", self.config_base):
+            command = pool.build_command(self.root, self.state, self.credential_base, config)
+        self.assertNotIn("--production-v4-pool-replay-gpu", command)
+        gpus = ["GPU-11111111-2222-3333-4444-555555555555",
+                "GPU-66666666-7777-8888-9999-aaaaaaaaaaaa"]
+        self.config["replay_gpus"] = gpus
+        self.save_config()
+        actual_regular = pool.regular
+        def no_owner_check(path, label, *, static=False):
+            return actual_regular(path, label, static=False)
+        with mock.patch.object(pool, "CONFIG_BASE", self.config_base), \
+             mock.patch.object(pool, "regular", side_effect=no_owner_check), \
+             mock.patch.object(pool, "native_launch_info", return_value=self.info), \
+             mock.patch.object(pool, "check_gpu") as check_gpu:
+            config, _, _ = pool.preflight(self.config_path, self.root, self.state, self.config_base,
+                                          self.install, self.credential_base)
+        self.assertEqual([call.args[0] for call in check_gpu.call_args_list],
+                         [self.config["gpu_uuid"], *gpus])
+        with mock.patch.object(pool, "CONFIG_BASE", self.config_base):
+            command = pool.build_command(self.root, self.state, self.credential_base, config)
+        flagged = [command[index + 1] for index, value in enumerate(command)
+                   if value == "--production-v4-pool-replay-gpu"]
+        self.assertEqual(flagged, gpus)
+        for bad in ([], gpus[:1] * 2, ["0"], ["GPU-short"], "GPU-11111111-2222-3333-4444-555555555555",
+                    [gpus[0]] * 17, [1], None):
+            self.config["replay_gpus"] = bad
+            self.save_config()
+            with self.assertRaisesRegex(pool.PreflightError, "replay_gpus"):
+                self.preflight()
+
+    def test_optional_proof_resident_banks_sets_the_worker_environment(self):
+        config, _, _ = self.preflight()
+        environment = pool.worker_environment({"KEEP": "1"}, config)
+        self.assertEqual(environment["KEEP"], "1")
+        self.assertEqual(environment["CUDA_VISIBLE_DEVICES"], self.config["gpu_uuid"])
+        self.assertNotIn("CMFD_V4_PROOF_RESIDENT_BANKS", environment)
+        self.config["proof_resident_banks"] = True
+        self.save_config()
+        config, _, _ = self.preflight()
+        self.assertEqual(pool.worker_environment({}, config)["CMFD_V4_PROOF_RESIDENT_BANKS"], "1")
+        self.config["proof_resident_banks"] = False
+        self.save_config()
+        config, _, _ = self.preflight()
+        self.assertNotIn("CMFD_V4_PROOF_RESIDENT_BANKS", pool.worker_environment({}, config))
+        for bad in (1, "true", None):
+            self.config["proof_resident_banks"] = bad
+            self.save_config()
+            with self.assertRaisesRegex(pool.PreflightError, "proof_resident_banks"):
+                self.preflight()
+
+    def test_optional_bonus_reserve_becomes_pool_bonus_flags(self):
+        config, _, _ = self.preflight()
+        with mock.patch.object(pool, "CONFIG_BASE", self.config_base):
+            command = pool.build_command(self.root, self.state, self.credential_base, config)
+        for flag in ("--pool-bonus-rate-bps", "--pool-bonus-sponsor", "--pool-bonus-scan-from-height"):
+            self.assertNotIn(flag, command)
+        sponsor = "ab" * 32
+        self.config["bonus_rate_bps"] = 1000
+        self.config["bonus_sponsor"] = sponsor
+        self.save_config()
+        config, _, _ = self.preflight()
+        with mock.patch.object(pool, "CONFIG_BASE", self.config_base):
+            command = pool.build_command(self.root, self.state, self.credential_base, config)
+        self.assertEqual(command[command.index("--pool-bonus-rate-bps") + 1], "1000")
+        self.assertEqual(command[command.index("--pool-bonus-sponsor") + 1], sponsor)
+        self.assertNotIn("--pool-bonus-scan-from-height", command)
+        # A checksummed mainnet address is passed to cmfd-node, which checks it.
+        checksummed = "cmfd10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq4yhywr"
+        self.config["bonus_sponsor"] = checksummed
+        self.save_config()
+        config, _, _ = self.preflight()
+        with mock.patch.object(pool, "CONFIG_BASE", self.config_base):
+            command = pool.build_command(self.root, self.state, self.credential_base, config)
+        self.assertEqual(command[command.index("--pool-bonus-sponsor") + 1], checksummed)
+        self.config["bonus_sponsor"] = sponsor
+        self.config["bonus_scan_from_height"] = 0
+        self.save_config()
+        config, _, _ = self.preflight()
+        with mock.patch.object(pool, "CONFIG_BASE", self.config_base):
+            command = pool.build_command(self.root, self.state, self.credential_base, config)
+        self.assertEqual(command[command.index("--pool-bonus-scan-from-height") + 1], "0")
+        for bad in (-1, "4200", 4200.0, True, None, 2**64):
+            self.config["bonus_scan_from_height"] = bad
+            self.save_config()
+            with self.assertRaisesRegex(pool.PreflightError, "bonus_scan_from_height"):
+                self.preflight()
+        del self.config["bonus_scan_from_height"]
+        for bad in (0, -1, 10_001, "1000", 1000.0, True, None):
+            self.config["bonus_rate_bps"] = bad
+            self.save_config()
+            with self.assertRaisesRegex(pool.PreflightError, "bonus_rate_bps"):
+                self.preflight()
+        self.config["bonus_rate_bps"] = 1000
+        for bad in ("AB" * 32, "ab" * 31, "zz" * 32, 1, None,
+                    "tcmfd10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq236tfw", "cmfd10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq4yhyw"):
+            self.config["bonus_sponsor"] = bad
+            self.save_config()
+            with self.assertRaisesRegex(pool.PreflightError, "bonus_sponsor"):
+                self.preflight()
+        for lone in ("bonus_rate_bps", "bonus_sponsor", "bonus_scan_from_height"):
+            self.config.pop("bonus_rate_bps", None)
+            self.config.pop("bonus_sponsor", None)
+            self.config[lone] = sponsor if lone == "bonus_sponsor" else 1000
+            self.save_config()
+            with self.assertRaisesRegex(pool.PreflightError, "bonus_"):
+                self.preflight()
+            del self.config[lone]
+
     def test_placeholder_or_legacy_payout_config_fails_closed(self):
         self.config["operator_fee_bps"] = "SET_APPROVED_MAINNET_VALUE"
         self.save_config()
@@ -153,6 +374,176 @@ class MainnetPoolServiceTests(unittest.TestCase):
         with self.assertRaisesRegex(pool.PreflightError, "expected_proof_worker_sha256"):
             self.preflight()
 
+    def fresh_config(self):
+        self.config[pool.PREVIOUS_RC_FIELD] = False
+        for field in pool.RC_FILE_HASH_FIELDS:
+            self.config[field] = None
+        self.save_config()
+
+    def test_fresh_install_preflight_and_restart_without_rc_files(self):
+        self.fresh_config()
+        config, data, _scratch = self.preflight()
+        self.assertIsNone(config["forbidden_rc_private_key_sha256"])
+        self.assertIsNone(config["forbidden_rc_wallet_file_sha256"])
+        with mock.patch.object(pool, "CONFIG_BASE", self.config_base):
+            command = pool.build_command(self.root, self.state, self.credential_base, config)
+        self.assertIn("--enable-mainnet-payouts", command)
+        self.assertNotIn("None", command)
+        pool.write_marker(self.state, config)
+        marker = json.loads((self.state / "mainnet-pool-deployment.json").read_text())
+        self.assertIs(marker[pool.PREVIOUS_RC_FIELD], False)
+        data.mkdir()
+        (data / "wallet.key").write_bytes(b"new encrypted mainnet wallet fixture")
+        self.preflight()
+
+    def test_rc_mode_must_be_an_explicit_boolean_if_present(self):
+        for value in (None, 0, 1, "false", "true", [], {},
+                      "SET_false_IF_YOU_NEVER_RAN_AN_RC_POOL_ELSE_true"):
+            with self.subTest(value=value):
+                config = dict(self.config, has_previous_rc_installation=value)
+                with self.assertRaisesRegex(pool.PreflightError, "must be true or false"):
+                    pool.validate_config(config)
+
+    def test_default_and_explicit_rc_mode_still_require_rc_file_hashes(self):
+        for mode in ("omitted", True):
+            for field in sorted(pool.RC_FILE_HASH_FIELDS):
+                for value in (None, "SET_FROM_EXISTING_RC_KEY_OFFLINE",
+                              "SET_FROM_EXISTING_RC_WALLET_OFFLINE", "", "0" * 64, "AB" * 32):
+                    with self.subTest(mode=mode, field=field, value=value):
+                        config = dict(self.config)
+                        if mode is True:
+                            config[pool.PREVIOUS_RC_FIELD] = True
+                        config[field] = value
+                        # The message points a new operator at the fresh-install setting.
+                        with self.assertRaisesRegex(pool.PreflightError,
+                                                    f"{field} must be a final lowercase SHA-256.*"
+                                                    "set has_previous_rc_installation to false "
+                                                    "if you never ran an RC pool"):
+                            pool.validate_config(config)
+        with self.assertRaises(pool.PreflightError) as refused:
+            pool.validate_config(dict(self.config, forbidden_rc_certificate_sha256=None))
+        self.assertNotIn("has_previous_rc_installation", str(refused.exception))
+        pool.validate_config(dict(self.config, has_previous_rc_installation=True))
+        pool.validate_config(self.config)
+
+    def test_fresh_mode_refuses_rc_file_hashes_it_declares_absent(self):
+        # Declaring "no previous RC installation" while also giving an RC file
+        # hash is contradictory: refuse instead of picking one of the two.
+        self.fresh_config()
+        rc_wallet = digest(b"real encrypted RC wallet")
+        for field in sorted(pool.RC_FILE_HASH_FIELDS):
+            for value in ("3" * 64, rc_wallet, digest(b""), "0" * 64, "",
+                          "SET_FROM_EXISTING_RC_KEY_OFFLINE", "none", "null", False):
+                with self.subTest(field=field, value=value):
+                    config = dict(self.config)
+                    config[field] = value
+                    with self.assertRaisesRegex(pool.PreflightError,
+                                                f"{field} must be null when has_previous_rc_installation is false"):
+                        pool.validate_config(config)
+        self.config["forbidden_rc_wallet_file_sha256"] = rc_wallet
+        self.save_config()
+        with self.assertRaisesRegex(pool.PreflightError, "must be null"):
+            self.preflight()
+
+    def test_fresh_mode_still_requires_every_field_to_be_present(self):
+        self.fresh_config()
+        for field in sorted(pool.RC_FILE_HASH_FIELDS | {"forbidden_rc_certificate_sha256"}):
+            with self.subTest(field=field):
+                config = dict(self.config)
+                del config[field]
+                with self.assertRaisesRegex(pool.PreflightError, "incomplete"):
+                    pool.validate_config(config)
+
+    def test_fresh_mode_keeps_expected_hash_and_known_certificate_checks(self):
+        self.fresh_config()
+        for field in set(pool.HASH_FIELDS) - pool.RC_FILE_HASH_FIELDS:
+            for value in (None, "SET_FROM_SIGNED_MAINNET_PACKAGE"):
+                config = dict(self.config)
+                config[field] = value
+                with self.subTest(field=field, value=value), \
+                        self.assertRaisesRegex(pool.PreflightError, field):
+                    pool.validate_config(config)
+        config = dict(self.config, expected_tls_certificate_sha256=pool.RC_CERTIFICATE_SHA256)
+        with self.assertRaisesRegex(pool.PreflightError, "TLS material|known AI01"):
+            pool.validate_config(config)
+        # The reuse check on its own, apart from the built-in AI01 certificate check.
+        rc_certificate = digest(b"another RC pool certificate")
+        config = dict(self.config, forbidden_rc_certificate_sha256=rc_certificate,
+                      expected_tls_certificate_sha256=rc_certificate)
+        with self.assertRaisesRegex(pool.PreflightError, "TLS material must not reuse RC material"):
+            pool.validate_config(config)
+
+    def test_fresh_mode_still_verifies_new_private_key_and_worker_bytes(self):
+        self.fresh_config()
+        (self.credential_base / "pool-private-key").write_bytes(b"changed key fixture")
+        with self.assertRaisesRegex(pool.PreflightError, "mainnet TLS private key SHA-256"):
+            self.preflight()
+        (self.credential_base / "pool-private-key").write_bytes(b"fresh mainnet private key")
+        (self.root / "production-v4/real_bank0_relations").write_bytes(b"changed worker")
+        with self.assertRaisesRegex(pool.PreflightError, "proof worker SHA-256"):
+            self.preflight()
+
+    def test_fresh_mode_does_not_allow_preexisting_unmarked_data(self):
+        self.fresh_config()
+        data = self.state / "data"
+        data.mkdir()
+        (data / "wallet.key").write_bytes(b"preexisting wallet fixture")
+        with self.assertRaisesRegex(pool.PreflightError, "empty fresh data"):
+            self.preflight()
+
+    def test_existing_migration_marker_cannot_be_downgraded_to_fresh(self):
+        pool.write_marker(self.state, self.config)
+        original = (self.state / "mainnet-pool-deployment.json").read_bytes()
+        self.fresh_config()
+        with self.assertRaisesRegex(pool.PreflightError, "has_previous_rc_installation setting"):
+            self.preflight()
+        self.assertEqual((self.state / "mainnet-pool-deployment.json").read_bytes(), original)
+
+    def test_fresh_marker_cannot_silently_switch_to_migration_mode(self):
+        legacy = dict(self.config)
+        self.fresh_config()
+        pool.write_marker(self.state, self.config)
+        for config in (legacy, dict(legacy, has_previous_rc_installation=True)):
+            with self.subTest(config=config.get(pool.PREVIOUS_RC_FIELD, "omitted")):
+                self.config = config
+                self.save_config()
+                with self.assertRaisesRegex(pool.PreflightError, "has_previous_rc_installation setting"):
+                    self.preflight()
+
+    def test_existing_marker_bytes_are_unchanged_by_the_rc_setting(self):
+        # Pools already running have markers without the new field; an explicit
+        # true (or leaving it out) must keep matching them byte for byte.
+        legacy = (json.dumps({"schema": pool.MARKER_SCHEMA,
+                              "plan_digest": self.config["expected_plan_digest"],
+                              "network_id": self.config["expected_network_id"],
+                              "certificate_sha256": self.config["expected_tls_certificate_sha256"]},
+                             sort_keys=True, separators=(",", ":")) + "\n").encode()
+        marker = self.state / "mainnet-pool-deployment.json"
+        for config in (self.config, dict(self.config, has_previous_rc_installation=True)):
+            with self.subTest(config=config.get(pool.PREVIOUS_RC_FIELD, "omitted")):
+                pool.write_marker(self.state, config)
+                self.assertEqual(marker.read_bytes(), legacy)
+                self.config = config
+                self.save_config()
+                self.preflight()
+                marker.unlink()
+
+    def test_shipped_example_needs_an_explicit_rc_choice(self):
+        example = pool.strict_json((SOURCE / "mainnet-pool.json.example").read_bytes(), "example")
+        self.assertEqual(set(example), pool.CONFIG_FIELDS | {pool.PREVIOUS_RC_FIELD,"expected_fork_manifest_sha256","serial_gpu"})
+        self.assertTrue(example["serial_gpu"])
+        with self.assertRaises(pool.PreflightError):
+            pool.validate_config(example)
+        # Fill every other placeholder; the RC choice placeholder is still refused.
+        filled = dict(self.config, **{field: example[field] for field in
+                                      (pool.PREVIOUS_RC_FIELD, *pool.RC_FILE_HASH_FIELDS,
+                                       "forbidden_rc_certificate_sha256")})
+        with self.assertRaisesRegex(pool.PreflightError, "must be true or false"):
+            pool.validate_config(filled)
+        pool.validate_config(dict(filled, has_previous_rc_installation=False))
+        with self.assertRaisesRegex(pool.PreflightError, "forbidden_rc_private_key_sha256 must be a final"):
+            pool.validate_config(dict(filled, has_previous_rc_installation=True))
+
     def test_payout_threshold_and_fee_must_match_mainnet_plan(self):
         self.config["minimum_payout_atoms"] = 1
         self.save_config()
@@ -165,25 +556,45 @@ class MainnetPoolServiceTests(unittest.TestCase):
             self.preflight()
 
     def test_reused_rc_certificate_or_private_key_rejected(self):
-        self.config["expected_tls_certificate_sha256"] = pool.RC_CERTIFICATE_SHA256
-        with self.assertRaisesRegex(pool.PreflightError, "TLS material|known AI01"):
-            pool.validate_config(self.config)
-        self.config["expected_tls_certificate_sha256"] = digest(b"fresh mainnet certificate")
-        self.config["forbidden_rc_private_key_sha256"] = self.config["expected_tls_private_key_sha256"]
-        with self.assertRaisesRegex(pool.PreflightError, "TLS material"):
-            pool.validate_config(self.config)
+        # An RC migration now usually says has_previous_rc_installation: true;
+        # it must keep exactly the checks of a configuration without the field.
+        for mode in ("omitted", True):
+            with self.subTest(mode=mode):
+                config = dict(self.config)
+                if mode is True:
+                    config[pool.PREVIOUS_RC_FIELD] = True
+                config["expected_tls_certificate_sha256"] = pool.RC_CERTIFICATE_SHA256
+                with self.assertRaisesRegex(pool.PreflightError, "TLS material|known AI01"):
+                    pool.validate_config(config)
+                rc_certificate = digest(b"another RC pool certificate")
+                config["forbidden_rc_certificate_sha256"] = rc_certificate
+                config["expected_tls_certificate_sha256"] = rc_certificate
+                with self.assertRaisesRegex(pool.PreflightError, "TLS material"):
+                    pool.validate_config(config)
+                config["forbidden_rc_certificate_sha256"] = pool.RC_CERTIFICATE_SHA256
+                config["expected_tls_certificate_sha256"] = digest(b"fresh mainnet certificate")
+                config["forbidden_rc_private_key_sha256"] = config["expected_tls_private_key_sha256"]
+                with self.assertRaisesRegex(pool.PreflightError, "TLS material"):
+                    pool.validate_config(config)
 
     def test_copied_rc_wallet_or_existing_unmarked_data_rejected(self):
         data = self.state / "data"
-        data.mkdir()
-        (data / "wallet.key").write_bytes(b"copied encrypted RC wallet")
-        self.config["forbidden_rc_wallet_file_sha256"] = digest(b"copied encrypted RC wallet")
-        self.save_config()
-        with self.assertRaisesRegex(pool.PreflightError, "empty fresh data"):
-            self.preflight()
-        pool.write_marker(self.state, self.config)
-        with self.assertRaisesRegex(pool.PreflightError, "RC encrypted wallet"):
-            self.preflight()
+        marker = self.state / "mainnet-pool-deployment.json"
+        for mode in ("omitted", True):
+            with self.subTest(mode=mode):
+                shutil.rmtree(data, ignore_errors=True)
+                marker.unlink(missing_ok=True)
+                data.mkdir()
+                (data / "wallet.key").write_bytes(b"copied encrypted RC wallet")
+                self.config["forbidden_rc_wallet_file_sha256"] = digest(b"copied encrypted RC wallet")
+                if mode is True:
+                    self.config[pool.PREVIOUS_RC_FIELD] = True
+                self.save_config()
+                with self.assertRaisesRegex(pool.PreflightError, "empty fresh data"):
+                    self.preflight()
+                pool.write_marker(self.state, self.config)
+                with self.assertRaisesRegex(pool.PreflightError, "RC encrypted wallet"):
+                    self.preflight()
 
     def test_changed_plan_worker_and_model_are_rejected(self):
         self.plan["launch_plan_digest"] = "5" * 64
@@ -339,8 +750,10 @@ class MainnetPoolServiceTests(unittest.TestCase):
         self.assertIn("mainnet-launch-info", unit)
         self.assertIn("LoadCredential=wallet-passphrase:/etc/commonfoundry-mainnet-pool/", unit)
         self.assertIn("RuntimeDirectoryMode=0700", unit)
-        for name in ("wallet-passphrase", "pool-private-key"):
-            copy = (f"ExecStartPre=/usr/bin/install --mode=0600 %d/{name} "
+        self.assertIn("RestartPreventExitStatus=3 4\n", unit)
+        for name, source in (("wallet-passphrase", "wallet-passphrase"), ("pool-private-key", "pool-key.der")):
+            copy = ("ExecStartPre=+/usr/bin/install --mode=0600 --owner=commonfoundry-mainnet-pool "
+                    f"--group=commonfoundry-mainnet-pool /etc/commonfoundry-mainnet-pool/{source} "
                     f"/run/commonfoundry-mainnet-pool/{name}")
             self.assertIn(copy, unit)
             self.assertLess(unit.index("cmfd-node mainnet-launch-info"), unit.index(copy))

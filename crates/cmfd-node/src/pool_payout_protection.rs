@@ -84,7 +84,31 @@ pub struct PoolPayoutProtectionReport {
     pub funding_shortfall_atoms: String,
     pub automatic_payout_fee_atoms: String,
     pub blocking_signed_transactions: Vec<String>,
+    /// Inputs excluded by the pool's wallet planner, including held and legacy
+    /// abandoned signatures. Snapshot only; a separate wallet must coordinate
+    /// with the pool before selecting inputs.
+    pub reserved_payout_inputs: Vec<PoolPayoutInputReservation>,
     pub legacy_abandoned_transactions_require_review: bool,
+    /// Dry run of the next automatic payout run at this minimum: every
+    /// payment it would make, in order, without signing or sending anything.
+    /// Absent when no minimum was given.
+    pub planned_payout_minimum_atoms: Option<String>,
+    pub planned_payouts: Vec<PlannedPayoutView>,
+    pub planned_payout_atoms: String,
+    pub planned_payout_fees_atoms: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PoolPayoutInputReservation {
+    pub payout_txid: String,
+    pub input_txid: String,
+    pub input_index: u32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlannedPayoutView {
+    pub payout: String,
+    pub amount_atoms: String,
 }
 
 pub struct PoolPayoutReconciliationRequest {
@@ -104,6 +128,24 @@ impl Holds {
     pub(super) fn blocks(&self, payout: [u8; 32]) -> bool {
         self.all || self.affected.contains(&payout)
     }
+}
+
+/// Whether any incident, resolved or not, still refers to this block. Such
+/// blocks stay in the live ledger because `validate` checks the reference.
+pub(super) fn references_block(ledger: &Ledger, block_id: [u8; 32]) -> bool {
+    ledger
+        .payout_protection
+        .incidents
+        .iter()
+        .any(|incident| incident.block_id == Some(block_id))
+}
+
+pub(super) fn references_payout_transaction(ledger: &Ledger, txid: [u8; 32]) -> bool {
+    ledger
+        .payout_protection
+        .incidents
+        .iter()
+        .any(|incident| incident.payout_txid == Some(txid))
 }
 
 pub(super) fn holds(ledger: &Ledger) -> Holds {
@@ -329,6 +371,111 @@ fn coverage(node: &Node, ledger: &Ledger, fee_atoms: u64) -> Result<Coverage, Po
     })
 }
 
+/// Lifts holds the chain has since contradicted, without an operator: a
+/// reward block that is canonical and mature again, a payout confirmed
+/// `COINBASE_MATURITY` deep, an unchanged pending payout that validates again
+/// without input conflicts, or a funding shortfall once mature funds cover
+/// every outstanding credit again. Like a manual reconcile it first requires
+/// full coverage, and it records the same receipt with an automatic note.
+/// Legacy-payment incidents always wait for an operator.
+pub(super) fn auto_resolve(
+    ledger: &DurableLedger,
+    node: &Node,
+    fee_atoms: u64,
+) -> Result<(), PoolError> {
+    let has_candidates = ledger
+        .state
+        .lock()
+        .map_err(|_| PoolError::SharedStatePoisoned)?
+        .payout_protection
+        .incidents
+        .iter()
+        .any(|i| i.resolution.is_none() && i.reason != Reason::LegacyPaymentUncertain);
+    if !has_candidates {
+        return Ok(());
+    }
+    ledger.transaction(|state| {
+        let funds = coverage(node, state, fee_atoms)?;
+        if funds.assets < funds.required {
+            return Ok(());
+        }
+        let blocked: HashSet<_> = blocking_signed_transactions(node, state).into_iter().collect();
+        let cleared = state
+            .payout_protection
+            .incidents
+            .iter()
+            .filter(|incident| incident.resolution.is_none())
+            .filter_map(|incident| {
+                let note = match incident.reason {
+                    Reason::RewardBackingLost => {
+                        let block = state.blocks.get(&incident.block_id?)?;
+                        (block.state == PoolBlockState::Canonical
+                            && block.confirmations >= COINBASE_MATURITY)
+                            .then(|| {
+                                format!(
+                                    "automatic: reward block canonical again with {} confirmations",
+                                    block.confirmations
+                                )
+                            })?
+                    }
+                    Reason::MissingPayoutFunding => {
+                        let txid = incident.payout_txid?;
+                        let record = state.payout_transactions.get(&txid)?;
+                        if record.state == PoolPayoutTransactionState::Confirmed
+                            && record.confirmations >= COINBASE_MATURITY
+                        {
+                            format!(
+                                "automatic: payout confirmed with {} confirmations",
+                                record.confirmations
+                            )
+                        } else if matches!(
+                            record.state,
+                            PoolPayoutTransactionState::Prepared | PoolPayoutTransactionState::Broadcast
+                        ) && !blocked.contains(&txid)
+                        {
+                            "automatic: unchanged signed payout validates again without input conflicts".into()
+                        } else {
+                            return None;
+                        }
+                    }
+                    Reason::FundingShortfall => {
+                        "automatic: mature funds cover every outstanding credit again".to_owned()
+                    }
+                    Reason::LegacyPaymentUncertain => return None,
+                };
+                Some((incident.id, note))
+            })
+            .collect::<Vec<_>>();
+        if cleared.is_empty() {
+            return Ok(());
+        }
+        let receipt = Resolution {
+            tip: node.state.tip(),
+            height: node.state.next_height().saturating_sub(1),
+            at: unix_time_seconds()?,
+            prior_generation: state.generation,
+            mature_assets: funds.assets,
+            required_assets: funds.required,
+            operator_note: String::new(),
+        };
+        for (id, note) in cleared {
+            if let Some(incident) = state
+                .payout_protection
+                .incidents
+                .iter_mut()
+                .find(|incident| incident.id == id)
+            {
+                tracing::info!(incident = id, reason = ?incident.reason, %note, "pool payout hold lifted");
+                incident.resolution = Some(Resolution {
+                    operator_note: note,
+                    ..receipt.clone()
+                });
+            }
+        }
+        Ok(())
+    })
+}
+
 pub(super) fn check_funding(
     ledger: &DurableLedger,
     node: &Node,
@@ -358,6 +505,39 @@ pub(super) fn check_funding(
     Ok(())
 }
 
+/// What `refresh_payment_states` found for one payment: its state and the
+/// chain positions that bound its next lookup.
+struct PaymentRefresh {
+    state: PoolPayoutTransactionState,
+    confirmations: u64,
+    confirmed_at: Option<PayoutTransactionLocation>,
+    absent_through: Option<PayoutTransactionLocation>,
+}
+
+/// Whether `location` is still on the active chain, by block identifier.
+fn on_active_chain(node: &Node, location: PayoutTransactionLocation) -> bool {
+    node.active_block_id_at_height(location.height) == Some(location.block_id)
+}
+
+/// The lowest height a lookup has to read, given a block at or below which
+/// the transaction was not on the chain the location was recorded on: the
+/// height above the block while it is active, and otherwise above the fork
+/// point below it, since the active chain holds the same blocks up to there.
+/// Zero, no bound, without a location or for a block the node no longer
+/// holds.
+fn lookup_floor(node: &Node, location: Option<PayoutTransactionLocation>) -> u64 {
+    location
+        .and_then(|at| node.active_ancestor_height(at.block_id))
+        .map_or(0, |height| height.saturating_add(1))
+}
+
+/// Refreshes every payment's chain state. A payment whose `confirmed_at`
+/// block is still active is confirmed without reading a block; the rest are
+/// looked up once, each above the tip it was created at or last absent
+/// through (or above the fork point below either, once a reorganization has
+/// replaced it), and the result is kept in the ledger so the next refresh, or
+/// a restart, reads only blocks added since. A record from before these
+/// fields existed costs one unbounded sweep, after which it is bounded.
 pub(super) fn refresh_payment_states(
     ledger: &DurableLedger,
     node: &mut Node,
@@ -370,25 +550,67 @@ pub(super) fn refresh_payment_states(
         .iter()
         .map(|(id, r)| (*id, r.clone()))
         .collect();
-    let ids = records.iter().map(|(id, _)| *id).collect();
-    let confirmed = node.active_transaction_confirmations_for(&ids)?;
+    let next_height = node.state.next_height();
+    let mut located = HashMap::new();
+    let mut requests = HashMap::new();
+    for (id, record) in &records {
+        if let Some(location) = record.confirmed_at.filter(|at| on_active_chain(node, *at)) {
+            located.insert(*id, (next_height.saturating_sub(location.height), location));
+            continue;
+        }
+        // The transaction was not on the chain through the tip it was
+        // created at or last absent through, nor below the block it was
+        // found in, so each bounds the lookup.
+        let floor_height = lookup_floor(node, record.created_at)
+            .max(lookup_floor(node, record.absent_through))
+            .max(lookup_floor(node, record.confirmed_at));
+        requests.insert(
+            *id,
+            TransactionLookup {
+                floor_height,
+                hint: record.confirmed_at.map(TransactionLocation::from),
+            },
+        );
+    }
+    let scanned_tip = if requests.is_empty() {
+        None
+    } else {
+        let outcome = node.active_transaction_lookups(&requests)?;
+        for (id, result) in outcome.found {
+            located.insert(id, (result.confirmations, result.location.into()));
+        }
+        Some(PayoutTransactionLocation::from(outcome.scanned_tip))
+    };
     let updates: Vec<_> = records
         .into_iter()
         .filter_map(|(id, record)| {
-            let (state, confirmations) = if let Some(count) = confirmed.get(&id) {
-                (PoolPayoutTransactionState::Confirmed, *count)
-            } else if node.mempool_contains_transaction(id) {
-                (PoolPayoutTransactionState::Broadcast, 0)
-            } else if record.state == PoolPayoutTransactionState::Abandoned {
-                (PoolPayoutTransactionState::Abandoned, 0)
+            let refresh = if let Some((confirmations, location)) = located.get(&id) {
+                PaymentRefresh {
+                    state: PoolPayoutTransactionState::Confirmed,
+                    confirmations: *confirmations,
+                    confirmed_at: Some(*location),
+                    absent_through: None,
+                }
             } else {
-                (PoolPayoutTransactionState::Prepared, 0)
+                let state = if node.mempool_contains_transaction(id) {
+                    PoolPayoutTransactionState::Broadcast
+                } else if record.state == PoolPayoutTransactionState::Abandoned {
+                    PoolPayoutTransactionState::Abandoned
+                } else {
+                    PoolPayoutTransactionState::Prepared
+                };
+                PaymentRefresh {
+                    state,
+                    confirmations: 0,
+                    confirmed_at: record.confirmed_at,
+                    absent_through: scanned_tip,
+                }
             };
-            (state != record.state || confirmations != record.confirmations).then_some((
-                id,
-                state,
-                confirmations,
-            ))
+            (refresh.state != record.state
+                || refresh.confirmations != record.confirmations
+                || refresh.confirmed_at != record.confirmed_at
+                || refresh.absent_through != record.absent_through)
+                .then_some((id, refresh))
         })
         .collect();
     let hazards = {
@@ -402,18 +624,42 @@ pub(super) fn refresh_payment_states(
             .filter_map(|(id, record)| {
                 let status = updates
                     .iter()
-                    .find(|(updated, _, _)| updated == id)
-                    .map_or(record.state, |(_, status, _)| *status);
+                    .find(|(updated, _)| updated == id)
+                    .map_or(record.state, |(_, refresh)| refresh.state);
                 let reason = if status == PoolPayoutTransactionState::Abandoned {
                     Reason::LegacyPaymentUncertain
                 } else if matches!(
                     status,
                     PoolPayoutTransactionState::Prepared | PoolPayoutTransactionState::Broadcast
-                ) && node
-                    .state
-                    .validate_transactions_for_next_block(std::slice::from_ref(&record.transaction))
-                    .is_err()
-                {
+                ) {
+                    let Err(error) = node.state.validate_transactions_for_next_block(
+                        std::slice::from_ref(&record.transaction),
+                    ) else {
+                        return None;
+                    };
+                    // Validation also rejects immature inputs and malformed
+                    // transactions. That does not prove funding disappeared.
+                    // Retain the exact signature and credit reservation and
+                    // retry; only absent chain inputs warrant this incident.
+                    let missing: Vec<_> = record
+                        .transaction
+                        .inputs
+                        .iter()
+                        .filter(|input| node.state.utxos().get(&input.previous).is_none())
+                        .map(|input| {
+                            format!("{}:{}", hex::encode(input.previous.txid), input.previous.index)
+                        })
+                        .collect();
+                    if record.absent_through != scanned_tip || record.state != status {
+                        tracing::warn!(
+                            txid = %hex::encode(id), tip = %hex::encode(node.state.tip()),
+                            next_height, error = %error, missing_inputs = ?missing,
+                            "pool payout validation failed; signed transaction and reservation retained"
+                        );
+                    }
+                    if missing.is_empty() {
+                        return None;
+                    }
                     Reason::MissingPayoutFunding
                 } else {
                     return None;
@@ -429,10 +675,15 @@ pub(super) fn refresh_payment_states(
     };
     if !updates.is_empty() || !hazards.is_empty() {
         ledger.transaction(|state| {
-            for (id, status, confirmations) in updates {
+            state.observed_chain_height = state
+                .observed_chain_height
+                .max(node.state.next_height().saturating_sub(1));
+            for (id, refresh) in updates {
                 let record = state.payout_transactions.get_mut(&id).unwrap();
-                record.state = status;
-                record.confirmations = confirmations;
+                record.state = refresh.state;
+                record.confirmations = refresh.confirmations;
+                record.confirmed_at = refresh.confirmed_at;
+                record.absent_through = refresh.absent_through;
             }
             for (id, reason) in hazards {
                 add_incident(state, node, reason, None, Some(id))?;
@@ -443,14 +694,15 @@ pub(super) fn refresh_payment_states(
     Ok(())
 }
 
-fn blocking_signed_transactions(node: &Node, ledger: &Ledger) -> Vec<String> {
+fn blocking_signed_transactions(node: &Node, ledger: &Ledger) -> Vec<[u8; 32]> {
     let mut input_counts = HashMap::new();
-    for record in ledger.payout_transactions.values().filter(|r| {
-        matches!(
-            r.state,
-            PoolPayoutTransactionState::Prepared | PoolPayoutTransactionState::Broadcast
-        )
-    }) {
+    // Legacy abandoned records still carry live signatures and reserve inputs
+    // in the wallet planner. They must also block a conflicting retry.
+    for record in ledger
+        .payout_transactions
+        .values()
+        .filter(|r| r.state != PoolPayoutTransactionState::Confirmed)
+    {
         for input in &record.transaction.inputs {
             *input_counts.entry(input.previous).or_insert(0usize) += 1;
         }
@@ -469,22 +721,22 @@ fn blocking_signed_transactions(node: &Node, ledger: &Ledger) -> Vec<String> {
                 .state
                 .validate_transactions_for_next_block(std::slice::from_ref(&record.transaction))
                 .is_err();
-            let conflicts = record
-                .transaction
-                .inputs
-                .iter()
-                .any(|input| input_counts[&input.previous] > 1)
-                || node.mempool.iter().any(|(other_id, entry)| {
-                    other_id != id
-                        && entry.transaction.inputs.iter().any(|input| {
-                            record
-                                .transaction
-                                .inputs
-                                .iter()
-                                .any(|pending| pending.previous == input.previous)
-                        })
-                });
-            (invalid || conflicts).then(|| hex::encode(id))
+            let conflicts = record.transaction.inputs.iter().any(|input| {
+                input_counts[&input.previous] > 1
+                    || node
+                        .exchange_withdrawal_reservations
+                        .contains_key(&input.previous)
+            }) || node.mempool.iter().any(|(other_id, entry)| {
+                other_id != id
+                    && entry.transaction.inputs.iter().any(|input| {
+                        record
+                            .transaction
+                            .inputs
+                            .iter()
+                            .any(|pending| pending.previous == input.previous)
+                    })
+            });
+            (invalid || conflicts).then_some(*id)
         })
         .collect()
 }
@@ -493,13 +745,34 @@ fn report(
     node: &Node,
     ledger: &DurableLedger,
     fee_atoms: u64,
+    minimum_payout_atoms: Option<u64>,
 ) -> Result<PoolPayoutProtectionReport, PoolError> {
     let state = ledger
         .state
         .lock()
         .map_err(|_| PoolError::SharedStatePoisoned)?;
     let funds = coverage(node, &state, fee_atoms)?;
+    let planned = match minimum_payout_atoms {
+        Some(minimum) => super::payout_candidates(&state, minimum)?,
+        None => Vec::new(),
+    };
+    let planned_atoms = planned.iter().try_fold(0_u64, |total, (_, amount)| {
+        checked_ledger_add(total, *amount, "planned payouts")
+    })?;
+    let planned_fees = (planned.len() as u64)
+        .checked_mul(fee_atoms)
+        .ok_or_else(|| PoolError::LedgerCorrupt("planned payout fees overflow".into()))?;
     Ok(PoolPayoutProtectionReport {
+        planned_payout_minimum_atoms: minimum_payout_atoms.map(|value| value.to_string()),
+        planned_payouts: planned
+            .iter()
+            .map(|(payout, amount)| PlannedPayoutView {
+                payout: hex::encode(payout),
+                amount_atoms: amount.to_string(),
+            })
+            .collect(),
+        planned_payout_atoms: planned_atoms.to_string(),
+        planned_payout_fees_atoms: planned_fees.to_string(),
         schema: "CommonFoundry/PoolPayoutProtection/v1",
         network_id: hex::encode(node.params.network_id),
         chain_tip: hex::encode(node.state.tip()),
@@ -511,7 +784,26 @@ fn report(
         fee_reserve_atoms: funds.fees.to_string(),
         funding_shortfall_atoms: funds.required.saturating_sub(funds.assets).to_string(),
         automatic_payout_fee_atoms: fee_atoms.to_string(),
-        blocking_signed_transactions: blocking_signed_transactions(node, &state),
+        blocking_signed_transactions: blocking_signed_transactions(node, &state)
+            .into_iter()
+            .map(hex::encode)
+            .collect(),
+        reserved_payout_inputs: state
+            .payout_transactions
+            .iter()
+            .filter(|(_, record)| record.state != PoolPayoutTransactionState::Confirmed)
+            .flat_map(|(txid, record)| {
+                record
+                    .transaction
+                    .inputs
+                    .iter()
+                    .map(move |input| PoolPayoutInputReservation {
+                        payout_txid: hex::encode(txid),
+                        input_txid: hex::encode(input.previous.txid),
+                        input_index: input.previous.index,
+                    })
+            })
+            .collect(),
         legacy_abandoned_transactions_require_review: state
             .payout_transactions
             .values()
@@ -538,17 +830,23 @@ pub fn require_existing_pool_ledger(data_dir: &Path) -> Result<(), PoolError> {
     Ok(())
 }
 
-fn open_operator_ledger(node: &Node, fee_atoms: u64) -> Result<DurableLedger, PoolError> {
+fn open_operator_ledger(
+    node: &Node,
+    fee_atoms: u64,
+    ledger_max_bytes: usize,
+) -> Result<DurableLedger, PoolError> {
     if fee_atoms == 0
         || fee_atoms < cmfd_consensus::economics::minimum_transaction_fee(node.params.network_id)
     {
         return Err(PoolError::InvalidPayoutPolicy);
     }
+    super::validate_ledger_size_limit(ledger_max_bytes)?;
     require_existing_pool_ledger(&node.data_dir)?;
-    DurableLedger::open(
+    DurableLedger::open_with_limit(
         Some(node.data_dir.join("pool-ledger")),
         node.params.network_id,
         node.fingerprint,
+        ledger_max_bytes,
     )
 }
 
@@ -558,11 +856,35 @@ pub fn inspect_pool_payout_protection(
     node: &mut Node,
     fee_atoms: u64,
 ) -> Result<PoolPayoutProtectionReport, PoolError> {
-    let ledger = open_operator_ledger(node, fee_atoms)?;
-    reconcile_pool_blocks_for_node(&ledger, node, true)?;
+    inspect_pool_payout_protection_with_limit(
+        node,
+        fee_atoms,
+        DEFAULT_POOL_LEDGER_MAX_BYTES,
+        DEFAULT_POOL_MINIMUM_PAYOUT_ATOMS,
+        DEFAULT_POOL_BONUS_RATE_BPS,
+    )
+}
+
+/// `inspect_pool_payout_protection` for a pool run with `--pool-ledger-max-bytes`,
+/// `--pool-minimum-payout-atoms` and `--pool-bonus-rate-bps`; the minimum selects
+/// the dry-run payouts. A pool block that reaches maturity here is distributed
+/// at `bonus_rate_bps`, once, so pass the service's rate or the block earns no
+/// bonus.
+pub fn inspect_pool_payout_protection_with_limit(
+    node: &mut Node,
+    fee_atoms: u64,
+    ledger_max_bytes: usize,
+    minimum_payout_atoms: u64,
+    bonus_rate_bps: u16,
+) -> Result<PoolPayoutProtectionReport, PoolError> {
+    if bonus_rate_bps > MAX_POOL_BONUS_RATE_BPS {
+        return Err(PoolError::InvalidBonusRate);
+    }
+    let ledger = open_operator_ledger(node, fee_atoms, ledger_max_bytes)?;
+    reconcile_pool_blocks_for_node(&ledger, node, true, bonus_rate_bps)?;
     refresh_payment_states(&ledger, node)?;
     check_funding(&ledger, node, fee_atoms)?;
-    report(node, &ledger, fee_atoms)
+    report(node, &ledger, fee_atoms, Some(minimum_payout_atoms))
 }
 
 /// Resolve the currently reported holds only when all credits/fees are backed
@@ -572,6 +894,26 @@ pub fn reconcile_pool_payout_protection(
     node: &mut Node,
     request: PoolPayoutReconciliationRequest,
 ) -> Result<PoolPayoutProtectionReport, PoolError> {
+    reconcile_pool_payout_protection_with_limit(
+        node,
+        request,
+        DEFAULT_POOL_LEDGER_MAX_BYTES,
+        DEFAULT_POOL_BONUS_RATE_BPS,
+    )
+}
+
+/// `reconcile_pool_payout_protection` for a pool run with `--pool-ledger-max-bytes`
+/// and `--pool-bonus-rate-bps`; a pool block that reaches maturity here is
+/// distributed at `bonus_rate_bps`, once.
+pub fn reconcile_pool_payout_protection_with_limit(
+    node: &mut Node,
+    request: PoolPayoutReconciliationRequest,
+    ledger_max_bytes: usize,
+    bonus_rate_bps: u16,
+) -> Result<PoolPayoutProtectionReport, PoolError> {
+    if bonus_rate_bps > MAX_POOL_BONUS_RATE_BPS {
+        return Err(PoolError::InvalidBonusRate);
+    }
     if request.operator_note.trim().is_empty()
         || request.operator_note.len() > 256
         || request.operator_note.chars().any(char::is_control)
@@ -581,7 +923,7 @@ pub fn reconcile_pool_payout_protection(
                 .into(),
         ));
     }
-    let ledger = open_operator_ledger(node, request.fee_atoms)?;
+    let ledger = open_operator_ledger(node, request.fee_atoms, ledger_max_bytes)?;
     if node.state.tip() != request.expected_tip
         || ledger
             .state
@@ -594,10 +936,10 @@ pub fn reconcile_pool_payout_protection(
             "chain tip or ledger generation changed; inspect again".into(),
         ));
     }
-    reconcile_pool_blocks_for_node(&ledger, node, true)?;
+    reconcile_pool_blocks_for_node(&ledger, node, true, bonus_rate_bps)?;
     refresh_payment_states(&ledger, node)?;
     check_funding(&ledger, node, request.fee_atoms)?;
-    let before = report(node, &ledger, request.fee_atoms)?;
+    let before = report(node, &ledger, request.fee_atoms, None)?;
     if before.ledger_generation != request.expected_ledger_generation {
         return Err(PoolError::Reconciliation(
             "new accounting changes were detected; inspect again".into(),
@@ -636,7 +978,7 @@ pub fn reconcile_pool_payout_protection(
         }
         Ok(())
     })?;
-    report(node, &ledger, request.fee_atoms)
+    report(node, &ledger, request.fee_atoms, None)
 }
 
 pub(super) fn validate(ledger: &Ledger) -> Result<(), PoolError> {

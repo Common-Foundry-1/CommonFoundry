@@ -5,13 +5,21 @@
 //! only the server-issued job identifier and a nonce; the server recomputes
 //! the exact ForgeMatrix evaluation before crediting anything.
 
+#[cfg(all(test, feature = "compact-mainnet", target_os = "linux"))]
+#[path = "compact_fork_rehearsal.rs"]
+mod compact_fork_rehearsal;
+
+#[cfg(test)]
+#[path = "pool_client_fork_tests.rs"]
+mod pool_client_fork_tests;
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -40,9 +48,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::honest_work::PoolReplayResult;
 use crate::{
     COMPILED_NETWORK_PROFILE, MAX_MINING_SEARCH_ATTEMPTS, MiningJob, NetworkProfile, Node,
-    NodeError, ProofProfile, submit_shared_tip_block, unix_time_seconds,
+    NodeError, ProofProfile, TransactionLocation, TransactionLookup, submit_shared_tip_block,
+    unix_time_seconds,
 };
 
 pub const POOL_PROTOCOL_VERSION: u16 = 2;
@@ -52,13 +62,31 @@ pub const DEFAULT_SHARE_LEADING_ZERO_BITS: u16 = 7;
 pub const DEFAULT_TEST_CREDIT_ATOMS_PER_SHARE: u64 = 1;
 pub const POOL_MAX_FRAME_BYTES: usize = 16 * 1024;
 pub const POOL_MAX_WORKER_BYTES: usize = 32;
-pub const POOL_MAX_CONNECTIONS: usize = 64;
-pub const POOL_MAX_CONNECTIONS_PER_SOURCE: usize = 16;
-pub const DEFAULT_POOL_CONNECTIONS_PER_SOURCE: usize = 8;
+pub const POOL_MAX_CONNECTIONS: usize = 4096;
+pub const DEFAULT_POOL_CONNECTIONS: usize = 256;
+pub const POOL_MAX_CONNECTIONS_PER_SOURCE: usize = 256;
+pub const DEFAULT_POOL_CONNECTIONS_PER_SOURCE: usize = 64;
 pub const POOL_MAX_CONCURRENT_SHARE_VERIFICATIONS: usize = 8;
 pub const DEFAULT_POOL_CONCURRENT_SHARE_VERIFICATIONS: usize = 1;
 pub const POOL_MAX_QUEUED_SHARE_VERIFICATIONS: usize = 64;
+/// Default cap on one serialized pool ledger snapshot. A pool with thousands
+/// of sessions and cards outgrows it; operators raise it with
+/// `--pool-ledger-max-bytes` on `pool-serve` and the offline payout tools.
+pub const DEFAULT_POOL_LEDGER_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Smallest accepted `--pool-ledger-max-bytes`.
+pub const POOL_MIN_LEDGER_MAX_BYTES: usize = 1024 * 1024;
+/// Largest accepted `--pool-ledger-max-bytes`: a snapshot is held in memory
+/// both as the ledger and as its serialized bytes while it persists.
+pub const POOL_MAX_LEDGER_MAX_BYTES: usize = 1024 * 1024 * 1024;
 pub const DEFAULT_POOL_QUEUED_SHARE_VERIFICATIONS: usize = 8;
+/// Shares checked per replay-worker call (`--pool-share-batch-size`). One keeps
+/// the original path: each share is replayed on its own, with no batch queue.
+pub const DEFAULT_POOL_SHARE_BATCH_SIZE: usize = 1;
+/// Largest batch the persistent replay worker accepts (`RUNBATCH`).
+pub const POOL_MAX_SHARE_BATCH_SIZE: usize = 64;
+/// Longest a queued share waits for others to join its batch.
+pub const DEFAULT_POOL_SHARE_BATCH_WAIT_MS: u64 = 100;
+pub const POOL_MAX_SHARE_BATCH_WAIT_MS: u64 = 1_000;
 pub const POOL_MAX_MESSAGES_PER_SESSION: u64 = 1_000_000;
 pub const POOL_MAX_SHARES_PER_JOB: usize = 65_536;
 pub const POOL_MAX_LEDGER_SESSIONS: usize = 1_024;
@@ -69,6 +97,16 @@ pub const POOL_MAX_EARNING_EVENTS: usize = 65_536;
 pub const DEFAULT_POOL_MINIMUM_PAYOUT_ATOMS: u64 = 100;
 pub const DEFAULT_POOL_PAYOUT_FEE_ATOMS: u64 = cmfd_consensus::economics::MIN_TRANSACTION_FEE_ATOMS;
 pub const DEFAULT_POOL_OPERATOR_FEE_BPS: u16 = 300;
+/// Bonus credited on top of each miner's net PPLNS allocation, in basis
+/// points; zero disables the bonus reserve.
+pub const DEFAULT_POOL_BONUS_RATE_BPS: u16 = 0;
+pub const MAX_POOL_BONUS_RATE_BPS: u16 = 10_000;
+/// Confirmations a sponsor transfer needs before it funds the bonus reserve.
+pub const POOL_BONUS_FUNDING_CONFIRMATIONS: u64 = 6;
+/// Registered sponsor transfers the ledger keeps.
+pub const POOL_MAX_BONUS_FUNDING_RECORDS: usize = 4096;
+/// Chain heights one funding scan reads; the scan mark continues next tick.
+pub const POOL_BONUS_SCAN_BLOCKS_PER_PASS: u64 = 64;
 pub const DEFAULT_PPLNS_WINDOW_SHARES: usize = 0;
 pub const POOL_MAX_PPLNS_WINDOW_SHARES: usize = 65_536;
 pub const POOL_ACCOUNTING_SEMANTICS: &str = "durable PPLNS accounting; each mature pool block is distributed over its discovery-time rolling share window after the disclosed operator fee";
@@ -83,6 +121,11 @@ const POOL_SHARE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
 const POOL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const POOL_ACCEPT_POLL: Duration = Duration::from_millis(25);
 const POOL_SHARE_VERIFICATION_WAIT: Duration = Duration::from_secs(5);
+/// How often batch waits re-check the stop flag.
+const POOL_SHARE_BATCH_POLL: Duration = Duration::from_millis(200);
+/// A batch whose replay worker failed this quickly (a crash, not a hang) is
+/// handed to another worker once before its shares are failed.
+const POOL_SHARE_BATCH_RETRY_WINDOW: Duration = Duration::from_secs(60);
 const POOL_SHARE_RATE_BURST: u32 = 8;
 const POOL_SHARE_RATE_INTERVAL: Duration = Duration::from_millis(250);
 const POOL_SOURCE_FAILURE_LIMIT: u32 = 4;
@@ -98,15 +141,25 @@ const POOL_LEDGER_CHECKSUM_DOMAIN: &str = "CMFD/POOL/LEDGER/V2";
 const LEGACY_POOL_LEDGER_FORMAT_VERSION: u16 = 1;
 const LEGACY_POOL_LEDGER_FILE_PREFIX: &str = "pool-ledger-v1";
 const LEGACY_POOL_LEDGER_CHECKSUM_DOMAIN: &str = "CMFD/POOL/LEDGER/V1";
-const POOL_LEDGER_MAX_BYTES: usize = 64 * 1024 * 1024;
 const POOL_MAX_PAYOUTS_PER_TIP: usize = 16;
 const POOL_LEDGER_GUARD_FILE: &str = "pool-ledger-payout-guard-v1.json";
+/// Settled block and payment records this many blocks deep leave the live
+/// ledger for the append-only archive. Rewards distribute at
+/// `COINBASE_MATURITY`; the extra depth covers any reorganization that could
+/// still change a settled record.
+const POOL_LEDGER_RETIRE_CONFIRMATIONS: u64 = 6 * COINBASE_MATURITY;
+/// The newest non-pending blocks always stay live for the dashboard.
+const POOL_LEDGER_LIVE_BLOCKS: usize = 100;
+const POOL_LEDGER_ARCHIVE_FILE: &str = "pool-ledger-archive-v1.jsonl";
+const POOL_LEDGER_ARCHIVE_SCHEMA: &str = "CMFD/POOL/LEDGER-ARCHIVE/V1";
 
 #[path = "pool_payout_protection.rs"]
 mod payout_protection;
 pub use payout_protection::{
-    PoolPayoutProtectionReport, PoolPayoutProtectionSnapshot, PoolPayoutReconciliationRequest,
-    inspect_pool_payout_protection, reconcile_pool_payout_protection, require_existing_pool_ledger,
+    PoolPayoutInputReservation, PoolPayoutProtectionReport, PoolPayoutProtectionSnapshot,
+    PoolPayoutReconciliationRequest, inspect_pool_payout_protection,
+    inspect_pool_payout_protection_with_limit, reconcile_pool_payout_protection,
+    reconcile_pool_payout_protection_with_limit, require_existing_pool_ledger,
 };
 
 #[derive(Debug, Error)]
@@ -143,6 +196,12 @@ pub enum PoolError {
     InvalidShareVerificationLimit,
     #[error("pool queued share-verification limit exceeds {POOL_MAX_QUEUED_SHARE_VERIFICATIONS}")]
     InvalidShareVerificationQueueLimit,
+    #[error("pool share batch size must be between 1 and {POOL_MAX_SHARE_BATCH_SIZE}")]
+    InvalidShareBatchSize,
+    #[error("pool share batch wait must be between 1 and {POOL_MAX_SHARE_BATCH_WAIT_MS} ms")]
+    InvalidShareBatchWait,
+    #[error("pool share batching requires the ProductionV4 share verifier")]
+    ShareBatchingUnsupported,
     #[error("pool payout policy requires nonzero minimum and fee amounts")]
     InvalidPayoutPolicy,
     #[error("automatic pool payouts require a durable ledger directory")]
@@ -153,6 +212,10 @@ pub enum PoolError {
         "PPLNS window must be automatic or between 1 and {POOL_MAX_PPLNS_WINDOW_SHARES} shares"
     )]
     InvalidPplnsWindow,
+    #[error("pool bonus rate must be between 1 and {MAX_POOL_BONUS_RATE_BPS} basis points")]
+    InvalidBonusRate,
+    #[error("pool bonus sponsor must be a valid x-only key other than the pool wallet key")]
+    InvalidBonusSponsor,
     #[error("PPLNS work calculation failed: {0}")]
     PplnsWork(String),
     #[error("pool settlement requires the block-reward destination to be this node's wallet")]
@@ -189,6 +252,16 @@ pub enum PoolError {
     DeadlineOverflow,
     #[error("pool bounded session ledger has no inactive record available to prune")]
     LedgerCapacity,
+    #[error(
+        "pool ledger size limit must be between {min} and {max} bytes",
+        min = POOL_MIN_LEDGER_MAX_BYTES,
+        max = POOL_MAX_LEDGER_MAX_BYTES
+    )]
+    InvalidLedgerSizeLimit,
+    #[error(
+        "pool ledger snapshot is {bytes} bytes, above the pool-ledger-max-bytes limit of {limit}; raise --pool-ledger-max-bytes"
+    )]
+    LedgerSizeLimit { bytes: usize, limit: usize },
     #[error("pool ledger storage is corrupt: {0}")]
     LedgerCorrupt(String),
     #[error("pool ledger is already in use; stop the pool before running offline payout controls")]
@@ -232,9 +305,16 @@ pub struct PoolServerConfig {
     pub max_connections_per_source: usize,
     pub max_concurrent_share_verifications: usize,
     pub max_queued_share_verifications: usize,
+    /// Shares replayed together; one disables batching.
+    pub share_batch_size: usize,
+    /// Longest a share waits for its batch to fill.
+    pub share_batch_wait: Duration,
     pub ledger_directory: Option<PathBuf>,
+    /// Largest ledger snapshot the pool loads or writes, in bytes.
+    pub ledger_max_bytes: usize,
     pub payout_policy: Option<PoolPayoutPolicy>,
     pub pplns_policy: Option<PoolPplnsPolicy>,
+    pub bonus_policy: Option<PoolBonusPolicy>,
     pub allow_public_clients: bool,
     pub allow_address_only_payouts: bool,
     pub production_v4_share_verifier: Option<Arc<dyn ProductionV4PoolShareVerifier>>,
@@ -254,13 +334,17 @@ impl PoolServerConfig {
             block_destination,
             share_target: target_with_leading_zero_bits(DEFAULT_SHARE_LEADING_ZERO_BITS),
             test_credit_atoms_per_share: DEFAULT_TEST_CREDIT_ATOMS_PER_SHARE,
-            max_connections: POOL_MAX_CONNECTIONS,
+            max_connections: DEFAULT_POOL_CONNECTIONS,
             max_connections_per_source: DEFAULT_POOL_CONNECTIONS_PER_SOURCE,
             max_concurrent_share_verifications: DEFAULT_POOL_CONCURRENT_SHARE_VERIFICATIONS,
             max_queued_share_verifications: DEFAULT_POOL_QUEUED_SHARE_VERIFICATIONS,
+            share_batch_size: DEFAULT_POOL_SHARE_BATCH_SIZE,
+            share_batch_wait: Duration::from_millis(DEFAULT_POOL_SHARE_BATCH_WAIT_MS),
             ledger_directory: None,
+            ledger_max_bytes: DEFAULT_POOL_LEDGER_MAX_BYTES,
             payout_policy: None,
             pplns_policy: None,
+            bonus_policy: None,
             allow_public_clients: false,
             allow_address_only_payouts: false,
             production_v4_share_verifier: None,
@@ -282,6 +366,21 @@ impl Default for PoolPplnsPolicy {
             window_shares: DEFAULT_PPLNS_WINDOW_SHARES,
         }
     }
+}
+
+/// Sponsor-funded bonus on top of PPLNS credits. The sponsor key's confirmed
+/// transfers to the pool wallet fund a reserve; each mature block's net
+/// allocations earn `rate_bps` more from that reserve until it is empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolBonusPolicy {
+    pub rate_bps: u16,
+    /// Key whose confirmed transfers to the pool wallet fund the reserve.
+    pub sponsor: [u8; 32],
+    /// First chain height scanned for sponsor transfers when the ledger has
+    /// no scan mark yet; `None` starts at the current tip. Ignored once the
+    /// ledger has a mark (the pool logs a warning at startup when the mark
+    /// is already at or above this height).
+    pub scan_from_height: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,6 +409,10 @@ impl Default for PoolPayoutPolicy {
 pub struct ProductionV4PoolShareEvaluation {
     pub work_digest: [u8; 32],
     pub chain_proof: Option<BlockProof>,
+    /// With a chain proof: the block's final activation as this pool's own
+    /// replay worker produced it, handed to the node's work check. Only this
+    /// crate's replay verifier can fill it in.
+    pub replay: Option<PoolReplayResult>,
 }
 
 /// Pool-local accelerator boundary for ProductionV4 share verification.
@@ -324,6 +427,42 @@ pub trait ProductionV4PoolShareVerifier: fmt::Debug + Send + Sync {
         nonce: u64,
         share_target: [u8; 32],
     ) -> Result<ProductionV4PoolShareEvaluation, PoolError>;
+
+    /// Evaluates several shares and returns one result per share, in order.
+    /// Implementations may replay them together; the default checks them one
+    /// at a time with [`Self::evaluate`].
+    fn evaluate_batch(
+        &self,
+        shares: &[ProductionV4PoolShareRequest<'_>],
+    ) -> Vec<Result<ProductionV4PoolShareEvaluation, PoolError>> {
+        shares
+            .iter()
+            .map(|share| self.evaluate(share.template, share.nonce, share.share_target))
+            .collect()
+    }
+
+    /// Replay workers that can check batches at the same time, one per GPU.
+    fn replay_workers(&self) -> usize {
+        1
+    }
+
+    /// [`Self::evaluate_batch`] on replay worker `worker` (`0..replay_workers()`).
+    fn evaluate_batch_on(
+        &self,
+        worker: usize,
+        shares: &[ProductionV4PoolShareRequest<'_>],
+    ) -> Vec<Result<ProductionV4PoolShareEvaluation, PoolError>> {
+        let _ = worker;
+        self.evaluate_batch(shares)
+    }
+}
+
+/// One share handed to [`ProductionV4PoolShareVerifier::evaluate_batch`].
+#[derive(Debug, Clone, Copy)]
+pub struct ProductionV4PoolShareRequest<'a> {
+    pub template: &'a crate::BlockTemplate,
+    pub nonce: u64,
+    pub share_target: [u8; 32],
 }
 
 #[derive(Debug, Clone)]
@@ -335,9 +474,46 @@ pub struct PoolClientConfig {
     pub payout_signer: Option<PoolPayoutSigner>,
     pub expected_network_id: [u8; 32],
     pub expected_consensus_fingerprint: [u8; 32],
+    compact_mainnet_compatibility: bool,
 }
 
 impl PoolClientConfig {
+    /// Permit the exact planned compact-mainnet identity as well as its pinned
+    /// predecessor. This is only pool-client negotiation: it does not change
+    /// node consensus, accept arbitrary fingerprints, or enable a block prover.
+    pub fn with_compact_mainnet_compatibility(mut self) -> Result<Self, PoolError> {
+        use cmfd_consensus::compact_mainnet_fork::{
+            COMPACT_MAINNET_NETWORK_ID, COMPACT_MAINNET_PREDECESSOR_FINGERPRINT,
+        };
+        if self.expected_network_id != COMPACT_MAINNET_NETWORK_ID {
+            return Err(PoolError::NetworkMismatch);
+        }
+        if self.expected_consensus_fingerprint != COMPACT_MAINNET_PREDECESSOR_FINGERPRINT
+            && self.expected_consensus_fingerprint
+                != cmfd_consensus::compact_mainnet_fork::CompactMainnetForkIdentity::pinned()
+                    .fingerprint()
+        {
+            return Err(PoolError::FingerprintMismatch);
+        }
+        self.compact_mainnet_compatibility = true;
+        Ok(self)
+    }
+
+    fn accepts_consensus_fingerprint(&self, fingerprint: [u8; 32]) -> bool {
+        use cmfd_consensus::compact_mainnet_fork::{
+            COMPACT_MAINNET_NETWORK_ID, COMPACT_MAINNET_PREDECESSOR_FINGERPRINT,
+            CompactMainnetForkIdentity,
+        };
+        fingerprint == self.expected_consensus_fingerprint
+            || (self.compact_mainnet_compatibility
+                && self.expected_network_id == COMPACT_MAINNET_NETWORK_ID
+                && (self.expected_consensus_fingerprint == COMPACT_MAINNET_PREDECESSOR_FINGERPRINT
+                    || self.expected_consensus_fingerprint
+                        == CompactMainnetForkIdentity::pinned().fingerprint())
+                && (fingerprint == COMPACT_MAINNET_PREDECESSOR_FINGERPRINT
+                    || fingerprint == CompactMainnetForkIdentity::pinned().fingerprint()))
+    }
+
     pub fn devnet(
         address: SocketAddr,
         certificate_sha256: [u8; 32],
@@ -355,7 +531,10 @@ impl PoolClientConfig {
         payout_signer: PoolPayoutSigner,
     ) -> Result<Self, PoolError> {
         let params = crate::thin_miner_network_params().map_err(PoolError::from)?;
-        Self::new(address, certificate_sha256, worker, payout_signer, params)
+        let config = Self::new(address, certificate_sha256, worker, payout_signer, params)?;
+        #[cfg(feature = "compact-mainnet")]
+        let config = config.with_compact_mainnet_compatibility()?;
+        Ok(config)
     }
 
     pub fn compiled_network_address_only(
@@ -365,7 +544,10 @@ impl PoolClientConfig {
         payout: [u8; 32],
     ) -> Result<Self, PoolError> {
         let params = crate::thin_miner_network_params().map_err(PoolError::from)?;
-        Self::address_only(address, certificate_sha256, worker, payout, params)
+        let config = Self::address_only(address, certificate_sha256, worker, payout, params)?;
+        #[cfg(feature = "compact-mainnet")]
+        let config = config.with_compact_mainnet_compatibility()?;
+        Ok(config)
     }
 
     #[cfg(test)]
@@ -386,7 +568,7 @@ impl PoolClientConfig {
         payout: [u8; 32],
         params: cmfd_consensus::NetworkParams,
     ) -> Result<Self, PoolError> {
-        VerifyingKey::from_bytes(&payout)
+        VerifyingKey::from_slice(&payout)
             .map_err(|_| PoolError::Node(NodeError::InvalidMinerDestination))?;
         Ok(Self {
             address,
@@ -396,6 +578,7 @@ impl PoolClientConfig {
             payout_signer: None,
             expected_network_id: params.network_id,
             expected_consensus_fingerprint: params.fingerprint().map_err(NodeError::from)?,
+            compact_mainnet_compatibility: false,
         })
     }
 
@@ -415,6 +598,7 @@ impl PoolClientConfig {
             payout_signer: Some(payout_signer),
             expected_network_id: params.network_id,
             expected_consensus_fingerprint: params.fingerprint().map_err(NodeError::from)?,
+            compact_mainnet_compatibility: false,
         })
     }
 }
@@ -485,6 +669,9 @@ pub struct PoolPayoutStats {
     pub payout_on_hold: bool,
     #[serde(default)]
     pub held_payout_atoms: u64,
+    /// Lifetime bonus-reserve credit within `credited_devnet_atoms`.
+    #[serde(default)]
+    pub bonus_atoms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -513,6 +700,21 @@ pub struct PoolBlockStats {
     pub distributable_atoms: Option<u64>,
     pub pplns_window_shares: Option<usize>,
     pub pplns_distributed: bool,
+    /// Bonus rate and atoms this block's distribution paid from the reserve;
+    /// `None` without a PPLNS record.
+    #[serde(default)]
+    pub bonus_rate_bps: Option<u16>,
+    #[serde(default)]
+    pub bonus_atoms: Option<u64>,
+}
+
+/// One confirmed sponsor transfer registered into the bonus reserve.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PoolBonusFundingStats {
+    pub txid: String,
+    pub height: u64,
+    pub amount_atoms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -537,6 +739,19 @@ pub struct PoolLedgerSnapshot {
     pub payout_transactions: Vec<PoolPayoutTransactionStats>,
     #[serde(default)]
     pub payout_protection: PoolPayoutProtectionSnapshot,
+    /// Bonus reserve: lifetime sponsor funding, lifetime bonus credits and the
+    /// balance still available (`funded - credited`).
+    #[serde(default)]
+    pub bonus_funded_atoms: u64,
+    #[serde(default)]
+    pub bonus_credited_atoms: u64,
+    #[serde(default)]
+    pub bonus_reserve_atoms: u64,
+    /// Highest chain height fully scanned for sponsor transfers.
+    #[serde(default)]
+    pub bonus_scanned_height: Option<u64>,
+    #[serde(default)]
+    pub bonus_funding: Vec<PoolBonusFundingStats>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -555,6 +770,14 @@ pub struct PoolDashboardWorkerStats {
     pub telemetry_age_seconds: Option<u64>,
     pub earned_atoms_last_24h: u64,
     pub estimated_24h_earnings_atoms: Option<u64>,
+    /// Rejection reasons counted in memory since the pool process started; the
+    /// durable ledger only persists the rejected and stale totals.
+    #[serde(default)]
+    pub low_difficulty_shares: u64,
+    #[serde(default)]
+    pub duplicate_shares: u64,
+    #[serde(default)]
+    pub invalid_proof_shares: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -576,6 +799,10 @@ pub struct PoolDashboardSnapshot {
     pub active_connections: usize,
     pub connection_capacity: usize,
     pub max_connections_per_source: usize,
+    /// Accepted shares since the pool's last accepted block (the current round); resets when the pool restarts.
+    pub round_accepted_shares: u64,
+    /// Shares at the current share target expected per block at the current network target.
+    pub expected_shares_per_block: u64,
     pub active_share_verifications: usize,
     pub queued_share_verifications: usize,
     pub share_verification_capacity: usize,
@@ -591,6 +818,17 @@ pub struct PoolDashboardSnapshot {
     pub credited_atoms_last_24h: u64,
     pub estimated_24h_credited_atoms: Option<u64>,
     pub earnings_observation_seconds: u64,
+    /// Configured bonus policy, when any, and the reserve it draws from.
+    #[serde(default)]
+    pub bonus_rate_bps: Option<u16>,
+    #[serde(default)]
+    pub bonus_sponsor: Option<String>,
+    #[serde(default)]
+    pub bonus_reserve_atoms: u64,
+    #[serde(default)]
+    pub bonus_funded_atoms: u64,
+    #[serde(default)]
+    pub bonus_credited_atoms: u64,
     pub workers: Vec<PoolDashboardWorkerStats>,
     pub ledger: PoolLedgerSnapshot,
 }
@@ -881,9 +1119,44 @@ struct Ledger {
     pplns_shares: VecDeque<PplnsShareRecord>,
     pplns_blocks: BTreeMap<[u8; 32], PplnsBlockRecord>,
     operator_fee_atoms: u64,
+    /// Settled blocks moved to the archive; still counted in `pool_blocks`.
+    archived_canonical_blocks: u64,
+    archived_orphaned_blocks: u64,
+    /// Operator fees of archived distributed blocks; still counted in
+    /// `operator_fee_atoms`.
+    archived_operator_fee_atoms: u64,
     earning_history_started_at_unix_seconds: u64,
     earning_events: VecDeque<EarningRecord>,
     payout_protection: payout_protection::ProtectionState,
+    /// Chain height the ledger last reconciled against. A node below it is
+    /// still catching up, not reporting a reorganization.
+    observed_chain_height: u64,
+    /// Sponsor-funded bonus reserve: lifetime funding, lifetime credits and
+    /// the balance between them (`reserve == funded - credited`). The reserve
+    /// is not a payout-protection liability: a funding transaction later
+    /// reorganized away is not reversed, the wallet simply holds less than
+    /// the reserve says, and only the ordinary funding checks notice.
+    bonus_funded_atoms: u64,
+    bonus_credited_atoms: u64,
+    bonus_reserve_atoms: u64,
+    bonus_funding: BTreeMap<[u8; 32], BonusFundingRecord>,
+    /// Last chain height fully scanned for sponsor transfers and the active
+    /// block there; a mismatch later means that height was reorganized.
+    bonus_scan: Option<BonusScanMark>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct BonusFundingRecord {
+    height: u64,
+    amount_atoms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct BonusScanMark {
+    height: u64,
+    block_id: [u8; 32],
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -910,6 +1183,13 @@ struct PayoutRecord {
     pool_blocks: u64,
     credited_devnet_atoms: u64,
     last_session_id: u64,
+    /// Confirmed payments whose transaction records moved to the archive.
+    /// They stay reserved and confirmed for every credit calculation.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    settled_atoms: u64,
+    /// Lifetime bonus-reserve credit, already within `credited_devnet_atoms`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    bonus_atoms: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -982,6 +1262,12 @@ struct PplnsBlockRecord {
     distributed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_backing_mature: Option<bool>,
+    /// Bonus rate applied at distribution and the atoms it paid from the
+    /// reserve; zero when no bonus was paid.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    bonus_rate_bps: u16,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    bonus_atoms: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1027,19 +1313,336 @@ struct PayoutTransactionRecord {
     transaction: Transaction,
     state: PoolPayoutTransactionState,
     confirmations: u64,
+    /// The chain tip the payout was created at. Its transaction did not exist
+    /// before, so no block of that chain holds it: a lookup starts above the
+    /// tip while it is active, and above the fork point below it after a
+    /// reorganization. `None` for a record from before this field existed,
+    /// which costs one unbounded sweep before `absent_through` bounds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_at: Option<PayoutTransactionLocation>,
+    /// Where the transaction was last found on the active chain. While that
+    /// block is still active at that height the record is confirmed without
+    /// reading any block; after a reorganization below it the lookup starts
+    /// above the fork point, as the transaction was not below its block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed_at: Option<PayoutTransactionLocation>,
+    /// The active tip the transaction was last known absent through, so the
+    /// next lookup starts above it, or above the fork point below it once a
+    /// reorganization has replaced it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    absent_through: Option<PayoutTransactionLocation>,
 }
 
+/// A position on the chain the pool saw at the time, verified by block
+/// identifier before it is trusted: a block's content is fixed by its
+/// identifier, and a chain that no longer holds the block still agrees with
+/// the chain it was on up to their fork point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PayoutTransactionLocation {
+    height: u64,
+    block_id: [u8; 32],
+}
+
+impl From<TransactionLocation> for PayoutTransactionLocation {
+    fn from(location: TransactionLocation) -> Self {
+        Self {
+            height: location.height,
+            block_id: location.block_id,
+        }
+    }
+}
+
+impl From<PayoutTransactionLocation> for TransactionLocation {
+    fn from(location: PayoutTransactionLocation) -> Self {
+        Self {
+            height: location.height,
+            block_id: location.block_id,
+        }
+    }
+}
+
+/// Ledger updates are applied in memory one at a time, then persisted in
+/// groups: one snapshot write covers every update applied since the previous
+/// write. `transaction` still returns only after its update is durable, and
+/// readers of `state` only ever see durable snapshots, so they never wait for
+/// disk I/O.
 struct DurableLedger {
+    /// Latest durable ledger.
     state: Mutex<Ledger>,
+    /// Updates applied after `state`, not yet durable.
+    working: Mutex<WorkingLedger>,
+    commit: Mutex<CommitProgress>,
+    committed: Condvar,
+    /// Held while a snapshot is persisted; a payout send decision takes it to
+    /// serialize with persistence failures.
+    writer: Mutex<()>,
     store: Option<LedgerStore>,
     faulted: AtomicBool,
+    #[cfg(test)]
+    persist_count: AtomicU64,
+    #[cfg(test)]
+    persist_delay_millis: AtomicU64,
+}
+
+#[derive(Default)]
+struct WorkingLedger {
+    /// `None` when every applied update is already in `state`.
+    pending: Option<Ledger>,
+    applied: u64,
+}
+
+#[derive(Default)]
+struct CommitProgress {
+    persisted: u64,
+    persisting: bool,
 }
 
 struct LedgerStore {
     directory: PathBuf,
     network_id: [u8; 32],
     consensus_fingerprint: [u8; 32],
+    /// Largest snapshot this store loads or writes.
+    max_bytes: usize,
+    /// Snapshot slot for the next write: never the slot that holds the latest
+    /// durable snapshot.
+    next_slot: AtomicU8,
     _lock: std::fs::File,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PoolLedgerRebindReport {
+    pub source_generation: u64,
+    pub network_id: String,
+    pub source_fingerprint: String,
+    pub target_fingerprint: String,
+    pub source_payload_blake3: String,
+    pub target_payload_blake3: String,
+    pub archive_bytes: Option<u64>,
+    pub archive_blake3: Option<String>,
+    pub output_ledger: PathBuf,
+}
+
+/// Rebind an intact, stopped v2 pool ledger to a reviewed new consensus
+/// fingerprint. The source is never written; the result is a new directory.
+pub fn rebind_pool_ledger_fingerprint(
+    source_directory: &Path,
+    output_directory: &Path,
+    network_id: [u8; 32],
+    source_fingerprint: [u8; 32],
+    target_fingerprint: [u8; 32],
+    expected_generation: u64,
+    max_bytes: usize,
+) -> Result<PoolLedgerRebindReport, PoolError> {
+    validate_ledger_size_limit(max_bytes)?;
+    if source_fingerprint == target_fingerprint {
+        return Err(PoolError::Reconciliation(
+            "source and target consensus fingerprints are identical".into(),
+        ));
+    }
+    let source_directory = fs::canonicalize(source_directory)?;
+    let output_parent = output_directory.parent().ok_or_else(|| {
+        PoolError::Reconciliation("output ledger needs an existing parent directory".into())
+    })?;
+    let output_parent = fs::canonicalize(output_parent)?;
+    let output_name = output_directory
+        .file_name()
+        .ok_or_else(|| PoolError::Reconciliation("output ledger needs a directory name".into()))?;
+    let output_directory = output_parent.join(output_name);
+    if output_parent.starts_with(&source_directory) || output_directory.exists() {
+        return Err(PoolError::Reconciliation(
+            "output must be a new directory outside the source ledger".into(),
+        ));
+    }
+
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(source_directory.join("pool-ledger.lock"))?;
+    FileExt::try_lock_exclusive(&lock).map_err(|error| {
+        let expected = fs2::lock_contended_error();
+        let contended = match (error.raw_os_error(), expected.raw_os_error()) {
+            (Some(actual), Some(expected)) => actual == expected,
+            _ => error.kind() == expected.kind(),
+        };
+        if contended {
+            PoolError::LedgerInUse
+        } else {
+            PoolError::Io(error)
+        }
+    })?;
+    let source = LedgerStore {
+        directory: source_directory.clone(),
+        network_id,
+        consensus_fingerprint: source_fingerprint,
+        max_bytes,
+        next_slot: AtomicU8::new(0),
+        _lock: lock,
+    };
+    let guard_path = source_directory.join(POOL_LEDGER_GUARD_FILE);
+    if !fs::symlink_metadata(&guard_path)?.file_type().is_file() {
+        return Err(PoolError::LedgerCorrupt(
+            "source payout guard must be a regular file".into(),
+        ));
+    }
+    let (ledger, slot) = source.load()?;
+    let slot = slot.ok_or_else(|| {
+        PoolError::Reconciliation("migration requires a protected format_version 2 snapshot".into())
+    })?;
+    if ledger.guard_version != 1 || ledger.generation != expected_generation {
+        return Err(PoolError::Reconciliation(
+            "protected ledger generation differs from the expected generation".into(),
+        ));
+    }
+    let source_path = source.slot_path(slot);
+    if !fs::symlink_metadata(&source_path)?.file_type().is_file() {
+        return Err(PoolError::LedgerCorrupt(
+            "source snapshot must be a regular file".into(),
+        ));
+    }
+    let stored: StoredLedgerV1 = serde_json::from_slice(&fs::read(&source_path)?)?;
+    let guard = source.load_guard()?.ok_or_else(|| {
+        PoolError::Reconciliation("protected source payout guard is missing".into())
+    })?;
+    if stored.generation != expected_generation
+        || stored.format_version != POOL_LEDGER_FORMAT_VERSION
+        || stored.network_id != network_id
+        || stored.consensus_fingerprint != source_fingerprint
+        || stored.payload_blake3 != guard.payload_blake3
+        || ledger_payload_checksum(
+            stored.generation,
+            network_id,
+            source_fingerprint,
+            &stored.payload,
+        )? != stored.payload_blake3
+    {
+        return Err(PoolError::LedgerCorrupt(
+            "source snapshot changed or no longer matches its payout guard".into(),
+        ));
+    }
+
+    let archive_path = source_directory.join(POOL_LEDGER_ARCHIVE_FILE);
+    let archive = match fs::symlink_metadata(&archive_path) {
+        Ok(metadata) if metadata.file_type().is_file() => Some(metadata.len()),
+        Ok(_) => {
+            return Err(PoolError::LedgerCorrupt(
+                "pool archive must be a regular file".into(),
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if archive.is_none()
+        && (ledger.archived_canonical_blocks != 0
+            || ledger.archived_orphaned_blocks != 0
+            || ledger.archived_operator_fee_atoms != 0
+            || ledger
+                .payouts
+                .values()
+                .any(|record| record.settled_atoms != 0))
+    {
+        return Err(PoolError::LedgerCorrupt(
+            "ledger has retired history but its archive is missing".into(),
+        ));
+    }
+
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random).map_err(|error| PoolError::Random(error.to_string()))?;
+    let stage = output_parent.join(format!(
+        ".{}.migrating-{}",
+        output_name.to_string_lossy(),
+        hex::encode(random)
+    ));
+    fs::create_dir(&stage)?;
+    let stage_lock = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(stage.join("pool-ledger.lock"))?;
+    let target = LedgerStore {
+        directory: stage.clone(),
+        network_id,
+        consensus_fingerprint: target_fingerprint,
+        max_bytes,
+        next_slot: AtomicU8::new(0),
+        _lock: stage_lock,
+    };
+    let target_digest = ledger_payload_checksum(
+        expected_generation,
+        network_id,
+        target_fingerprint,
+        &stored.payload,
+    )?;
+    let target_stored = StoredLedgerV1 {
+        consensus_fingerprint: target_fingerprint,
+        payload_blake3: target_digest,
+        ..stored
+    };
+    let archive_blake3 = if archive.is_some() {
+        let mut input = std::fs::File::open(&archive_path)?;
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(stage.join(POOL_LEDGER_ARCHIVE_FILE))?;
+        let mut hasher = blake3::Hasher::new();
+        let mut copied = 0_u64;
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            output.write_all(&buffer[..count])?;
+            hasher.update(&buffer[..count]);
+            copied = copied
+                .checked_add(count as u64)
+                .ok_or_else(|| PoolError::LedgerCorrupt("pool archive size overflow".into()))?;
+        }
+        output.sync_all()?;
+        if Some(copied) != archive {
+            return Err(PoolError::LedgerCorrupt(
+                "pool archive changed during migration".into(),
+            ));
+        }
+        Some(hasher.finalize().to_hex().to_string())
+    } else {
+        None
+    };
+    target.write_guard(&target_stored)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target.slot_path(slot))?;
+    let bytes = serde_json::to_vec(&target_stored)?;
+    if bytes.len() > max_bytes {
+        return Err(PoolError::LedgerSizeLimit {
+            bytes: bytes.len(),
+            limit: max_bytes,
+        });
+    }
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    sync_ledger_directory(&stage)?;
+    let (reloaded, _) = target.load()?;
+    if reloaded.generation != expected_generation || reloaded.guard_version != 1 {
+        return Err(PoolError::LedgerCorrupt(
+            "migrated ledger did not verify".into(),
+        ));
+    }
+    drop(target);
+    fs::rename(&stage, &output_directory)?;
+    sync_ledger_directory(&output_parent)?;
+    Ok(PoolLedgerRebindReport {
+        source_generation: expected_generation,
+        network_id: hex::encode(network_id),
+        source_fingerprint: hex::encode(source_fingerprint),
+        target_fingerprint: hex::encode(target_fingerprint),
+        source_payload_blake3: hex::encode(guard.payload_blake3),
+        target_payload_blake3: hex::encode(target_digest),
+        archive_bytes: archive,
+        archive_blake3,
+        output_ledger: output_directory,
+    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1085,14 +1688,39 @@ struct StoredLedgerPayloadV1 {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     operator_fee_atoms: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
+    archived_canonical_blocks: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    archived_orphaned_blocks: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    archived_operator_fee_atoms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     earning_history_started_at_unix_seconds: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     earning_events: Vec<EarningRecord>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    observed_chain_height: u64,
     #[serde(
         default,
         skip_serializing_if = "payout_protection::ProtectionState::is_empty"
     )]
     payout_protection: payout_protection::ProtectionState,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    bonus_funded_atoms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    bonus_credited_atoms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    bonus_reserve_atoms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bonus_funding: Vec<StoredBonusFundingRecordV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bonus_scan: Option<BonusScanMark>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredBonusFundingRecordV1 {
+    txid: [u8; 32],
+    record: BonusFundingRecord,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1154,17 +1782,31 @@ struct LegacyStoredLedgerPayloadV1 {
 }
 
 impl DurableLedger {
+    /// Open with the default snapshot size limit.
+    #[cfg(test)]
     fn open(
         directory: Option<PathBuf>,
         network_id: [u8; 32],
         consensus_fingerprint: [u8; 32],
     ) -> Result<Self, PoolError> {
+        Self::open_with_limit(
+            directory,
+            network_id,
+            consensus_fingerprint,
+            DEFAULT_POOL_LEDGER_MAX_BYTES,
+        )
+    }
+
+    /// Open the ledger with an explicit snapshot size limit. The limit must
+    /// already be validated (`POOL_MIN_LEDGER_MAX_BYTES..=POOL_MAX_LEDGER_MAX_BYTES`).
+    fn open_with_limit(
+        directory: Option<PathBuf>,
+        network_id: [u8; 32],
+        consensus_fingerprint: [u8; 32],
+        max_bytes: usize,
+    ) -> Result<Self, PoolError> {
         let Some(directory) = directory else {
-            return Ok(Self {
-                state: Mutex::new(Ledger::default()),
-                store: None,
-                faulted: AtomicBool::new(false),
-            });
+            return Ok(Self::with_store(Ledger::default(), None));
         };
         fs::create_dir_all(&directory)?;
         let lock = OpenOptions::new()
@@ -1188,18 +1830,75 @@ impl DurableLedger {
             directory,
             network_id,
             consensus_fingerprint,
+            max_bytes,
+            next_slot: AtomicU8::new(0),
             _lock: lock,
         };
-        let mut state = store.load()?;
+        let (mut state, loaded_slot) = store.load()?;
+        store.next_slot.store(
+            loaded_slot.map_or((state.generation & 1) as u8, |slot| slot ^ 1),
+            Ordering::Release,
+        );
         if state.guard_version == 0 {
             state.guard_version = 1;
             store.persist(&state)?;
         }
-        Ok(Self {
+        Ok(Self::with_store(state, Some(store)))
+    }
+
+    fn with_store(state: Ledger, store: Option<LedgerStore>) -> Self {
+        Self {
             state: Mutex::new(state),
-            store: Some(store),
+            working: Mutex::new(WorkingLedger::default()),
+            commit: Mutex::new(CommitProgress::default()),
+            committed: Condvar::new(),
+            writer: Mutex::new(()),
+            store,
             faulted: AtomicBool::new(false),
-        })
+            #[cfg(test)]
+            persist_count: AtomicU64::new(0),
+            #[cfg(test)]
+            persist_delay_millis: AtomicU64::new(0),
+        }
+    }
+
+    /// Appends the retired records to the archive file. Memory-only ledgers
+    /// keep no archive.
+    fn archive(&self, retired: &RetiredPoolRecords) -> Result<(), PoolError> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        if retired.is_empty() {
+            return Ok(());
+        }
+        let archived_at_unix_seconds = unix_time_seconds()?;
+        let mut lines = Vec::new();
+        for (block_id, record, pplns) in &retired.blocks {
+            serde_json::to_writer(
+                &mut lines,
+                &ArchivedPoolRecordV1::Block {
+                    schema: POOL_LEDGER_ARCHIVE_SCHEMA,
+                    archived_at_unix_seconds,
+                    block_id: hex::encode(block_id),
+                    record,
+                    pplns: pplns.as_ref(),
+                },
+            )?;
+            lines.push(b'\n');
+        }
+        for (txid, record) in &retired.payout_transactions {
+            serde_json::to_writer(
+                &mut lines,
+                &ArchivedPoolRecordV1::PayoutTransaction {
+                    schema: POOL_LEDGER_ARCHIVE_SCHEMA,
+                    archived_at_unix_seconds,
+                    txid: hex::encode(txid),
+                    record,
+                },
+            )?;
+            lines.push(b'\n');
+        }
+        store.append_archive(&lines)
     }
 
     fn next_session_id(&self) -> Result<u64, PoolError> {
@@ -1219,33 +1918,156 @@ impl DurableLedger {
         &self,
         update: impl FnOnce(&mut Ledger) -> Result<T, PoolError>,
     ) -> Result<T, PoolError> {
-        let mut current = self
-            .state
+        let (output, sequence) = {
+            let mut working = self
+                .working
+                .lock()
+                .map_err(|_| PoolError::SharedStatePoisoned)?;
+            if self.faulted.load(Ordering::Acquire) {
+                return Err(PoolError::LedgerFaulted);
+            }
+            let mut candidate = match &working.pending {
+                Some(pending) => pending.clone(),
+                None => self
+                    .state
+                    .lock()
+                    .map_err(|_| PoolError::SharedStatePoisoned)?
+                    .clone(),
+            };
+            let output = update(&mut candidate)?;
+            candidate.generation = candidate.generation.checked_add(1).ok_or_else(|| {
+                PoolError::LedgerCorrupt("ledger generation exhausted".to_owned())
+            })?;
+            // Invariants are checked once per persisted snapshot (below), not
+            // per update: validate_ledger walks every PPLNS share record and
+            // cost ~260 ms on a full 65,536-share window, which serialized all
+            // share credits and session handshakes behind one lock.
+            working.pending = Some(candidate);
+            working.applied = working.applied.wrapping_add(1);
+            (output, working.applied)
+        };
+        self.wait_until_durable(sequence)?;
+        Ok(output)
+    }
+
+    /// Returns once update `sequence` is durable. The first waiter that finds
+    /// no write in progress persists everything applied so far for all waiters.
+    fn wait_until_durable(&self, sequence: u64) -> Result<(), PoolError> {
+        let mut progress = self
+            .commit
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)?;
+        loop {
+            if progress.persisted >= sequence {
+                return Ok(());
+            }
+            if self.faulted.load(Ordering::Acquire) {
+                return Err(PoolError::LedgerFaulted);
+            }
+            if progress.persisting {
+                progress = self
+                    .committed
+                    .wait(progress)
+                    .map_err(|_| PoolError::SharedStatePoisoned)?;
+                continue;
+            }
+            progress.persisting = true;
+            drop(progress);
+            let mut finish = PersistFinish {
+                ledger: self,
+                done: false,
+            };
+            let result = self.persist_working();
+            finish.done = true;
+            progress = self
+                .commit
+                .lock()
+                .map_err(|_| PoolError::SharedStatePoisoned)?;
+            progress.persisting = false;
+            let failure = match result {
+                Ok(persisted) => {
+                    progress.persisted = progress.persisted.max(persisted);
+                    None
+                }
+                Err(error) => {
+                    self.faulted.store(true, Ordering::Release);
+                    Some(error)
+                }
+            };
+            self.committed.notify_all();
+            if let Some(error) = failure {
+                return Err(error);
+            }
+        }
+    }
+
+    fn persist_working(&self) -> Result<u64, PoolError> {
+        let _writer = self
+            .writer
             .lock()
             .map_err(|_| PoolError::SharedStatePoisoned)?;
         if self.faulted.load(Ordering::Acquire) {
             return Err(PoolError::LedgerFaulted);
         }
-        let mut candidate = current.clone();
-        let output = update(&mut candidate)?;
-        candidate.generation = current
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| PoolError::LedgerCorrupt("ledger generation exhausted".to_owned()))?;
-        validate_ledger(&candidate)?;
-        if let Some(store) = &self.store
-            && let Err(error) = store.persist(&candidate)
+        let (snapshot, applied) = {
+            let working = self
+                .working
+                .lock()
+                .map_err(|_| PoolError::SharedStatePoisoned)?;
+            let Some(pending) = &working.pending else {
+                return Ok(working.applied);
+            };
+            (pending.clone(), working.applied)
+        };
+        // Nothing invalid becomes durable or visible to readers: the batch is
+        // validated here, before it is written and before `state` is replaced.
+        validate_ledger(&snapshot)?;
+        #[cfg(test)]
         {
-            self.faulted.store(true, Ordering::Release);
-            return Err(error);
+            self.persist_count.fetch_add(1, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(
+                self.persist_delay_millis.load(Ordering::Relaxed),
+            ));
         }
-        *current = candidate;
-        Ok(output)
+        if let Some(store) = &self.store {
+            store.persist(&snapshot)?;
+        }
+        *self
+            .state
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)? = snapshot;
+        let mut working = self
+            .working
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)?;
+        if working.applied == applied {
+            working.pending = None;
+        }
+        Ok(applied)
+    }
+}
+
+/// Faults the ledger and wakes waiters if a persisting thread unwinds.
+struct PersistFinish<'a> {
+    ledger: &'a DurableLedger,
+    done: bool,
+}
+
+impl Drop for PersistFinish<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        self.ledger.faulted.store(true, Ordering::Release);
+        if let Ok(mut progress) = self.ledger.commit.lock() {
+            progress.persisting = false;
+        }
+        self.ledger.committed.notify_all();
     }
 }
 
 impl LedgerStore {
-    fn load(&self) -> Result<Ledger, PoolError> {
+    fn load(&self) -> Result<(Ledger, Option<u8>), PoolError> {
         fs::create_dir_all(&self.directory)?;
         if !self.directory.is_dir() {
             return Err(PoolError::LedgerCorrupt(format!(
@@ -1258,13 +2080,13 @@ impl LedgerStore {
         let mut errors = Vec::new();
         for slot in 0..=1 {
             match self.load_slot(slot) {
-                Ok(Some(ledger)) => valid.push(ledger),
+                Ok(Some((ledger, digest))) => valid.push((ledger, digest, slot)),
                 Ok(None) => {}
                 Err(error) => errors.push(error.to_string()),
             }
         }
         if let Some(guard) = guard {
-            if valid.iter().any(|(ledger, digest)| {
+            if valid.iter().any(|(ledger, digest, _)| {
                 ledger.generation > guard.generation
                     || (ledger.generation == guard.generation && *digest != guard.payload_blake3)
             }) {
@@ -1274,32 +2096,38 @@ impl LedgerStore {
             }
             return valid
                 .into_iter()
-                .find_map(|(ledger, digest)| {
+                .find_map(|(ledger, digest, slot)| {
                     (ledger.guard_version == 1
                         && ledger.generation == guard.generation
                         && digest == guard.payload_blake3)
-                        .then_some(ledger)
+                        .then_some((ledger, Some(slot)))
                 })
                 .ok_or_else(|| {
-                    PoolError::LedgerCorrupt(
+                    // Name the slot errors too: a snapshot refused for its
+                    // size is otherwise reported only as a guard mismatch.
+                    let mut message =
                         "no snapshot matches the durable payout guard; refusing older payout state"
-                            .into(),
-                    )
+                            .to_owned();
+                    if !errors.is_empty() {
+                        message.push_str("; ");
+                        message.push_str(&errors.join("; "));
+                    }
+                    PoolError::LedgerCorrupt(message)
                 });
         }
         if !errors.is_empty() {
             return Err(PoolError::LedgerCorrupt(errors.join("; ")));
         }
-        if valid.iter().any(|(ledger, _)| ledger.guard_version != 0) {
+        if valid.iter().any(|(ledger, _, _)| ledger.guard_version != 0) {
             return Err(PoolError::LedgerCorrupt(
                 "protected ledger is missing its payout guard".into(),
             ));
         }
-        if let Some((ledger, _)) = valid
+        if let Some((ledger, _, slot)) = valid
             .into_iter()
-            .max_by_key(|(ledger, _)| ledger.generation)
+            .max_by_key(|(ledger, _, _)| ledger.generation)
         {
-            return Ok(ledger);
+            return Ok((ledger, Some(slot)));
         }
 
         let mut legacy = Vec::new();
@@ -1313,10 +2141,13 @@ impl LedgerStore {
         if !errors.is_empty() {
             return Err(PoolError::LedgerCorrupt(errors.join("; ")));
         }
-        Ok(legacy
-            .into_iter()
-            .max_by_key(|ledger| ledger.generation)
-            .unwrap_or_default())
+        Ok((
+            legacy
+                .into_iter()
+                .max_by_key(|ledger| ledger.generation)
+                .unwrap_or_default(),
+            None,
+        ))
     }
 
     fn load_slot(&self, slot: u8) -> Result<Option<(Ledger, [u8; 32])>, PoolError> {
@@ -1326,12 +2157,7 @@ impl LedgerStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        if bytes.is_empty() || bytes.len() > POOL_LEDGER_MAX_BYTES {
-            return Err(PoolError::LedgerCorrupt(format!(
-                "{} has an invalid byte length",
-                path.display()
-            )));
-        }
+        self.check_snapshot_size(&path, bytes.len())?;
         let stored: StoredLedgerV1 = serde_json::from_slice(&bytes)
             .map_err(|error| PoolError::LedgerCorrupt(format!("{}: {error}", path.display())))?;
         if stored.format_version != POOL_LEDGER_FORMAT_VERSION
@@ -1433,11 +2259,14 @@ impl LedgerStore {
             payload,
         };
         let bytes = serde_json::to_vec(&stored)?;
-        if bytes.len() > POOL_LEDGER_MAX_BYTES {
-            return Err(PoolError::LedgerCapacity);
+        if bytes.len() > self.max_bytes {
+            return Err(PoolError::LedgerSizeLimit {
+                bytes: bytes.len(),
+                limit: self.max_bytes,
+            });
         }
         self.write_guard(&stored)?;
-        let slot = (ledger.generation & 1) as u8;
+        let slot = self.next_slot.load(Ordering::Acquire);
         let destination = self.slot_path(slot);
         let mut random = [0_u8; 8];
         getrandom::fill(&mut random).map_err(|error| PoolError::Random(error.to_string()))?;
@@ -1459,6 +2288,7 @@ impl LedgerStore {
             }
             fs::rename(&temporary, &destination)?;
             sync_ledger_directory(&self.directory)?;
+            self.next_slot.store(slot ^ 1, Ordering::Release);
             Ok(())
         })();
         if result.is_err() {
@@ -1467,9 +2297,36 @@ impl LedgerStore {
         result
     }
 
+    fn check_snapshot_size(&self, path: &Path, bytes: usize) -> Result<(), PoolError> {
+        if bytes == 0 {
+            return Err(PoolError::LedgerCorrupt(format!(
+                "{} is empty",
+                path.display()
+            )));
+        }
+        if bytes > self.max_bytes {
+            return Err(PoolError::LedgerCorrupt(format!(
+                "{} is {bytes} bytes, above the pool-ledger-max-bytes limit of {}; raise --pool-ledger-max-bytes to load it",
+                path.display(),
+                self.max_bytes
+            )));
+        }
+        Ok(())
+    }
+
     fn slot_path(&self, slot: u8) -> PathBuf {
         self.directory
             .join(format!("{POOL_LEDGER_FILE_PREFIX}.{slot}.json"))
+    }
+
+    fn append_archive(&self, lines: &[u8]) -> Result<(), PoolError> {
+        let mut file = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(self.directory.join(POOL_LEDGER_ARCHIVE_FILE))?;
+        file.write_all(lines)?;
+        file.sync_all()?;
+        sync_ledger_directory(&self.directory)
     }
 
     fn load_legacy_slot(&self, slot: u8) -> Result<Option<Ledger>, PoolError> {
@@ -1481,12 +2338,7 @@ impl LedgerStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        if bytes.is_empty() || bytes.len() > POOL_LEDGER_MAX_BYTES {
-            return Err(PoolError::LedgerCorrupt(format!(
-                "{} has an invalid byte length",
-                path.display()
-            )));
-        }
+        self.check_snapshot_size(&path, bytes.len())?;
         let stored: LegacyStoredLedgerV1 = serde_json::from_slice(&bytes)
             .map_err(|error| PoolError::LedgerCorrupt(format!("{}: {error}", path.display())))?;
         if stored.format_version != LEGACY_POOL_LEDGER_FORMAT_VERSION
@@ -1512,6 +2364,7 @@ impl LedgerStore {
         }
         let payload = StoredLedgerPayloadV1 {
             guard_version: 0,
+            observed_chain_height: 0,
             accepted_shares: stored.payload.accepted_shares,
             rejected_shares: stored.payload.rejected_shares,
             stale_shares: 0,
@@ -1524,9 +2377,17 @@ impl LedgerStore {
             pplns_shares: Vec::new(),
             pplns_blocks: Vec::new(),
             operator_fee_atoms: 0,
+            archived_canonical_blocks: 0,
+            archived_orphaned_blocks: 0,
+            archived_operator_fee_atoms: 0,
             earning_history_started_at_unix_seconds: 0,
             earning_events: Vec::new(),
             payout_protection: payout_protection::ProtectionState::default(),
+            bonus_funded_atoms: 0,
+            bonus_credited_atoms: 0,
+            bonus_reserve_atoms: 0,
+            bonus_funding: Vec::new(),
+            bonus_scan: None,
         };
         let mut ledger = ledger_from_payload(stored.generation, payload)?;
         for session in ledger.sessions.values_mut() {
@@ -1586,9 +2447,25 @@ fn ledger_payload(ledger: &Ledger) -> StoredLedgerPayloadV1 {
             })
             .collect(),
         operator_fee_atoms: ledger.operator_fee_atoms,
+        archived_canonical_blocks: ledger.archived_canonical_blocks,
+        archived_orphaned_blocks: ledger.archived_orphaned_blocks,
+        archived_operator_fee_atoms: ledger.archived_operator_fee_atoms,
         earning_history_started_at_unix_seconds: ledger.earning_history_started_at_unix_seconds,
+        observed_chain_height: ledger.observed_chain_height,
         earning_events: ledger.earning_events.iter().cloned().collect(),
         payout_protection: ledger.payout_protection.clone(),
+        bonus_funded_atoms: ledger.bonus_funded_atoms,
+        bonus_credited_atoms: ledger.bonus_credited_atoms,
+        bonus_reserve_atoms: ledger.bonus_reserve_atoms,
+        bonus_funding: ledger
+            .bonus_funding
+            .iter()
+            .map(|(txid, record)| StoredBonusFundingRecordV1 {
+                txid: *txid,
+                record: *record,
+            })
+            .collect(),
+        bonus_scan: ledger.bonus_scan,
     }
 }
 
@@ -1639,6 +2516,14 @@ fn ledger_from_payload(
             ));
         }
     }
+    let mut bonus_funding = BTreeMap::new();
+    for entry in payload.bonus_funding {
+        if bonus_funding.insert(entry.txid, entry.record).is_some() {
+            return Err(PoolError::LedgerCorrupt(
+                "duplicate stored bonus funding transaction".to_owned(),
+            ));
+        }
+    }
     let ledger = Ledger {
         generation,
         guard_version: payload.guard_version,
@@ -1654,9 +2539,18 @@ fn ledger_from_payload(
         pplns_shares: payload.pplns_shares.into(),
         pplns_blocks,
         operator_fee_atoms: payload.operator_fee_atoms,
+        archived_canonical_blocks: payload.archived_canonical_blocks,
+        archived_orphaned_blocks: payload.archived_orphaned_blocks,
+        archived_operator_fee_atoms: payload.archived_operator_fee_atoms,
         earning_history_started_at_unix_seconds: payload.earning_history_started_at_unix_seconds,
         earning_events: payload.earning_events.into(),
         payout_protection: payload.payout_protection,
+        observed_chain_height: payload.observed_chain_height,
+        bonus_funded_atoms: payload.bonus_funded_atoms,
+        bonus_credited_atoms: payload.bonus_credited_atoms,
+        bonus_reserve_atoms: payload.bonus_reserve_atoms,
+        bonus_funding,
+        bonus_scan: payload.bonus_scan,
     };
     validate_ledger(&ledger)?;
     Ok(ledger)
@@ -1718,13 +2612,55 @@ fn validate_ledger(ledger: &Ledger) -> Result<(), PoolError> {
         || ledger.pplns_shares.len() > POOL_MAX_PPLNS_WINDOW_SHARES
         || ledger.pplns_blocks.len() > POOL_MAX_LEDGER_BLOCKS
         || ledger.earning_events.len() > POOL_MAX_EARNING_EVENTS
+        || ledger.bonus_funding.len() > POOL_MAX_BONUS_FUNDING_RECORDS
     {
         return Err(PoolError::LedgerCapacity);
     }
-    for share in &ledger.pplns_shares {
-        VerifyingKey::from_bytes(&share.payout).map_err(|_| {
-            PoolError::LedgerCorrupt("stored PPLNS share payout is invalid".to_owned())
+    let funded = ledger
+        .bonus_funding
+        .values()
+        .try_fold(0_u64, |total, record| {
+            if record.amount_atoms == 0 {
+                return Err(PoolError::LedgerCorrupt(
+                    "stored bonus funding record is invalid".to_owned(),
+                ));
+            }
+            checked_ledger_add(total, record.amount_atoms, "bonus funding total")
         })?;
+    if funded != ledger.bonus_funded_atoms
+        || checked_ledger_add(
+            ledger.bonus_credited_atoms,
+            ledger.bonus_reserve_atoms,
+            "bonus reserve total",
+        )? != ledger.bonus_funded_atoms
+    {
+        return Err(PoolError::LedgerCorrupt(
+            "stored bonus reserve does not match its funding and credits".to_owned(),
+        ));
+    }
+    let payout_bonus = ledger.payouts.values().try_fold(0_u64, |total, record| {
+        if record.bonus_atoms > record.credited_devnet_atoms {
+            return Err(PoolError::LedgerCorrupt(
+                "stored payout bonus exceeds its credit".to_owned(),
+            ));
+        }
+        checked_ledger_add(total, record.bonus_atoms, "payout bonus total")
+    })?;
+    if payout_bonus != ledger.bonus_credited_atoms {
+        return Err(PoolError::LedgerCorrupt(
+            "stored payout bonus totals do not match the credited bonus".to_owned(),
+        ));
+    }
+    // Decompressing a payout key costs microseconds; a full share window
+    // holds tens of thousands of shares over a few dozen keys, so every key is
+    // checked once per pass.
+    let mut verified_payouts = HashSet::new();
+    for share in &ledger.pplns_shares {
+        verify_stored_payout(
+            &mut verified_payouts,
+            &share.payout,
+            "stored PPLNS share payout is invalid",
+        )?;
         if !share.worker.is_empty() {
             validate_worker(&share.worker)?;
         }
@@ -1746,6 +2682,8 @@ fn validate_ledger(ledger: &Ledger) -> Result<(), PoolError> {
         if !ledger.blocks.contains_key(block_id)
             || pplns.miner_reward_atoms == 0
             || pplns.operator_fee_bps > 10_000
+            || pplns.bonus_rate_bps > MAX_POOL_BONUS_RATE_BPS
+            || (pplns.bonus_atoms != 0 && !pplns.distributed)
             || (pplns.configured_window_shares != 0
                 && !(1..=POOL_MAX_PPLNS_WINDOW_SHARES).contains(&pplns.configured_window_shares))
         {
@@ -1779,7 +2717,6 @@ fn validate_ledger(ledger: &Ledger) -> Result<(), PoolError> {
                 .try_fold(0_u64, |total, allocation| {
                     if allocation.atoms == 0
                         || !keys.insert((allocation.payout, allocation.session_id))
-                        || VerifyingKey::from_bytes(&allocation.payout).is_err()
                         || (!allocation.worker.is_empty()
                             && validate_worker(&allocation.worker).is_err())
                     {
@@ -1787,6 +2724,11 @@ fn validate_ledger(ledger: &Ledger) -> Result<(), PoolError> {
                             "stored PPLNS allocation is invalid".to_owned(),
                         ));
                     }
+                    verify_stored_payout(
+                        &mut verified_payouts,
+                        &allocation.payout,
+                        "stored PPLNS allocation is invalid",
+                    )?;
                     checked_ledger_add(total, allocation.atoms, "PPLNS allocation total")
                 })?;
             if allocated != pplns.distributable_atoms {
@@ -1803,11 +2745,26 @@ fn validate_ledger(ledger: &Ledger) -> Result<(), PoolError> {
             )?;
         }
     }
-    if distributed_operator_fee_atoms != ledger.operator_fee_atoms {
+    if checked_ledger_add(
+        distributed_operator_fee_atoms,
+        ledger.archived_operator_fee_atoms,
+        "operator fee total",
+    )? != ledger.operator_fee_atoms
+    {
         return Err(PoolError::LedgerCorrupt(
             "stored operator-fee total does not match distributed PPLNS blocks".to_owned(),
         ));
     }
+    let live_pool_blocks = ledger
+        .blocks
+        .values()
+        .filter(|record| record.state != PoolBlockState::Pending)
+        .count() as u64;
+    let archived_pool_blocks = checked_ledger_add(
+        ledger.archived_canonical_blocks,
+        ledger.archived_orphaned_blocks,
+        "archived pool blocks",
+    )?;
     let payout_totals = ledger.payouts.values().try_fold(
         (0_u64, 0_u64, 0_u64, 0_u64, 0_u64),
         |totals, record| {
@@ -1845,11 +2802,7 @@ fn validate_ledger(ledger: &Ledger) -> Result<(), PoolError> {
             ledger.credited_devnet_atoms,
             ledger.stale_shares,
         )
-        || ledger
-            .blocks
-            .values()
-            .filter(|record| record.state != PoolBlockState::Pending)
-            .count() as u64
+        || checked_ledger_add(live_pool_blocks, archived_pool_blocks, "pool block total")?
             != ledger.pool_blocks
     {
         return Err(PoolError::LedgerCorrupt(
@@ -1863,13 +2816,18 @@ fn validate_ledger(ledger: &Ledger) -> Result<(), PoolError> {
                 "stored session stale shares exceed rejected shares".to_owned(),
             ));
         }
-        VerifyingKey::from_bytes(&session.payout).map_err(|_| {
-            PoolError::LedgerCorrupt("stored session payout key is invalid".to_owned())
-        })?;
+        verify_stored_payout(
+            &mut verified_payouts,
+            &session.payout,
+            "stored session payout key is invalid",
+        )?;
     }
     for payout in ledger.payouts.keys() {
-        VerifyingKey::from_bytes(payout)
-            .map_err(|_| PoolError::LedgerCorrupt("stored payout key is invalid".to_owned()))?;
+        verify_stored_payout(
+            &mut verified_payouts,
+            payout,
+            "stored payout key is invalid",
+        )?;
     }
     if ledger.stale_shares > ledger.rejected_shares
         || ledger
@@ -1892,9 +2850,11 @@ fn validate_ledger(ledger: &Ledger) -> Result<(), PoolError> {
             ));
         }
         validate_worker(&earning.worker)?;
-        VerifyingKey::from_bytes(&earning.payout).map_err(|_| {
-            PoolError::LedgerCorrupt("stored earning payout key is invalid".to_owned())
-        })?;
+        verify_stored_payout(
+            &mut verified_payouts,
+            &earning.payout,
+            "stored earning payout key is invalid",
+        )?;
     }
     let mut reserved_by_payout = BTreeMap::<[u8; 32], u64>::new();
     for (txid, record) in &ledger.payout_transactions {
@@ -1915,13 +2875,29 @@ fn validate_ledger(ledger: &Ledger) -> Result<(), PoolError> {
             *reserved = checked_ledger_add(*reserved, record.amount_atoms, "reserved payout")?;
         }
     }
-    for (payout, reserved) in reserved_by_payout {
-        if reserved > ledger.payouts[&payout].credited_devnet_atoms {
+    for (payout, record) in &ledger.payouts {
+        let reserved = reserved_by_payout.get(payout).copied().unwrap_or(0);
+        if checked_ledger_add(reserved, record.settled_atoms, "settled payout")?
+            > record.credited_devnet_atoms
+        {
             return Err(PoolError::LedgerCorrupt(
                 "stored payout transaction exceeds earned credit".to_owned(),
             ));
         }
     }
+    Ok(())
+}
+
+fn verify_stored_payout(
+    verified: &mut HashSet<[u8; 32]>,
+    payout: &[u8; 32],
+    label: &str,
+) -> Result<(), PoolError> {
+    if verified.contains(payout) {
+        return Ok(());
+    }
+    VerifyingKey::from_slice(payout).map_err(|_| PoolError::LedgerCorrupt(label.to_owned()))?;
+    verified.insert(*payout);
     Ok(())
 }
 
@@ -2096,6 +3072,150 @@ impl Drop for ShareVerificationPermit<'_> {
     }
 }
 
+/// Collects shares from session threads so one replay-worker call can check
+/// several (`--pool-share-batch-size`). A batch runs as soon as it is full or
+/// its oldest share has waited `max_wait`. Only built when batching is on.
+struct ShareBatcher<P> {
+    queue: Mutex<VecDeque<BatchedShare<P>>>,
+    ready: Condvar,
+    batch_size: usize,
+    max_wait: Duration,
+    capacity: usize,
+}
+
+struct BatchedShare<P> {
+    payload: P,
+    nonce: u64,
+    queued_at: Instant,
+    reply: std::sync::mpsc::SyncSender<Result<ProductionV4PoolShareEvaluation, PoolError>>,
+}
+
+impl<P> ShareBatcher<P> {
+    /// Each of `workers` batch threads collects up to `batch_size` shares;
+    /// `max_queued` more may wait beyond those.
+    fn new(batch_size: usize, max_wait: Duration, max_queued: usize, workers: usize) -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+            batch_size,
+            max_wait,
+            capacity: batch_size
+                .saturating_mul(workers.max(1))
+                .saturating_add(max_queued),
+        }
+    }
+
+    /// Queues one share and waits for its result. `None` means the queue is
+    /// full or the pool is stopping, which the caller reports as busy.
+    fn submit(
+        &self,
+        stop: &AtomicBool,
+        payload: P,
+        nonce: u64,
+    ) -> Result<Option<ProductionV4PoolShareEvaluation>, PoolError> {
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        {
+            let mut queue = self
+                .queue
+                .lock()
+                .map_err(|_| PoolError::SharedStatePoisoned)?;
+            if stop.load(Ordering::Acquire) || queue.len() >= self.capacity {
+                return Ok(None);
+            }
+            queue.push_back(BatchedShare {
+                payload,
+                nonce,
+                queued_at: Instant::now(),
+                reply,
+            });
+        }
+        self.ready.notify_all();
+        loop {
+            match result.recv_timeout(POOL_SHARE_BATCH_POLL) {
+                Ok(evaluation) => return evaluation.map(Some),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if stop.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                }
+                // The batch thread dropped the share because the pool is stopping.
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+            }
+        }
+    }
+
+    /// Waits for the next batch. `None` once the pool stops; queued shares
+    /// are then dropped and their submitters see busy.
+    fn next_batch(&self, stop: &AtomicBool) -> Result<Option<Vec<BatchedShare<P>>>, PoolError> {
+        let mut queue = self
+            .queue
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)?;
+        loop {
+            if stop.load(Ordering::Acquire) {
+                queue.clear();
+                return Ok(None);
+            }
+            let wait = match queue.front() {
+                None => POOL_SHARE_BATCH_POLL,
+                Some(oldest) => {
+                    let deadline = checked_pool_deadline(oldest.queued_at, self.max_wait)?;
+                    let now = Instant::now();
+                    if queue.len() >= self.batch_size || now >= deadline {
+                        let count = queue.len().min(self.batch_size);
+                        return Ok(Some(queue.drain(..count).collect()));
+                    }
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(POOL_SHARE_BATCH_POLL)
+                }
+            };
+            queue = self
+                .ready
+                .wait_timeout(queue, wait)
+                .map_err(|_| PoolError::SharedStatePoisoned)?
+                .0;
+        }
+    }
+
+    /// Checks batches until the pool stops. A panic or a wrong result count
+    /// fails only that batch's shares, never the batch thread.
+    fn run(
+        &self,
+        stop: &AtomicBool,
+        evaluate: impl Fn(&[BatchedShare<P>]) -> Vec<Result<ProductionV4PoolShareEvaluation, PoolError>>,
+    ) -> Result<(), PoolError> {
+        while let Some(batch) = self.next_batch(stop)? {
+            let results =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| evaluate(&batch))) {
+                    Ok(results) if results.len() == batch.len() => results,
+                    Ok(_) => batch_failure(
+                        batch.len(),
+                        "share batch returned the wrong number of results",
+                    ),
+                    Err(_) => batch_failure(batch.len(), "share batch evaluation panicked"),
+                };
+            for (share, result) in batch.into_iter().zip(results) {
+                let _ = share.reply.send(result);
+            }
+        }
+        Ok(())
+    }
+
+    fn wake(&self) {
+        self.ready.notify_all();
+    }
+}
+
+fn batch_failure(
+    count: usize,
+    message: &str,
+) -> Vec<Result<ProductionV4PoolShareEvaluation, PoolError>> {
+    (0..count)
+        .map(|_| Err(PoolError::ProductionV4Replay(message.to_owned())))
+        .collect()
+}
+
 struct ShareRateLimiter {
     available: u32,
     last_refill: Instant,
@@ -2128,16 +3248,108 @@ impl ShareRateLimiter {
     }
 }
 
+/// Tip-change reconciliation requests for the reconcile thread. A request made
+/// while one is pending is covered by the same run; `requests` counts every
+/// request and `completed` the requests the finished runs covered, so a waiter
+/// can tell when the work requested so far has run.
+#[derive(Default)]
+struct ReconcileSignal {
+    state: Mutex<ReconcileState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct ReconcileState {
+    requested: bool,
+    requests: u64,
+    completed: u64,
+}
+
+impl ReconcileSignal {
+    fn request(&self) -> Result<(), PoolError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)?;
+        state.requested = true;
+        state.requests = state.requests.wrapping_add(1);
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// Waits at most `timeout` for a request, or for `stop`, and takes the
+    /// request, returning the request count the run covers; `None` when none
+    /// arrived in time or the server is stopping.
+    fn take_request(&self, stop: &AtomicBool, timeout: Duration) -> Result<Option<u64>, PoolError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)?;
+        let (mut state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |state| {
+                !state.requested && !stop.load(Ordering::Acquire)
+            })
+            .map_err(|_| PoolError::SharedStatePoisoned)?;
+        if !state.requested || stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        state.requested = false;
+        Ok(Some(state.requests))
+    }
+
+    fn complete(&self, covered: u64) -> Result<(), PoolError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)?;
+        state.completed = covered;
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// Waits until every request made before this call has been run, or
+    /// until `deadline`; returns whether they have.
+    #[cfg(test)]
+    fn wait_idle(&self, deadline: Instant) -> Result<bool, PoolError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)?;
+        let target = state.requests;
+        while state.completed < target {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            state = self
+                .changed
+                .wait_timeout(state, remaining)
+                .map_err(|_| PoolError::SharedStatePoisoned)?
+                .0;
+        }
+        Ok(true)
+    }
+}
+
 struct SharedServer {
     node: Arc<Mutex<Node>>,
     state: Mutex<ServerState>,
     ledger: DurableLedger,
     stop: AtomicBool,
+    /// Set on a tip change; the reconcile thread runs block and payout
+    /// reconciliation so no listener or share thread does.
+    reconcile: ReconcileSignal,
     active_connections: AtomicUsize,
+    /// Accepted shares since the last accepted pool block.
+    round_accepted_shares: AtomicU64,
     active_sockets: Mutex<HashMap<u64, TcpStream>>,
     worker_telemetry: Mutex<HashMap<u64, WorkerTelemetry>>,
+    rejected_share_reasons: Mutex<HashMap<u64, RejectedShareReasons>>,
     source_admission: PoolSourceAdmission,
     share_verification: ShareVerificationGate,
+    /// Present only with `--pool-share-batch-size` above one.
+    share_batcher: Option<ShareBatcher<Arc<ActiveJob>>>,
     next_connection_id: AtomicU64,
     next_session_id: AtomicU64,
     network_id: [u8; 32],
@@ -2147,6 +3359,7 @@ struct SharedServer {
     test_credit_atoms_per_share: u64,
     payout_policy: Option<PoolPayoutPolicy>,
     pplns_policy: Option<PoolPplnsPolicy>,
+    bonus_policy: Option<PoolBonusPolicy>,
     max_connections: usize,
     allow_public_clients: bool,
     allow_address_only_payouts: bool,
@@ -2154,7 +3367,47 @@ struct SharedServer {
     production_v4_share_verifier: Option<Arc<dyn ProductionV4PoolShareVerifier>>,
     tls: Arc<ServerConfig>,
     startup_nonce: [u8; 32],
+    payout_pause: PayoutPause,
 }
+
+/// Whether pool payouts are waiting for coins in blocks this node has not
+/// finished checking, so that the wait is logged at warn once, when it
+/// starts, and at debug while it lasts. It ends when a payment can be
+/// prepared or no payout is due.
+#[derive(Debug, Default)]
+struct PayoutPause(AtomicBool);
+
+impl PayoutPause {
+    /// Records that payouts wait; whether this starts a pause.
+    fn begin(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+
+    /// Records that a payment could be prepared, or that none is due: a
+    /// pause is over.
+    fn end(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl SharedServer {
+    /// Bonus rate each mature block's allocations earn; zero without a policy.
+    fn bonus_rate_bps(&self) -> u16 {
+        self.bonus_policy.map_or(0, |policy| policy.rate_bps)
+    }
+}
+
+/// Per-session rejection reasons beyond the ledger's rejected/stale totals.
+/// Memory-only: pruned to live ledger sessions on every dashboard snapshot and
+/// cleared outright if it outgrows the ledger's session cap without a poll.
+#[derive(Clone, Copy, Default)]
+struct RejectedShareReasons {
+    low_difficulty: u64,
+    duplicate: u64,
+    invalid_proof: u64,
+}
+
+const MAX_REJECTED_SHARE_REASON_SESSIONS: usize = 4096;
 
 #[derive(Clone, Copy)]
 struct WorkerTelemetry {
@@ -2169,6 +3422,8 @@ pub struct PoolServerHandle {
     address: SocketAddr,
     shared: Arc<SharedServer>,
     thread: Option<JoinHandle<Result<(), PoolError>>>,
+    share_batch_threads: Vec<JoinHandle<Result<(), PoolError>>>,
+    reconcile_thread: Option<JoinHandle<Result<(), PoolError>>>,
 }
 
 #[derive(Clone)]
@@ -2207,6 +3462,15 @@ impl PoolDashboardSource {
                 ledger.earning_events.iter().cloned().collect::<Vec<_>>(),
             )
         };
+        let session_reasons = {
+            let mut reasons = self
+                .shared
+                .rejected_share_reasons
+                .lock()
+                .map_err(|_| PoolError::SharedStatePoisoned)?;
+            reasons.retain(|session_id, _| session_stales.contains_key(session_id));
+            reasons.clone()
+        };
         let mut ledger = snapshot_ledger(&self.shared.ledger)?;
         let telemetry = self
             .shared
@@ -2233,6 +3497,9 @@ impl PoolDashboardSource {
                     telemetry_age_seconds: None,
                     earned_atoms_last_24h: 0,
                     estimated_24h_earnings_atoms: None,
+                    low_difficulty_shares: 0,
+                    duplicate_shares: 0,
+                    invalid_proof_shares: 0,
                 });
             worker.connected |= session.connected;
             worker.accepted_shares = checked_ledger_add(
@@ -2253,6 +3520,23 @@ impl PoolDashboardSource {
                     .unwrap_or_default(),
                 "dashboard worker stale shares",
             )?;
+            if let Some(reasons) = session_reasons.get(&session.session_id) {
+                worker.low_difficulty_shares = checked_ledger_add(
+                    worker.low_difficulty_shares,
+                    reasons.low_difficulty,
+                    "dashboard worker low-difficulty shares",
+                )?;
+                worker.duplicate_shares = checked_ledger_add(
+                    worker.duplicate_shares,
+                    reasons.duplicate,
+                    "dashboard worker duplicate shares",
+                )?;
+                worker.invalid_proof_shares = checked_ledger_add(
+                    worker.invalid_proof_shares,
+                    reasons.invalid_proof,
+                    "dashboard worker invalid-proof shares",
+                )?;
+            }
             worker.pool_blocks = checked_ledger_add(
                 worker.pool_blocks,
                 session.pool_blocks,
@@ -2309,6 +3593,9 @@ impl PoolDashboardSource {
                     telemetry_age_seconds: None,
                     earned_atoms_last_24h: 0,
                     estimated_24h_earnings_atoms: None,
+                    low_difficulty_shares: 0,
+                    duplicate_shares: 0,
+                    invalid_proof_shares: 0,
                 });
             worker.earned_atoms_last_24h = checked_ledger_add(
                 worker.earned_atoms_last_24h,
@@ -2376,13 +3663,7 @@ impl PoolDashboardSource {
                 .then_with(|| left.block_id.cmp(&right.block_id))
         });
         ledger.blocks.truncate(100);
-        ledger.payout_transactions.sort_by(|left, right| {
-            right
-                .confirmations
-                .cmp(&left.confirmations)
-                .then_with(|| left.txid.cmp(&right.txid))
-        });
-        ledger.payout_transactions.truncate(100);
+        retain_recent_payout_transactions(&mut ledger.payout_transactions);
 
         let node_status = self
             .shared
@@ -2432,6 +3713,11 @@ impl PoolDashboardSource {
             active_connections: self.shared.active_connections.load(Ordering::Acquire),
             connection_capacity: self.shared.max_connections,
             max_connections_per_source: self.shared.source_admission.max_connections_per_source,
+            round_accepted_shares: self.shared.round_accepted_shares.load(Ordering::Acquire),
+            expected_shares_per_block: expected_shares_per_block(
+                current.challenge.target,
+                current.share_target,
+            )?,
             active_share_verifications: verification.active,
             queued_share_verifications: verification.waiting,
             share_verification_capacity: self.shared.share_verification.max_active,
@@ -2448,10 +3734,29 @@ impl PoolDashboardSource {
             credited_atoms_last_24h,
             estimated_24h_credited_atoms,
             earnings_observation_seconds,
+            bonus_rate_bps: self.shared.bonus_policy.map(|policy| policy.rate_bps),
+            bonus_sponsor: self
+                .shared
+                .bonus_policy
+                .map(|policy| hex::encode(policy.sponsor)),
+            bonus_reserve_atoms: ledger.bonus_reserve_atoms,
+            bonus_funded_atoms: ledger.bonus_funded_atoms,
+            bonus_credited_atoms: ledger.bonus_credited_atoms,
             workers,
             ledger,
         })
     }
+}
+
+fn retain_recent_payout_transactions(transactions: &mut Vec<PoolPayoutTransactionStats>) {
+    // An unconfirmed payment is newest; among confirmed payments, fewer
+    // confirmations means a more recent transaction.
+    transactions.sort_by(|left, right| {
+        left.confirmations
+            .cmp(&right.confirmations)
+            .then_with(|| left.txid.cmp(&right.txid))
+    });
+    transactions.truncate(100);
 }
 
 impl PoolServerHandle {
@@ -2459,8 +3764,15 @@ impl PoolServerHandle {
         self.address
     }
 
+    /// Whether the listener or the reconcile thread has exited; either ends
+    /// the pool service, as reconciliation ending would otherwise leave pool
+    /// blocks and payouts unreconciled while miners keep submitting.
     pub fn is_finished(&self) -> bool {
         self.thread.as_ref().is_some_and(JoinHandle::is_finished)
+            || self
+                .reconcile_thread
+                .as_ref()
+                .is_some_and(JoinHandle::is_finished)
     }
 
     pub fn ledger_snapshot(&self) -> Result<PoolLedgerSnapshot, PoolError> {
@@ -2490,15 +3802,39 @@ impl PoolServerHandle {
         self.stop_inner()
     }
 
+    /// Waits until every tip-change reconciliation requested so far has run
+    /// on the reconcile thread, for at most `timeout`; returns whether it has.
+    #[cfg(test)]
+    fn wait_for_reconcile(&self, timeout: Duration) -> Result<bool, PoolError> {
+        self.shared.reconcile.wait_idle(Instant::now() + timeout)
+    }
+
     fn stop_inner(&mut self) -> Result<(), PoolError> {
         self.shared.stop.store(true, Ordering::Release);
+        if let Some(batcher) = &self.shared.share_batcher {
+            batcher.wake();
+        }
+        self.shared.reconcile.changed.notify_all();
         let socket_result = shutdown_active_connections(&self.shared);
         let thread_result = match self.thread.take() {
             Some(thread) => thread.join().map_err(|_| PoolError::ThreadPanicked)?,
             None => Ok(()),
         };
+        let mut batch_result = Ok(());
+        for thread in self.share_batch_threads.drain(..) {
+            let result = thread.join().map_err(|_| PoolError::ThreadPanicked)?;
+            if batch_result.is_ok() {
+                batch_result = result;
+            }
+        }
+        let reconcile_result = match self.reconcile_thread.take() {
+            Some(thread) => thread.join().map_err(|_| PoolError::ThreadPanicked)?,
+            None => Ok(()),
+        };
         socket_result?;
-        thread_result
+        thread_result?;
+        batch_result?;
+        reconcile_result
     }
 }
 
@@ -2506,6 +3842,27 @@ impl Drop for PoolServerHandle {
     fn drop(&mut self) {
         let _ = self.stop_inner();
     }
+}
+
+/// Reject `--pool-share-batch-size` / `--pool-share-batch-wait-ms` values
+/// outside the supported range.
+pub fn validate_share_batching(batch_size: usize, wait: Duration) -> Result<(), PoolError> {
+    if !(1..=POOL_MAX_SHARE_BATCH_SIZE).contains(&batch_size) {
+        return Err(PoolError::InvalidShareBatchSize);
+    }
+    if wait < Duration::from_millis(1) || wait > Duration::from_millis(POOL_MAX_SHARE_BATCH_WAIT_MS)
+    {
+        return Err(PoolError::InvalidShareBatchWait);
+    }
+    Ok(())
+}
+
+/// Reject a `--pool-ledger-max-bytes` value outside the supported range.
+pub fn validate_ledger_size_limit(max_bytes: usize) -> Result<(), PoolError> {
+    if !(POOL_MIN_LEDGER_MAX_BYTES..=POOL_MAX_LEDGER_MAX_BYTES).contains(&max_bytes) {
+        return Err(PoolError::InvalidLedgerSizeLimit);
+    }
+    Ok(())
 }
 
 pub fn spawn_pool_server(
@@ -2518,14 +3875,7 @@ pub fn spawn_pool_server(
     };
     ensure_pool_profile_supported(profile, config.production_v4_share_verifier.is_some())?;
     validate_private_address(config.bind)?;
-    if config.max_connections == 0 || config.max_connections > POOL_MAX_CONNECTIONS {
-        return Err(PoolError::InvalidConnectionLimit);
-    }
-    if config.max_connections_per_source == 0
-        || config.max_connections_per_source > POOL_MAX_CONNECTIONS_PER_SOURCE
-    {
-        return Err(PoolError::InvalidSourceConnectionLimit);
-    }
+    validate_connection_limits(config.max_connections, config.max_connections_per_source)?;
     if config.max_concurrent_share_verifications == 0
         || config.max_concurrent_share_verifications > POOL_MAX_CONCURRENT_SHARE_VERIFICATIONS
     {
@@ -2534,6 +3884,15 @@ pub fn spawn_pool_server(
     if config.max_queued_share_verifications > POOL_MAX_QUEUED_SHARE_VERIFICATIONS {
         return Err(PoolError::InvalidShareVerificationQueueLimit);
     }
+    validate_share_batching(config.share_batch_size, config.share_batch_wait)?;
+    if config.share_batch_size > 1 && config.production_v4_share_verifier.is_none() {
+        return Err(PoolError::ShareBatchingUnsupported);
+    }
+    let replay_workers = config
+        .production_v4_share_verifier
+        .as_ref()
+        .map_or(1, |verifier| verifier.replay_workers().max(1));
+    validate_ledger_size_limit(config.ledger_max_bytes)?;
     if let Some(policy) = config.payout_policy {
         if policy.minimum_payout_atoms == 0
             || policy.fee_atoms == 0
@@ -2562,7 +3921,18 @@ pub fn spawn_pool_server(
             return Err(PoolError::InvalidPplnsWindow);
         }
     }
-    VerifyingKey::from_bytes(&config.block_destination)
+    if let Some(policy) = config.bonus_policy {
+        if policy.rate_bps == 0 || policy.rate_bps > MAX_POOL_BONUS_RATE_BPS {
+            return Err(PoolError::InvalidBonusRate);
+        }
+        // The wallet key's own transfers never fund the reserve.
+        if policy.sponsor == wallet_destination
+            || VerifyingKey::from_slice(&policy.sponsor).is_err()
+        {
+            return Err(PoolError::InvalidBonusSponsor);
+        }
+    }
+    VerifyingKey::from_slice(&config.block_destination)
         .map_err(|_| PoolError::Node(NodeError::InvalidMinerDestination))?;
     let tls = Arc::new(server_tls_config(
         config.certificate_der,
@@ -2599,8 +3969,29 @@ pub fn spawn_pool_server(
         mining,
         seen_nonces: Mutex::new(HashSet::new()),
     });
-    let ledger = DurableLedger::open(config.ledger_directory, network_id, consensus_fingerprint)?;
+    let ledger = DurableLedger::open_with_limit(
+        config.ledger_directory,
+        network_id,
+        consensus_fingerprint,
+        config.ledger_max_bytes,
+    )?;
     let next_session_id = ledger.next_session_id()?;
+    if let Some(from_height) = config
+        .bonus_policy
+        .and_then(|policy| policy.scan_from_height)
+        && let Some(mark) = ledger
+            .state
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)?
+            .bonus_scan
+        && mark.height >= from_height
+    {
+        tracing::warn!(
+            scan_from_height = from_height,
+            scanned_height = mark.height,
+            "bonus scan-from-height ignored: the ledger already scanned past it, and sponsor transfers below its mark are never registered"
+        );
+    }
     let shared = Arc::new(SharedServer {
         node,
         state: Mutex::new(ServerState {
@@ -2609,14 +4000,25 @@ pub fn spawn_pool_server(
         }),
         ledger,
         stop: AtomicBool::new(false),
+        reconcile: ReconcileSignal::default(),
         active_connections: AtomicUsize::new(0),
+        round_accepted_shares: AtomicU64::new(0),
         active_sockets: Mutex::new(HashMap::new()),
         worker_telemetry: Mutex::new(HashMap::new()),
+        rejected_share_reasons: Mutex::new(HashMap::new()),
         source_admission: PoolSourceAdmission::new(config.max_connections_per_source),
         share_verification: ShareVerificationGate::new(
             config.max_concurrent_share_verifications,
             config.max_queued_share_verifications,
         ),
+        share_batcher: (config.share_batch_size > 1 || replay_workers > 1).then(|| {
+            ShareBatcher::new(
+                config.share_batch_size,
+                config.share_batch_wait,
+                config.max_queued_share_verifications,
+                replay_workers,
+            )
+        }),
         next_connection_id: AtomicU64::new(0),
         next_session_id: AtomicU64::new(next_session_id),
         network_id,
@@ -2626,6 +4028,7 @@ pub fn spawn_pool_server(
         test_credit_atoms_per_share: config.test_credit_atoms_per_share,
         payout_policy: config.payout_policy,
         pplns_policy: config.pplns_policy,
+        bonus_policy: config.bonus_policy,
         max_connections: config.max_connections,
         allow_public_clients: config.allow_public_clients,
         allow_address_only_payouts: config.allow_address_only_payouts,
@@ -2633,18 +4036,129 @@ pub fn spawn_pool_server(
         production_v4_share_verifier: config.production_v4_share_verifier,
         tls,
         startup_nonce,
+        payout_pause: PayoutPause::default(),
     });
     reconcile_pool_blocks_with_recovery(&shared, true)?;
     reconcile_pool_payouts(&shared, true)?;
+    // One batch thread per replay worker, all taking batches from one queue.
+    let mut share_batch_threads = Vec::new();
+    if shared.share_batcher.is_some() {
+        for worker in 0..replay_workers {
+            let runtime = Arc::clone(&shared);
+            share_batch_threads.push(
+                thread::Builder::new()
+                    .name(format!("cmfd-pool-share-batch-{worker}"))
+                    .spawn(move || run_share_batches(&runtime, worker))?,
+            );
+        }
+    }
     let runtime = Arc::clone(&shared);
     let thread = thread::Builder::new()
         .name("cmfd-pool-listener".to_owned())
         .spawn(move || pool_listener(listener, runtime))?;
+    // Later tip changes reconcile on this thread, never on the listener or a
+    // share thread: a payout lookup or ledger write must not stall accepts.
+    let runtime = Arc::clone(&shared);
+    let reconcile_thread = thread::Builder::new()
+        .name("cmfd-pool-reconcile".to_owned())
+        .spawn(move || run_reconciliations(&runtime))?;
     Ok(PoolServerHandle {
         address,
         shared,
         thread: Some(thread),
+        share_batch_threads,
+        reconcile_thread: Some(reconcile_thread),
     })
+}
+
+/// The reconcile thread: after each tip change it reconciles pool blocks and
+/// payouts once, logging a failure and serving the next request, until `stop`.
+fn run_reconciliations(shared: &SharedServer) -> Result<(), PoolError> {
+    while !shared.stop.load(Ordering::Acquire) {
+        let Some(covered) = shared
+            .reconcile
+            .take_request(&shared.stop, POOL_ACCEPT_POLL)?
+        else {
+            continue;
+        };
+        if let Err(error) = reconcile_pool_blocks(shared) {
+            tracing::warn!(%error, "pool block reconciliation failed; retrying on the next tip change");
+        }
+        if let Err(error) = reconcile_pool_payouts(shared, true) {
+            tracing::warn!(%error, "pool payout reconciliation failed; retrying on the next tip change");
+        }
+        shared.reconcile.complete(covered)?;
+    }
+    Ok(())
+}
+
+/// A batch thread: replays queued shares together on replay worker `worker`.
+fn run_share_batches(shared: &SharedServer, worker: usize) -> Result<(), PoolError> {
+    let (Some(batcher), Some(verifier)) = (
+        &shared.share_batcher,
+        shared.production_v4_share_verifier.as_deref(),
+    ) else {
+        return Ok(());
+    };
+    batcher.run(&shared.stop, |batch| {
+        let requests = batch
+            .iter()
+            .map(|share| ProductionV4PoolShareRequest {
+                template: &share.payload.mining.template,
+                nonce: share.nonce,
+                share_target: share.payload.wire.share_target,
+            })
+            .collect::<Vec<_>>();
+        let started = Instant::now();
+        let results = evaluate_batch_with_retry(verifier, worker, &requests);
+        tracing::debug!(
+            worker,
+            shares = batch.len(),
+            seconds = started.elapsed().as_secs_f64(),
+            "pool share batch checked"
+        );
+        results
+    })
+}
+
+/// Checks a batch on `worker`; shares that failed because the replay worker
+/// failed are retried once on the next worker (or the same one, restarted,
+/// when there is only one) if the failure came quickly. A hang that ran into
+/// the worker deadline is not retried: its miners have already moved on.
+fn evaluate_batch_with_retry(
+    verifier: &dyn ProductionV4PoolShareVerifier,
+    worker: usize,
+    requests: &[ProductionV4PoolShareRequest<'_>],
+) -> Vec<Result<ProductionV4PoolShareEvaluation, PoolError>> {
+    let started = Instant::now();
+    let mut results = verifier.evaluate_batch_on(worker, requests);
+    let failed = results
+        .iter()
+        .enumerate()
+        .filter(|(_, result)| matches!(result, Err(PoolError::ProductionV4Replay(_))))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    if failed.is_empty() || started.elapsed() >= POOL_SHARE_BATCH_RETRY_WINDOW {
+        return results;
+    }
+    let retry_worker = (worker + 1) % verifier.replay_workers().max(1);
+    tracing::warn!(
+        worker,
+        retry_worker,
+        shares = failed.len(),
+        "pool share batch failed on its replay worker; retrying once"
+    );
+    let retry = failed
+        .iter()
+        .map(|&index| requests[index])
+        .collect::<Vec<_>>();
+    for (index, result) in failed
+        .into_iter()
+        .zip(verifier.evaluate_batch_on(retry_worker, &retry))
+    {
+        results[index] = result;
+    }
+    results
 }
 
 fn ensure_pool_profile_supported(
@@ -2653,10 +4167,14 @@ fn ensure_pool_profile_supported(
 ) -> Result<(), PoolError> {
     match profile.proof {
         ProofProfile::ProductionV3 => Err(PoolError::ProductionV3Unsupported),
-        ProofProfile::ProductionV4 if !has_production_v4_share_verifier => {
+        ProofProfile::ProductionV4 | ProofProfile::ProductionV4Direct
+            if !has_production_v4_share_verifier =>
+        {
             Err(PoolError::ProductionV4Unsupported)
         }
-        ProofProfile::ProductionV4 | ProofProfile::DevnetV2Reference => Ok(()),
+        ProofProfile::ProductionV4
+        | ProofProfile::ProductionV4Direct
+        | ProofProfile::DevnetV2Reference => Ok(()),
     }
 }
 
@@ -2708,13 +4226,22 @@ fn pool_listener(listener: TcpListener, shared: Arc<SharedServer>) -> Result<(),
                         .name("cmfd-pool-session".to_owned())
                         .spawn(move || {
                             let _guard = connection_guard;
-                            if let Err(error) =
-                                handle_connection(stream, Arc::clone(&connection_shared))
-                                && is_pool_source_failure(&error)
-                            {
-                                connection_shared
-                                    .source_admission
-                                    .record_failure(source, Instant::now());
+                            match handle_connection(stream, peer, Arc::clone(&connection_shared)) {
+                                Ok(()) => tracing::debug!(peer = %peer, "miner disconnected"),
+                                Err(error) if is_pool_source_failure(&error) => {
+                                    tracing::debug!(peer = %peer, error = %error, "miner session rejected");
+                                    connection_shared
+                                        .source_admission
+                                        .record_failure(source, Instant::now());
+                                }
+                                // A pool-side failure (verifier, proof worker, ledger, node)
+                                // closes the miner's session; say so, or operators only see
+                                // unexplained reconnects.
+                                Err(error) => tracing::warn!(
+                                    peer = %peer,
+                                    error = %error,
+                                    "miner session closed by a pool-side error"
+                                ),
                             }
                         })?,
                 );
@@ -2836,7 +4363,11 @@ fn is_pool_source_failure(error: &PoolError) -> bool {
     )
 }
 
-fn handle_connection(stream: TcpStream, shared: Arc<SharedServer>) -> Result<(), PoolError> {
+fn handle_connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    shared: Arc<SharedServer>,
+) -> Result<(), PoolError> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(POOL_READ_TIMEOUT))?;
     stream.set_write_timeout(Some(POOL_WRITE_TIMEOUT))?;
@@ -2846,12 +4377,14 @@ fn handle_connection(stream: TcpStream, shared: Arc<SharedServer>) -> Result<(),
     let mut stream = StreamOwned::new(connection, stream);
     let handshake_deadline = checked_pool_deadline(Instant::now(), POOL_HANDSHAKE_TIMEOUT)?;
     let authentication_nonce = random_nonce()?;
+    let offered_job = current_job(&shared)?;
+    let session_fingerprint = pool_job_fingerprint(&shared, offered_job.challenge.height);
     write_frame(
         &mut stream,
         &ServerMessage::AuthChallenge {
             protocol_version: POOL_PROTOCOL_VERSION,
             network_id: shared.network_id,
-            consensus_fingerprint: shared.consensus_fingerprint,
+            consensus_fingerprint: session_fingerprint,
             nonce: authentication_nonce,
         },
     )?;
@@ -2882,7 +4415,7 @@ fn handle_connection(stream: TcpStream, shared: Arc<SharedServer>) -> Result<(),
                 )?;
                 return Err(PoolError::NetworkMismatch);
             }
-            if consensus_fingerprint != shared.consensus_fingerprint {
+            if consensus_fingerprint != session_fingerprint {
                 send_error(
                     &mut stream,
                     "fingerprint_mismatch",
@@ -2891,7 +4424,7 @@ fn handle_connection(stream: TcpStream, shared: Arc<SharedServer>) -> Result<(),
                 return Err(PoolError::FingerprintMismatch);
             }
             validate_worker(&worker)?;
-            if VerifyingKey::from_bytes(&payout).is_err() {
+            if VerifyingKey::from_slice(&payout).is_err() {
                 send_error(
                     &mut stream,
                     "payout_authentication_failed",
@@ -2927,8 +4460,26 @@ fn handle_connection(stream: TcpStream, shared: Arc<SharedServer>) -> Result<(),
         }
     };
 
-    let session_id = shared.next_session_id.fetch_add(1, Ordering::AcqRel);
-    register_session(&shared.ledger, session_id, worker, payout)?;
+    if pool_job_fingerprint(&shared, current_job(&shared)?.challenge.height) != session_fingerprint
+    {
+        return Ok(());
+    }
+
+    // A fresh ID is only used when no disconnected session of this worker
+    // and payout can be reconnected; an unused ID leaves a harmless gap.
+    let session_id = register_session(
+        &shared.ledger,
+        shared.next_session_id.fetch_add(1, Ordering::AcqRel),
+        worker.clone(),
+        payout,
+    )?;
+    tracing::debug!(
+        session = session_id,
+        worker = %worker,
+        payout = %hex::encode(payout),
+        peer = %peer,
+        "miner connected"
+    );
     let _session_guard = SessionGuard {
         ledger: &shared.ledger,
         worker_telemetry: &shared.worker_telemetry,
@@ -2939,30 +4490,49 @@ fn handle_connection(stream: TcpStream, shared: Arc<SharedServer>) -> Result<(),
         &ServerMessage::HelloAck {
             protocol_version: POOL_PROTOCOL_VERSION,
             network_id: shared.network_id,
-            consensus_fingerprint: shared.consensus_fingerprint,
+            consensus_fingerprint: session_fingerprint,
             session_id,
             accounting_semantics: POOL_ACCOUNTING_SEMANTICS.to_owned(),
             persistence: ledger_persistence(&shared.ledger).to_owned(),
         },
     )?;
-    write_frame(
-        &mut stream,
-        &ServerMessage::Job {
-            job: current_job(&shared)?,
-        },
-    )?;
+    let initial_job = current_job(&shared)?;
+    if pool_job_fingerprint(&shared, initial_job.challenge.height) != session_fingerprint {
+        return Ok(());
+    }
+    let mut sent_job_id = initial_job.job_id;
+    write_frame(&mut stream, &ServerMessage::Job { job: initial_job })?;
     stream.sock.set_read_timeout(Some(POOL_READ_TIMEOUT))?;
 
     let mut message_count = 0_u64;
     let mut share_rate = ShareRateLimiter::new(Instant::now());
+    let mut frame_reader = FrameReadState::default();
     while !shared.stop.load(Ordering::Acquire) {
-        rotate_if_tip_changed(&shared)?;
-        let message = match read_frame_interruptible::<_, ClientMessage>(&mut stream, &shared.stop)
+        let message = match read_frame_stateful::<_, ClientMessage>(&mut stream, &mut frame_reader)
         {
             Ok(message) => message,
             Err(PoolError::ConnectionClosed) => return Ok(()),
+            Err(PoolError::Io(error)) if is_timeout(&error) => {
+                // The listener rotates the job as soon as the tip changes.
+                // Push the replacement now so miners stop searching a stale
+                // parent instead of learning about it only with their next share.
+                let job = current_job(&shared)?;
+                if pool_job_fingerprint(&shared, job.challenge.height) != session_fingerprint {
+                    return Ok(());
+                }
+                if job.job_id != sent_job_id {
+                    sent_job_id = job.job_id;
+                    write_frame(&mut stream, &ServerMessage::Job { job })?;
+                }
+                continue;
+            }
             Err(error) => return Err(error),
         };
+        if pool_job_fingerprint(&shared, current_job(&shared)?.challenge.height)
+            != session_fingerprint
+        {
+            return Ok(());
+        }
         message_count = message_count
             .checked_add(1)
             .ok_or(PoolError::MessageCountLimit)?;
@@ -2996,13 +4566,35 @@ fn handle_connection(stream: TcpStream, shared: Arc<SharedServer>) -> Result<(),
         // its next frame. Rotate again immediately before classifying work.
         rotate_if_tip_changed(&shared)?;
         let before = current_job(&shared)?;
+        if pool_job_fingerprint(&shared, before.challenge.height) != session_fingerprint {
+            return Ok(());
+        }
         let result = if share_rate.allow(Instant::now()) {
-            process_share(&shared, session_id, job_id, nonce)?
+            match process_share(&shared, session_id, job_id, nonce) {
+                Ok(result) => result,
+                Err(error) => {
+                    // A chain-winning share whose proof worker fails ends up here;
+                    // without this line it vanished as a silent disconnect.
+                    tracing::warn!(
+                        session = session_id,
+                        peer = %peer,
+                        height = before.challenge.height,
+                        nonce,
+                        error = %error,
+                        "share evaluation failed; closing the miner session"
+                    );
+                    return Err(error);
+                }
+            }
         } else {
             retryable_result(&shared, session_id, job_id, nonce, "share_rate_limited")?
         };
         let after = current_job(&shared)?;
-        if before.job_id != after.job_id || job_id != before.job_id {
+        if pool_job_fingerprint(&shared, after.challenge.height) != session_fingerprint {
+            return Ok(());
+        }
+        if before.job_id != after.job_id || job_id != before.job_id || after.job_id != sent_job_id {
+            sent_job_id = after.job_id;
             write_frame(&mut stream, &ServerMessage::Job { job: after })?;
         }
         write_frame(&mut stream, &ServerMessage::ShareResult { result })?;
@@ -3086,6 +4678,7 @@ fn process_share(
     job_id: [u8; 32],
     nonce: u64,
 ) -> Result<PoolShareResult, PoolError> {
+    let processing_started = Instant::now();
     let active = {
         let state = shared
             .state
@@ -3096,31 +4689,64 @@ fn process_share(
     if job_id != active.wire.job_id {
         return rejected_result(shared, session_id, job_id, nonce, "stale_job");
     }
-    let Some(_verification_permit) = shared.share_verification.acquire(&shared.stop)? else {
-        return retryable_result(shared, session_id, job_id, nonce, "share_verifier_busy");
+    let evaluation_started = Instant::now();
+    let evaluation = match &shared.share_batcher {
+        Some(batcher) => {
+            let Some(evaluation) = batcher.submit(&shared.stop, Arc::clone(&active), nonce)? else {
+                return retryable_result(shared, session_id, job_id, nonce, "share_verifier_busy");
+            };
+            verified_production_v4_share(&active.mining.template, evaluation)?
+        }
+        None => {
+            let Some(_verification_permit) = shared.share_verification.acquire(&shared.stop)?
+            else {
+                return retryable_result(shared, session_id, job_id, nonce, "share_verifier_busy");
+            };
+            evaluate_pool_share(shared, &active, nonce)?
+        }
     };
-    let evaluation = evaluate_pool_share(shared, &active, nonce)?;
-    drop(_verification_permit);
+    let share_evaluation_seconds = evaluation_started.elapsed().as_secs_f64();
     if evaluation.work_digest > active.wire.share_target {
         return rejected_result(shared, session_id, job_id, nonce, "low_difficulty_share");
     }
     let block = if let Some(proof) = &evaluation.chain_proof {
-        let Some(block) = active.mining.build_block_if_chain_valid(proof)? else {
-            return rejected_result(shared, session_id, job_id, nonce, "invalid_chain_proof");
-        };
-        Some(block)
+        match active.mining.build_block_if_chain_valid(proof) {
+            Ok(Some(block)) => Some(block),
+            Ok(None) => {
+                log_pool_block(&active, nonce, "invalid_chain_proof", None);
+                return rejected_result(shared, session_id, job_id, nonce, "invalid_chain_proof");
+            }
+            Err(error) => {
+                log_pool_block(
+                    &active,
+                    nonce,
+                    &format!("verification_error: {error}"),
+                    None,
+                );
+                return Err(error.into());
+            }
+        }
     } else {
         None
     };
 
     // Evaluation is intentionally outside the node lock. Recheck the active
     // parent afterwards, then keep the node lock through duplicate reservation
-    // and ledger credit so P2P cannot advance the tip between those steps.
+    // (and, for a block, its pending ledger reservation) so P2P cannot advance
+    // the tip between those steps.
     let node = shared
         .node
         .lock()
         .map_err(|_| PoolError::SharedStatePoisoned)?;
     if node.state.tip() != active.wire.challenge.previous_block {
+        if block.is_some() {
+            log_pool_block(
+                &active,
+                nonce,
+                "stale_before_reservation",
+                Some(node.state.tip()),
+            );
+        }
         drop(node);
         rotate_if_tip_changed(shared)?;
         return rejected_result(shared, session_id, job_id, nonce, "stale_job");
@@ -3146,6 +4772,11 @@ fn process_share(
     };
 
     let Some(block) = block else {
+        // The share was checked against the current tip above. Persisting its
+        // credit rewrites the whole ledger, so do it without the node lock:
+        // holding the lock here starved block import under many miners and
+        // left the pool mining on stale parents.
+        drop(node);
         let session = record_accepted_share(
             &shared.ledger,
             session_id,
@@ -3153,7 +4784,7 @@ fn process_share(
             shared.pplns_policy,
             active.wire.share_target,
         )?;
-        drop(node);
+        shared.round_accepted_shares.fetch_add(1, Ordering::AcqRel);
         return Ok(PoolShareResult {
             job_id,
             nonce,
@@ -3185,6 +4816,12 @@ fn process_share(
         shared.pplns_policy,
     )?;
 
+    // The block's work check can use the pool's own replay of it instead of
+    // running it again: that result comes from the evaluation above, never
+    // from the block or the miner.
+    if let Some(replay) = evaluation.replay {
+        node.record_pool_replay(replay);
+    }
     // A ProductionV3 proof and side-branch reconstruction can take seconds.
     // Release the shared node before the bounded verifier worker runs; the
     // revision-bound helper rechecks the authoritative chain on commit.
@@ -3192,14 +4829,21 @@ fn process_share(
     let node_submission_started = Instant::now();
     loop {
         match submit_shared_tip_block(&shared.node, (*block).clone(), unix_time_seconds()?) {
-            Ok(_) => break,
+            Ok(_) => {
+                log_pool_block(&active, nonce, "accepted", None);
+                shared.round_accepted_shares.store(0, Ordering::Release);
+                break;
+            }
             Err(NodeError::StaleBlockAdmission | NodeError::UnknownParent(_)) => {
+                log_pool_block(&active, nonce, "stale_at_submission", None);
                 discard_pending_pool_block(&shared.ledger, block_credit.block_id)?;
                 rotate_if_tip_changed(shared)?;
                 return rejected_result(shared, session_id, job_id, nonce, "stale_job");
             }
             Err(NodeError::DuplicateBlock(_)) => {
-                reconcile_pool_blocks(shared)?;
+                log_pool_block(&active, nonce, "duplicate", None);
+                shared.round_accepted_shares.store(0, Ordering::Release);
+                reconcile_pool_blocks_without_funding(shared, false)?;
                 let session = pool_block_session_snapshot(&shared.ledger, block_credit.block_id)?;
                 rotate_if_tip_changed(shared)?;
                 return Ok(PoolShareResult {
@@ -3211,8 +4855,16 @@ fn process_share(
                     session,
                 });
             }
+            // A busy verifier, a work check that cannot run yet, and a halted
+            // node are all retried while the block still extends the tip: a
+            // found block is never discarded for those reasons.
             Err(
-                NodeError::ProofVerificationQueueFull | NodeError::ProofVerificationQueueTimeout,
+                error @ (NodeError::ProofVerificationQueueFull
+                | NodeError::ProofVerificationQueueTimeout
+                | NodeError::WorkCheckUnavailable
+                | NodeError::WorkCheckPending
+                | NodeError::WorkCheckRequired
+                | NodeError::WorkRuleHalted),
             ) => {
                 if shared.stop.load(Ordering::Acquire) {
                     if nonce_reserved {
@@ -3229,13 +4881,15 @@ fn process_share(
                     .tip()
                     == active.wire.challenge.previous_block;
                 if !parent_is_current {
+                    log_pool_block(&active, nonce, "stale_while_verifier_busy", None);
                     discard_pending_pool_block(&shared.ledger, block_credit.block_id)?;
                     rotate_if_tip_changed(shared)?;
                     return rejected_result(shared, session_id, job_id, nonce, "stale_job");
                 }
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(pool_block_retry_pause(&error));
             }
             Err(error) if error.client_error().retryable => {
+                log_pool_block(&active, nonce, &format!("verifier_busy: {error}"), None);
                 if nonce_reserved {
                     release_valid_share(&active, nonce)?;
                 }
@@ -3243,7 +4897,8 @@ fn process_share(
                 return retryable_result(shared, session_id, job_id, nonce, "verifier_busy");
             }
             Err(error) => {
-                reconcile_pool_blocks_with_recovery(shared, true)?;
+                log_pool_block(&active, nonce, &format!("submit_error: {error}"), None);
+                reconcile_pool_blocks_without_funding(shared, true)?;
                 return Err(PoolError::Node(error));
             }
         }
@@ -3254,9 +4909,21 @@ fn process_share(
         block_credit.block_id,
         PoolBlockState::Canonical,
         1,
+        shared.bonus_rate_bps(),
     )?;
     let node_submission_seconds = node_submission_started.elapsed().as_secs_f64();
     rotate_if_tip_changed(shared)?;
+    crate::pool_timing::AcceptanceTiming {
+        network_id: shared.network_id,
+        height: block_credit.height,
+        parent: block_credit.parent,
+        block_id: block_credit.block_id,
+        nonce,
+        share_evaluation_seconds,
+        node_submission_seconds,
+        total_acceptance_seconds: processing_started.elapsed().as_secs_f64(),
+    }
+    .record();
     if std::env::var("CMFD_DROPOUT_REHEARSAL_TELEMETRY").as_deref() == Ok("1") {
         eprintln!(
             "CMFD_DROPOUT_POOL_ADMISSION {}",
@@ -3280,6 +4947,29 @@ fn process_share(
     })
 }
 
+/// Every chain-winning share is rare and valuable; record what happened to it.
+fn log_pool_block(active: &ActiveJob, nonce: u64, outcome: &str, node_tip: Option<[u8; 32]>) {
+    tracing::warn!(
+        height = active.wire.challenge.height,
+        parent = %hex::encode(&active.wire.challenge.previous_block[..8]),
+        node_tip = %node_tip.map(|tip| hex::encode(&tip[..8])).unwrap_or_default(),
+        nonce,
+        outcome,
+        "pool block candidate"
+    );
+}
+
+/// How long a found block waits before it is submitted again: briefly for a
+/// busy proof queue, longer while the block's work cannot be checked yet.
+fn pool_block_retry_pause(error: &NodeError) -> Duration {
+    match error {
+        NodeError::ProofVerificationQueueFull | NodeError::ProofVerificationQueueTimeout => {
+            Duration::from_millis(10)
+        }
+        _ => Duration::from_millis(250),
+    }
+}
+
 fn rejected_result(
     shared: &SharedServer,
     session_id: u64,
@@ -3288,6 +4978,17 @@ fn rejected_result(
     code: &str,
 ) -> Result<PoolShareResult, PoolError> {
     let session = credit_rejected_share(&shared.ledger, session_id, code == "stale_job")?;
+    record_rejected_share_reason(shared, session_id, code)?;
+    // One line per rejected share so operators can see why a miner's shares fail.
+    tracing::info!(
+        session = session_id,
+        worker = %session.worker,
+        payout = %session.payout,
+        job = %hex::encode(&job_id[..8]),
+        nonce,
+        reason = code,
+        "pool share rejected"
+    );
     Ok(PoolShareResult {
         job_id,
         nonce,
@@ -3296,6 +4997,28 @@ fn rejected_result(
         code: code.to_owned(),
         session,
     })
+}
+
+fn record_rejected_share_reason(
+    shared: &SharedServer,
+    session_id: u64,
+    code: &str,
+) -> Result<(), PoolError> {
+    let mut reasons = shared
+        .rejected_share_reasons
+        .lock()
+        .map_err(|_| PoolError::SharedStatePoisoned)?;
+    if reasons.len() >= MAX_REJECTED_SHARE_REASON_SESSIONS && !reasons.contains_key(&session_id) {
+        reasons.clear();
+    }
+    let entry = reasons.entry(session_id).or_default();
+    match code {
+        "low_difficulty_share" => entry.low_difficulty = entry.low_difficulty.saturating_add(1),
+        "duplicate_share" => entry.duplicate = entry.duplicate.saturating_add(1),
+        "invalid_chain_proof" => entry.invalid_proof = entry.invalid_proof.saturating_add(1),
+        _ => {}
+    }
+    Ok(())
 }
 
 fn retryable_result(
@@ -3317,6 +5040,28 @@ fn retryable_result(
             .get(&session_id)
             .ok_or_else(|| PoolError::InvalidMessage("unknown session".to_owned()))?,
     )?;
+    // Miners count these as rejected too. Rate-limited shares are not bounded
+    // by the share rate, so they are logged only at debug level.
+    if code == "share_rate_limited" {
+        tracing::debug!(
+            session = session_id,
+            worker = %session.worker,
+            reason = code,
+            retryable = true,
+            "pool share rejected"
+        );
+    } else {
+        tracing::info!(
+            session = session_id,
+            worker = %session.worker,
+            payout = %session.payout,
+            job = %hex::encode(&job_id[..8]),
+            nonce,
+            reason = code,
+            retryable = true,
+            "pool share rejected"
+        );
+    }
     Ok(PoolShareResult {
         job_id,
         nonce,
@@ -3401,10 +5146,38 @@ fn rotate_if_tip_changed(shared: &Arc<SharedServer>) -> Result<bool, PoolError> 
         }
     };
     if changed {
-        reconcile_pool_blocks(shared)?;
-        reconcile_pool_payouts(shared, true)?;
+        // Reconciliation reads blocks and writes the ledger; it runs on the
+        // reconcile thread so this caller (listener or share thread) returns
+        // to its miners at once.
+        shared.reconcile.request()?;
     }
     Ok(changed)
+}
+
+/// How the chain currently sees a pool block. A block the node no longer
+/// holds is `Unknown` while the chain could still change at its height, and
+/// `Orphaned` once it is at or below the prune point or
+/// `POOL_LEDGER_RETIRE_CONFIRMATIONS` deep, so a block lost with a dropped
+/// branch is retired instead of staying unknown forever.
+fn classify_pool_block(
+    canonical_confirmations: Option<u64>,
+    held_by_node: bool,
+    pruned_height: Option<u64>,
+    chain_height: u64,
+    height: u64,
+) -> (PoolBlockState, u64) {
+    if let Some(confirmations) = canonical_confirmations {
+        (PoolBlockState::Canonical, confirmations)
+    } else if held_by_node
+        // A prune drops side blocks at or below the prune height, and the
+        // active chain there can no longer change.
+        || pruned_height.is_some_and(|pruned| height <= pruned)
+        || chain_height.saturating_sub(height) >= POOL_LEDGER_RETIRE_CONFIRMATIONS
+    {
+        (PoolBlockState::Orphaned, 0)
+    } else {
+        (PoolBlockState::Unknown, 0)
+    }
 }
 
 fn reconcile_pool_blocks(shared: &SharedServer) -> Result<(), PoolError> {
@@ -3415,47 +5188,217 @@ fn reconcile_pool_blocks_with_recovery(
     shared: &SharedServer,
     recover_missing_pending: bool,
 ) -> Result<(), PoolError> {
+    let mut node = shared
+        .node
+        .lock()
+        .map_err(|_| PoolError::SharedStatePoisoned)?;
+    // Funding registered this tick is available to a block maturing this
+    // tick. This path also runs for pools without automatic payouts, and
+    // `reconcile_pool_payouts` always follows it, so the scan runs once per
+    // tick. A failed scan is retried next tick and never stops block
+    // reconciliation.
+    if let Some(policy) = shared.bonus_policy
+        && let Err(error) = credit_bonus_funding(&shared.ledger, &mut node, policy)
+    {
+        tracing::warn!(%error, "bonus funding scan failed; retrying on the next tick");
+    }
+    reconcile_pool_blocks_for_node(
+        &shared.ledger,
+        &node,
+        recover_missing_pending,
+        shared.bonus_rate_bps(),
+    )
+}
+
+/// Block reconciliation without the bonus funding scan, for a share thread
+/// answering a miner: it reads no block. The tip change it follows queues a
+/// full run, scan included, on the reconcile thread.
+fn reconcile_pool_blocks_without_funding(
+    shared: &SharedServer,
+    recover_missing_pending: bool,
+) -> Result<(), PoolError> {
     let node = shared
         .node
         .lock()
         .map_err(|_| PoolError::SharedStatePoisoned)?;
-    reconcile_pool_blocks_for_node(&shared.ledger, &node, recover_missing_pending)
+    reconcile_pool_blocks_for_node(
+        &shared.ledger,
+        &node,
+        recover_missing_pending,
+        shared.bonus_rate_bps(),
+    )
+}
+
+/// The node's tip and the chain height the ledger last reconciled against,
+/// when the node is still below it: after a restart or a fresh sync the node
+/// reports fewer confirmations than the ledger has already seen, which is not
+/// a reorganization. Reconciliation and payouts wait until it has caught up.
+fn node_behind_ledger(ledger: &Ledger, node: &Node) -> Option<(u64, u64)> {
+    let tip = node.state.next_height().saturating_sub(1);
+    (tip < ledger.observed_chain_height).then_some((tip, ledger.observed_chain_height))
+}
+
+/// Registers the sponsor's confirmed transfers into the pool wallet as bonus
+/// reserve funding, once per transaction. Each call scans at most
+/// `POOL_BONUS_SCAN_BLOCKS_PER_PASS` heights up to the newest height with
+/// `POOL_BONUS_FUNDING_CONFIRMATIONS` confirmations and records how far it
+/// got; the next call continues from there. A mark whose block left the
+/// active chain restarts `COINBASE_MATURITY` heights lower. Without a mark the
+/// scan starts at `scan_from_height`, or at the confirmed tip when unset, so
+/// transfers sent before the bonus was enabled are only counted when the
+/// operator passes their height. Once `POOL_MAX_BONUS_FUNDING_RECORDS`
+/// transfers are registered, further ones are logged and skipped. The caller
+/// holds the node lock.
+fn credit_bonus_funding(
+    ledger: &DurableLedger,
+    node: &mut Node,
+    policy: PoolBonusPolicy,
+) -> Result<(), PoolError> {
+    let (mark, behind) = {
+        let state = ledger
+            .state
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)?;
+        (state.bonus_scan, node_behind_ledger(&state, node).is_some())
+    };
+    if behind {
+        return Ok(());
+    }
+    let chain_height = node.state.next_height().saturating_sub(1);
+    let Some(confirmed_tip) = chain_height.checked_sub(POOL_BONUS_FUNDING_CONFIRMATIONS - 1) else {
+        return Ok(());
+    };
+    let start = match mark {
+        Some(mark) if node.active_block_id_at(mark.height) == Some(mark.block_id) => {
+            mark.height.saturating_add(1)
+        }
+        Some(mark) => mark.height.saturating_sub(COINBASE_MATURITY),
+        None => policy.scan_from_height.unwrap_or(confirmed_tip),
+    };
+    if start > confirmed_tip {
+        return Ok(());
+    }
+    let end = confirmed_tip.min(start.saturating_add(POOL_BONUS_SCAN_BLOCKS_PER_PASS - 1));
+    let Some(block_id) = node.active_block_id_at(end) else {
+        return Ok(());
+    };
+    let transfers = node
+        .sponsor_transfers_to_wallet(policy.sponsor, start, end)
+        .map_err(PoolError::Node)?;
+    let (registered, skipped) = ledger.transaction(|ledger| {
+        let mut registered = Vec::new();
+        let mut skipped = Vec::new();
+        for transfer in &transfers {
+            if ledger.bonus_funding.contains_key(&transfer.txid) {
+                continue;
+            }
+            // A full record table skips the transfer rather than failing
+            // every later scan at the same height; the mark still advances.
+            if ledger.bonus_funding.len() >= POOL_MAX_BONUS_FUNDING_RECORDS {
+                skipped.push(*transfer);
+                continue;
+            }
+            ledger.bonus_funded_atoms = checked_ledger_add(
+                ledger.bonus_funded_atoms,
+                transfer.amount_atoms,
+                "bonus funded atoms",
+            )?;
+            ledger.bonus_reserve_atoms = checked_ledger_add(
+                ledger.bonus_reserve_atoms,
+                transfer.amount_atoms,
+                "bonus reserve atoms",
+            )?;
+            ledger.bonus_funding.insert(
+                transfer.txid,
+                BonusFundingRecord {
+                    height: transfer.height,
+                    amount_atoms: transfer.amount_atoms,
+                },
+            );
+            registered.push((*transfer, ledger.bonus_reserve_atoms));
+        }
+        ledger.bonus_scan = Some(BonusScanMark {
+            height: end,
+            block_id,
+        });
+        Ok((registered, skipped))
+    })?;
+    for (transfer, reserve_atoms) in registered {
+        tracing::info!(
+            txid = %hex::encode(transfer.txid),
+            amount_atoms = transfer.amount_atoms,
+            height = transfer.height,
+            reserve_atoms,
+            "bonus reserve funded"
+        );
+    }
+    for transfer in skipped {
+        tracing::warn!(
+            txid = %hex::encode(transfer.txid),
+            amount_atoms = transfer.amount_atoms,
+            height = transfer.height,
+            cap = POOL_MAX_BONUS_FUNDING_RECORDS,
+            "bonus funding record cap reached; transfer not registered"
+        );
+    }
+    tracing::debug!(
+        from_height = start,
+        to_height = end,
+        transfers = transfers.len(),
+        "bonus funding scan"
+    );
+    Ok(())
 }
 
 fn reconcile_pool_blocks_for_node(
     ledger: &DurableLedger,
     node: &Node,
     recover_missing_pending: bool,
+    bonus_rate_bps: u16,
 ) -> Result<(), PoolError> {
-    let block_ids = ledger
-        .state
-        .lock()
-        .map_err(|_| PoolError::SharedStatePoisoned)?
-        .blocks
-        .keys()
-        .copied()
-        .collect::<Vec<_>>();
-    if block_ids.is_empty() {
+    let blocks = {
+        let state = ledger
+            .state
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)?;
+        if let Some((tip, seen)) = node_behind_ledger(&state, node) {
+            tracing::warn!(
+                node_height = tip,
+                ledger_height = seen,
+                "pool reconciliation deferred until the node catches up with the chain the ledger last saw"
+            );
+            return Ok(());
+        }
+        state
+            .blocks
+            .iter()
+            .map(|(block_id, record)| (*block_id, record.height))
+            .collect::<Vec<_>>()
+    };
+    if blocks.is_empty() {
         return Ok(());
     }
-    let updates = block_ids
+    let pruned_height = node.prune_height();
+    let chain_height = node.state.next_height().saturating_sub(1);
+    let updates = blocks
         .into_iter()
-        .map(|block_id| {
-            if let Some(confirmations) = node.active_chain_confirmations(block_id) {
-                (block_id, PoolBlockState::Canonical, confirmations)
-            } else if node.contains_block(block_id) {
-                (block_id, PoolBlockState::Orphaned, 0)
-            } else {
-                (block_id, PoolBlockState::Unknown, 0)
-            }
+        .map(|(block_id, height)| {
+            let (state, confirmations) = classify_pool_block(
+                node.active_chain_confirmations(block_id),
+                node.contains_block(block_id),
+                pruned_height,
+                chain_height,
+                height,
+            );
+            (block_id, state, confirmations)
         })
         .collect::<Vec<_>>();
-    let changed = {
+    let (changed, retired) = {
         let ledger = ledger
             .state
             .lock()
             .map_err(|_| PoolError::SharedStatePoisoned)?;
-        updates.iter().any(|(block_id, state, confirmations)| {
+        let changed = updates.iter().any(|(block_id, state, confirmations)| {
             ledger.blocks.get(block_id).is_some_and(|record| {
                 if record.state == PoolBlockState::Pending {
                     *state != PoolBlockState::Unknown || recover_missing_pending
@@ -3476,12 +5419,26 @@ fn reconcile_pool_blocks_for_node(
                                 .is_some_and(|pplns| !pplns.distributed))
                 }
             })
-        })
+        });
+        let retired = if changed {
+            settled_pool_records(
+                &ledger,
+                &updates,
+                node.state.next_height().saturating_sub(1),
+            )
+        } else {
+            RetiredPoolRecords::default()
+        };
+        (changed, retired)
     };
     if !changed {
         return Ok(());
     }
+    // The archive is appended before the live ledger forgets a record, so an
+    // interruption can only leave a record in both places, never in neither.
+    ledger.archive(&retired)?;
     ledger.transaction(|ledger| {
+        ledger.observed_chain_height = ledger.observed_chain_height.max(chain_height);
         for (block_id, state, confirmations) in updates {
             let record = *ledger.blocks.get(&block_id).ok_or_else(|| {
                 PoolError::LedgerCorrupt("pool block disappeared during reconciliation".to_owned())
@@ -3503,12 +5460,163 @@ fn reconcile_pool_blocks_for_node(
             record.state = state;
             record.confirmations = confirmations;
             if state == PoolBlockState::Canonical && confirmations >= COINBASE_MATURITY {
-                distribute_mature_pplns_block(ledger, block_id)?;
+                distribute_mature_pplns_block(ledger, block_id, bonus_rate_bps)?;
             }
             payout_protection::observe_backing(ledger, node, block_id)?;
         }
-        Ok(())
+        retire_pool_records(ledger, &retired)
     })
+}
+
+#[derive(Default)]
+struct RetiredPoolRecords {
+    blocks: Vec<([u8; 32], BlockRecord, Option<PplnsBlockRecord>)>,
+    payout_transactions: Vec<([u8; 32], PayoutTransactionRecord)>,
+}
+
+impl RetiredPoolRecords {
+    fn is_empty(&self) -> bool {
+        self.blocks.is_empty() && self.payout_transactions.is_empty()
+    }
+}
+
+/// One archive line. Identifiers are hex so the file reads without tooling.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ArchivedPoolRecordV1<'a> {
+    Block {
+        schema: &'static str,
+        archived_at_unix_seconds: u64,
+        block_id: String,
+        record: &'a BlockRecord,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pplns: Option<&'a PplnsBlockRecord>,
+    },
+    PayoutTransaction {
+        schema: &'static str,
+        archived_at_unix_seconds: u64,
+        txid: String,
+        record: &'a PayoutTransactionRecord,
+    },
+}
+
+/// Settled records that may leave the live ledger: canonical blocks whose
+/// reward is distributed, orphaned blocks that never distributed, and
+/// confirmed payments, each `POOL_LEDGER_RETIRE_CONFIRMATIONS` deep, outside
+/// the newest `POOL_LEDGER_LIVE_BLOCKS` blocks, and not referenced by any
+/// payout incident. `updates` carries the fresh chain state of every block.
+fn settled_pool_records(
+    ledger: &Ledger,
+    updates: &[([u8; 32], PoolBlockState, u64)],
+    chain_height: u64,
+) -> RetiredPoolRecords {
+    let mut live = ledger
+        .blocks
+        .iter()
+        .filter(|(_, record)| record.state != PoolBlockState::Pending)
+        .map(|(block_id, record)| (record.height, *block_id))
+        .collect::<Vec<_>>();
+    live.sort_unstable_by(|left, right| right.cmp(left));
+    live.truncate(POOL_LEDGER_LIVE_BLOCKS);
+    let mut retired = RetiredPoolRecords::default();
+    for (block_id, state, confirmations) in updates {
+        let Some(record) = ledger.blocks.get(block_id) else {
+            continue;
+        };
+        if record.state == PoolBlockState::Pending
+            || live.contains(&(record.height, *block_id))
+            || payout_protection::references_block(ledger, *block_id)
+        {
+            continue;
+        }
+        let pplns = ledger.pplns_blocks.get(block_id);
+        let settled = match state {
+            PoolBlockState::Canonical => {
+                *confirmations >= POOL_LEDGER_RETIRE_CONFIRMATIONS
+                    && pplns.is_none_or(|pplns| pplns.distributed)
+            }
+            PoolBlockState::Orphaned => {
+                chain_height.saturating_sub(record.height) >= POOL_LEDGER_RETIRE_CONFIRMATIONS
+                    && pplns.is_none_or(|pplns| !pplns.distributed)
+            }
+            PoolBlockState::Pending | PoolBlockState::Unknown => false,
+        };
+        if settled {
+            retired.blocks.push((*block_id, *record, pplns.cloned()));
+        }
+    }
+    for (txid, record) in &ledger.payout_transactions {
+        if record.state == PoolPayoutTransactionState::Confirmed
+            && record.confirmations >= POOL_LEDGER_RETIRE_CONFIRMATIONS
+            && !payout_protection::references_payout_transaction(ledger, *txid)
+        {
+            retired.payout_transactions.push((*txid, record.clone()));
+        }
+    }
+    retired
+}
+
+/// Removes the retired records from the live ledger, keeping every total they
+/// contributed to. Each record is re-checked against the ledger being updated;
+/// one that no longer qualifies simply stays live.
+fn retire_pool_records(ledger: &mut Ledger, retired: &RetiredPoolRecords) -> Result<(), PoolError> {
+    for (block_id, _, _) in &retired.blocks {
+        let Some(record) = ledger.blocks.get(block_id).copied() else {
+            continue;
+        };
+        if record.state == PoolBlockState::Pending
+            || payout_protection::references_block(ledger, *block_id)
+        {
+            continue;
+        }
+        let pplns = ledger
+            .pplns_blocks
+            .get(block_id)
+            .map(|pplns| (pplns.distributed, pplns.operator_fee_atoms));
+        match (record.state, pplns) {
+            (PoolBlockState::Canonical, Some((true, operator_fee_atoms))) => {
+                ledger.archived_operator_fee_atoms = checked_ledger_add(
+                    ledger.archived_operator_fee_atoms,
+                    operator_fee_atoms,
+                    "archived operator fees",
+                )?;
+                ledger.archived_canonical_blocks =
+                    checked_ledger_add(ledger.archived_canonical_blocks, 1, "archived blocks")?;
+            }
+            (PoolBlockState::Canonical, None) => {
+                ledger.archived_canonical_blocks =
+                    checked_ledger_add(ledger.archived_canonical_blocks, 1, "archived blocks")?;
+            }
+            (PoolBlockState::Orphaned, None | Some((false, _))) => {
+                ledger.archived_orphaned_blocks =
+                    checked_ledger_add(ledger.archived_orphaned_blocks, 1, "archived blocks")?;
+            }
+            _ => continue,
+        }
+        ledger.blocks.remove(block_id);
+        ledger.pplns_blocks.remove(block_id);
+    }
+    for (txid, _) in &retired.payout_transactions {
+        let Some((payout, amount_atoms)) = ledger
+            .payout_transactions
+            .get(txid)
+            .filter(|record| record.state == PoolPayoutTransactionState::Confirmed)
+            .map(|record| (record.payout, record.amount_atoms))
+        else {
+            continue;
+        };
+        if payout_protection::references_payout_transaction(ledger, *txid) {
+            continue;
+        }
+        let record = ledger
+            .payouts
+            .get_mut(&payout)
+            .ok_or_else(|| PoolError::LedgerCorrupt("payout identity is missing".to_owned()))?;
+        record.settled_atoms =
+            checked_ledger_add(record.settled_atoms, amount_atoms, "settled payout")?;
+        ledger.payout_transactions.remove(txid);
+    }
+    Ok(())
 }
 
 fn reconcile_pool_payouts(shared: &SharedServer, create_new: bool) -> Result<(), PoolError> {
@@ -3525,9 +5633,27 @@ fn reconcile_pool_payouts(shared: &SharedServer, create_new: bool) -> Result<(),
         .node
         .lock()
         .map_err(|_| PoolError::SharedStatePoisoned)?;
-    reconcile_pool_blocks_for_node(&shared.ledger, &node, true)?;
+    {
+        let state = shared
+            .ledger
+            .state
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)?;
+        if let Some((tip, seen)) = node_behind_ledger(&state, &node) {
+            tracing::warn!(
+                node_height = tip,
+                ledger_height = seen,
+                "pool payouts deferred until the node catches up with the chain the ledger last saw"
+            );
+            return Ok(());
+        }
+    }
+    // Sponsor funding was scanned by the block reconciliation every caller
+    // runs first, so it already counts as an asset in the funding check.
+    reconcile_pool_blocks_for_node(&shared.ledger, &node, true, shared.bonus_rate_bps())?;
     payout_protection::refresh_payment_states(&shared.ledger, &mut node)?;
     payout_protection::check_funding(&shared.ledger, &node, policy.fee_atoms)?;
+    payout_protection::auto_resolve(&shared.ledger, &node, policy.fee_atoms)?;
     let records = shared
         .ledger
         .state
@@ -3554,7 +5680,7 @@ fn reconcile_pool_payouts(shared: &SharedServer, create_new: bool) -> Result<(),
             // concurrent persistence failure must not be followed by a send.
             let _ledger = shared
                 .ledger
-                .state
+                .writer
                 .lock()
                 .map_err(|_| PoolError::SharedStatePoisoned)?;
             if shared.ledger.faulted.load(Ordering::Acquire) {
@@ -3576,7 +5702,8 @@ fn reconcile_pool_payouts(shared: &SharedServer, create_new: bool) -> Result<(),
             Err(
                 NodeError::MempoolTransactionLimit
                 | NodeError::MempoolByteLimit
-                | NodeError::MempoolInputConflict(_),
+                | NodeError::MempoolInputConflict(_)
+                | NodeError::Chain(cmfd_consensus::ChainError::ImmatureInput(_)),
             ) => (),
             Err(NodeError::MempoolUnconfirmedInput(_)) => {
                 // A previously signed transaction can become valid again on a
@@ -3594,6 +5721,8 @@ fn reconcile_pool_payouts(shared: &SharedServer, create_new: bool) -> Result<(),
     for _ in 0..POOL_MAX_PAYOUTS_PER_TIP {
         payout_protection::check_funding(&shared.ledger, &node, policy.fee_atoms)?;
         let Some((payout, amount)) = next_payout_candidate(&shared.ledger, policy)? else {
+            // No payout waits: a pause is over.
+            shared.payout_pause.end();
             break;
         };
         let reserved_inputs = shared
@@ -3612,7 +5741,32 @@ fn reconcile_pool_payouts(shared: &SharedServer, create_new: bool) -> Result<(),
             policy.fee_atoms,
             &reserved_inputs,
         ) {
-            Ok(prepared) => prepared,
+            Ok(prepared) => {
+                shared.payout_pause.end();
+                prepared
+            }
+            Err(NodeError::WalletFundsVerifying {
+                verifying,
+                required,
+            }) => {
+                let validated_height = node.work_validated_height();
+                if shared.payout_pause.begin() {
+                    tracing::warn!(
+                        verifying,
+                        required,
+                        validated_height = ?validated_height,
+                        "pool payouts wait for coins in blocks this node has not finished checking"
+                    );
+                } else {
+                    tracing::debug!(
+                        verifying,
+                        required,
+                        validated_height = ?validated_height,
+                        "pool payouts still wait for coins in blocks this node has not finished checking"
+                    );
+                }
+                break;
+            }
             Err(
                 NodeError::WalletFundsImmature { .. }
                 | NodeError::WalletInsufficientFunds { .. }
@@ -3621,6 +5775,12 @@ fn reconcile_pool_payouts(shared: &SharedServer, create_new: bool) -> Result<(),
             Err(error) => return Err(PoolError::Node(error)),
         };
         let txid = transaction.txid();
+        // The chain tip the transaction is created at: it is in no block of
+        // that chain.
+        let created_at = Some(PayoutTransactionLocation {
+            height: node.state.next_height().saturating_sub(1),
+            block_id: node.state.tip(),
+        });
         let journaled = shared.ledger.transaction(|ledger| {
             if payout_available_atoms(ledger, payout)? < amount {
                 return Ok(false);
@@ -3639,6 +5799,9 @@ fn reconcile_pool_payouts(shared: &SharedServer, create_new: bool) -> Result<(),
                         transaction: transaction.clone(),
                         state: PoolPayoutTransactionState::Prepared,
                         confirmations: 0,
+                        created_at,
+                        confirmed_at: None,
+                        absent_through: None,
                     },
                 )
                 .is_some()
@@ -3655,7 +5818,7 @@ fn reconcile_pool_payouts(shared: &SharedServer, create_new: bool) -> Result<(),
         let submitted = {
             let _ledger = shared
                 .ledger
-                .state
+                .writer
                 .lock()
                 .map_err(|_| PoolError::SharedStatePoisoned)?;
             if shared.ledger.faulted.load(Ordering::Acquire) {
@@ -3699,8 +5862,22 @@ fn next_payout_candidate(
         .state
         .lock()
         .map_err(|_| PoolError::SharedStatePoisoned)?;
-    let totals = payout_transaction_totals(&ledger)?;
-    let held = payout_protection::holds(&ledger);
+    Ok(payout_candidates(&ledger, policy.minimum_payout_atoms)?
+        .into_iter()
+        .next())
+}
+
+/// Every payout the automatic run would make next, in the order it makes
+/// them: unheld identities whose unreserved credit reaches the minimum, each
+/// paid its whole available amount. The offline status report lists these as
+/// a dry run.
+fn payout_candidates(
+    ledger: &Ledger,
+    minimum_payout_atoms: u64,
+) -> Result<Vec<([u8; 32], u64)>, PoolError> {
+    let totals = payout_transaction_totals(ledger)?;
+    let held = payout_protection::holds(ledger);
+    let mut candidates = Vec::new();
     for payout in ledger.payouts.keys().copied() {
         if held.blocks(payout) {
             continue;
@@ -3710,27 +5887,27 @@ fn next_payout_candidate(
         let available = credited.checked_sub(reserved).ok_or_else(|| {
             PoolError::LedgerCorrupt("reserved payout exceeds earned credit".to_owned())
         })?;
-        if available >= policy.minimum_payout_atoms {
-            return Ok(Some((payout, available)));
+        if available >= minimum_payout_atoms {
+            candidates.push((payout, available));
         }
     }
-    Ok(None)
+    Ok(candidates)
 }
 
 fn payout_available_atoms(ledger: &Ledger, payout: [u8; 32]) -> Result<u64, PoolError> {
     if payout_protection::holds(ledger).blocks(payout) {
         return Ok(0);
     }
-    let credited = ledger
+    let record = ledger
         .payouts
         .get(&payout)
-        .ok_or_else(|| PoolError::LedgerCorrupt("payout identity is missing".to_owned()))?
-        .credited_devnet_atoms;
+        .ok_or_else(|| PoolError::LedgerCorrupt("payout identity is missing".to_owned()))?;
+    let credited = record.credited_devnet_atoms;
     let reserved = ledger
         .payout_transactions
         .values()
         .filter(|record| record.payout == payout && record.state.reserves_credit())
-        .try_fold(0_u64, |total, record| {
+        .try_fold(record.settled_atoms, |total, record| {
             checked_ledger_add(total, record.amount_atoms, "reserved payout")
         })?;
     credited
@@ -3749,6 +5926,13 @@ fn payout_transaction_totals(ledger: &Ledger) -> Result<BTreeMap<[u8; 32], (u64,
             entry.1 = checked_ledger_add(entry.1, record.amount_atoms, "confirmed payout")?;
         }
     }
+    for (payout, record) in &ledger.payouts {
+        if record.settled_atoms != 0 {
+            let entry = totals.entry(*payout).or_default();
+            entry.0 = checked_ledger_add(entry.0, record.settled_atoms, "settled payout")?;
+            entry.1 = checked_ledger_add(entry.1, record.settled_atoms, "settled payout")?;
+        }
+    }
     Ok(totals)
 }
 
@@ -3762,13 +5946,58 @@ fn current_job(shared: &SharedServer) -> Result<PoolJob, PoolError> {
         .clone())
 }
 
+/// Use the identity of the job being offered on the pool wire. The upgraded
+/// node and ledger keep the fork identity, but pre-activation mining jobs still
+/// use the predecessor rules and must remain reachable by existing miners.
+fn pool_job_fingerprint(shared: &SharedServer, height: u64) -> [u8; 32] {
+    pool_fingerprint_at_height(shared.network_id, shared.consensus_fingerprint, height)
+}
+
+fn pool_fingerprint_at_height(
+    network_id: [u8; 32],
+    consensus_fingerprint: [u8; 32],
+    height: u64,
+) -> [u8; 32] {
+    #[cfg(feature = "compact-mainnet")]
+    {
+        use cmfd_consensus::compact_mainnet_fork::CompactMainnetForkIdentity;
+        let fork = CompactMainnetForkIdentity::pinned();
+        if network_id == fork.network_id
+            && consensus_fingerprint == fork.fingerprint()
+            && height < fork.activation_height
+        {
+            return fork.predecessor_fingerprint;
+        }
+    }
+    let _ = (network_id, height);
+    consensus_fingerprint
+}
+
+/// Registers a connection's session and returns its session ID.
+///
+/// A disconnected session with the same worker and payout is reconnected and
+/// keeps its counters, so a miner that reconnects, or opens a short separate
+/// session per card for a developer fee as some miners do, does not add a
+/// session record each time. Only when no such session exists is `session_id`
+/// inserted as a new record.
 fn register_session(
     ledger: &DurableLedger,
     session_id: u64,
     worker: String,
     payout: [u8; 32],
-) -> Result<(), PoolError> {
+) -> Result<u64, PoolError> {
     ledger.transaction(|ledger| {
+        let reusable = ledger.sessions.iter().rev().find_map(|(id, session)| {
+            (!session.connected && session.worker == worker && session.payout == payout)
+                .then_some(*id)
+        });
+        if let Some(existing) = reusable {
+            if let Some(session) = ledger.sessions.get_mut(&existing) {
+                session.connected = true;
+            }
+            ledger.payouts.entry(payout).or_default().last_session_id = existing;
+            return Ok(existing);
+        }
         while ledger.sessions.len() >= POOL_MAX_LEDGER_SESSIONS {
             let inactive = ledger
                 .sessions
@@ -3795,7 +6024,7 @@ fn register_session(
             },
         );
         ledger.payouts.entry(payout).or_default().last_session_id = session_id;
-        Ok(())
+        Ok(session_id)
     })
 }
 
@@ -3916,6 +6145,8 @@ fn reserve_pending_pool_block(
                         allocations,
                         distributed: false,
                         last_backing_mature: None,
+                        bonus_rate_bps: 0,
+                        bonus_atoms: 0,
                     },
                 )
                 .is_some()
@@ -3949,6 +6180,7 @@ fn finalize_pending_pool_block(
     block_id: [u8; 32],
     state: PoolBlockState,
     confirmations: u64,
+    bonus_rate_bps: u16,
 ) -> Result<PoolSessionStats, PoolError> {
     if matches!(state, PoolBlockState::Pending | PoolBlockState::Unknown) {
         return Err(PoolError::LedgerCorrupt(
@@ -3970,7 +6202,7 @@ fn finalize_pending_pool_block(
         stored.state = state;
         stored.confirmations = confirmations;
         if state == PoolBlockState::Canonical && confirmations >= COINBASE_MATURITY {
-            distribute_mature_pplns_block(ledger, block_id)?;
+            distribute_mature_pplns_block(ledger, block_id, bonus_rate_bps)?;
         }
         session_snapshot(
             record.session_id,
@@ -4044,6 +6276,22 @@ fn effective_pplns_window_shares(
         return Err(PoolError::InvalidPplnsWindow);
     }
     Ok(expected.low_u64() as usize)
+}
+
+/// Shares at `share_target` expected per block at `block_target`, rounded up;
+/// the dashboard's round-effort denominator.
+fn expected_shares_per_block(
+    block_target: [u8; 32],
+    share_target: [u8; 32],
+) -> Result<u64, PoolError> {
+    let block_work = target_work(block_target)?;
+    let share_work = target_work(share_target)?;
+    let expected = (block_work + share_work - U512::one()) / share_work;
+    Ok(if expected > U512::from(u64::MAX) {
+        u64::MAX
+    } else {
+        expected.low_u64()
+    })
 }
 
 fn operator_fee_atoms(reward_atoms: u64, operator_fee_bps: u16) -> u64 {
@@ -4255,7 +6503,15 @@ fn finalize_pending_block_accounting(
     Ok(())
 }
 
-fn distribute_mature_pplns_block(ledger: &mut Ledger, block_id: [u8; 32]) -> Result<(), PoolError> {
+/// Credits a mature block's frozen allocations, plus `bonus_rate_bps` of each
+/// from the bonus reserve while it lasts. The operator fee never applies to
+/// the bonus; with a zero rate or an empty reserve the ledger changes exactly
+/// as it did without a bonus policy.
+fn distribute_mature_pplns_block(
+    ledger: &mut Ledger,
+    block_id: [u8; 32],
+    bonus_rate_bps: u16,
+) -> Result<(), PoolError> {
     let Some(pplns) = ledger.pplns_blocks.get(&block_id) else {
         return Ok(());
     };
@@ -4270,6 +6526,17 @@ fn distribute_mature_pplns_block(ledger: &mut Ledger, block_id: [u8; 32]) -> Res
     let operator_fee = pplns.operator_fee_atoms;
     let distributable = pplns.distributable_atoms;
     let allocations = pplns.allocations.clone();
+    let bonuses = bonus_split(
+        &allocations
+            .iter()
+            .map(|allocation| allocation.atoms)
+            .collect::<Vec<_>>(),
+        bonus_rate_bps,
+        ledger.bonus_reserve_atoms,
+    );
+    let bonus_total = bonuses.iter().try_fold(0_u64, |total, bonus| {
+        checked_ledger_add(total, *bonus, "bonus total")
+    })?;
     let credited_at = unix_time_seconds()?;
     ledger.operator_fee_atoms = checked_ledger_add(
         ledger.operator_fee_atoms,
@@ -4281,40 +6548,90 @@ fn distribute_mature_pplns_block(ledger: &mut Ledger, block_id: [u8; 32]) -> Res
         distributable,
         "PPLNS credited atoms",
     )?;
-    for allocation in allocations {
+    if bonus_total != 0 {
+        ledger.credited_devnet_atoms = checked_ledger_add(
+            ledger.credited_devnet_atoms,
+            bonus_total,
+            "bonus credited atoms",
+        )?;
+        ledger.bonus_credited_atoms = checked_ledger_add(
+            ledger.bonus_credited_atoms,
+            bonus_total,
+            "bonus credited atoms",
+        )?;
+        ledger.bonus_reserve_atoms = ledger
+            .bonus_reserve_atoms
+            .checked_sub(bonus_total)
+            .ok_or_else(|| PoolError::LedgerCorrupt("bonus reserve underflow".to_owned()))?;
+    }
+    for (allocation, bonus) in allocations.into_iter().zip(bonuses) {
+        let atoms = checked_ledger_add(allocation.atoms, bonus, "PPLNS credit with bonus")?;
         if let Some(session) = ledger.sessions.get_mut(&allocation.session_id)
             && session.payout == allocation.payout
         {
-            session.credited_devnet_atoms = checked_ledger_add(
-                session.credited_devnet_atoms,
-                allocation.atoms,
-                "session PPLNS credit",
-            )?;
+            session.credited_devnet_atoms =
+                checked_ledger_add(session.credited_devnet_atoms, atoms, "session PPLNS credit")?;
         }
         let payout = ledger.payouts.entry(allocation.payout).or_default();
         if ledger.sessions.contains_key(&allocation.session_id) {
             payout.last_session_id = allocation.session_id;
         }
-        payout.credited_devnet_atoms = checked_ledger_add(
-            payout.credited_devnet_atoms,
-            allocation.atoms,
-            "payout PPLNS credit",
-        )?;
+        payout.credited_devnet_atoms =
+            checked_ledger_add(payout.credited_devnet_atoms, atoms, "payout PPLNS credit")?;
+        payout.bonus_atoms = checked_ledger_add(payout.bonus_atoms, bonus, "payout bonus")?;
         record_earning_at(
             ledger,
             allocation.session_id,
             allocation.payout,
             allocation.worker,
-            allocation.atoms,
+            atoms,
             credited_at,
         )?;
     }
-    ledger
+    let pplns = ledger
         .pplns_blocks
         .get_mut(&block_id)
-        .expect("checked above")
-        .distributed = true;
+        .expect("checked above");
+    pplns.distributed = true;
+    if bonus_total != 0 {
+        pplns.bonus_rate_bps = bonus_rate_bps;
+        pplns.bonus_atoms = bonus_total;
+    }
     Ok(())
+}
+
+/// Bonus atoms per allocation: `rate_bps` of each, floored. When the reserve
+/// cannot cover the total, each bonus is scaled by `available / total` and
+/// the atoms lost to flooring go one each to the largest fractional
+/// remainders (ties in allocation order), so the sum is exactly `available`.
+fn bonus_split(allocations: &[u64], rate_bps: u16, reserve_atoms: u64) -> Vec<u64> {
+    let wants = allocations
+        .iter()
+        .map(|atoms| u128::from(*atoms) * u128::from(rate_bps) / 10_000)
+        .collect::<Vec<_>>();
+    let total_want = wants.iter().sum::<u128>();
+    let available = total_want.min(u128::from(reserve_atoms));
+    if available == 0 {
+        return vec![0; allocations.len()];
+    }
+    if available == total_want {
+        return wants.iter().map(|want| *want as u64).collect();
+    }
+    let mut bonuses = wants
+        .iter()
+        .map(|want| (want * available / total_want) as u64)
+        .collect::<Vec<_>>();
+    let mut remainders = wants
+        .iter()
+        .enumerate()
+        .map(|(index, want)| (want * available % total_want, index))
+        .collect::<Vec<_>>();
+    remainders.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    let short = available - bonuses.iter().map(|bonus| u128::from(*bonus)).sum::<u128>();
+    for (_, index) in remainders.into_iter().take(short as usize) {
+        bonuses[index] += 1;
+    }
+    bonuses
 }
 
 fn apply_accepted_share_credit(
@@ -4536,6 +6853,7 @@ fn snapshot_ledger(ledger: &DurableLedger) -> Result<PoolLedgerSnapshot, PoolErr
                 } else {
                     0
                 },
+                bonus_atoms: record.bonus_atoms,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -4557,6 +6875,8 @@ fn snapshot_ledger(ledger: &DurableLedger) -> Result<PoolLedgerSnapshot, PoolErr
                 distributable_atoms: pplns.map(|record| record.distributable_atoms),
                 pplns_window_shares: pplns.map(|record| record.window_share_count),
                 pplns_distributed: pplns.is_some_and(|record| record.distributed),
+                bonus_rate_bps: pplns.map(|record| record.bonus_rate_bps),
+                bonus_atoms: pplns.map(|record| record.bonus_atoms),
             }
         })
         .collect::<Vec<_>>();
@@ -4576,12 +6896,14 @@ fn snapshot_ledger(ledger: &DurableLedger) -> Result<PoolLedgerSnapshot, PoolErr
         .blocks
         .values()
         .filter(|record| record.state == PoolBlockState::Canonical)
-        .count() as u64;
+        .count() as u64
+        + ledger.archived_canonical_blocks;
     let orphaned_pool_blocks = ledger
         .blocks
         .values()
         .filter(|record| record.state == PoolBlockState::Orphaned)
-        .count() as u64;
+        .count() as u64
+        + ledger.archived_orphaned_blocks;
     Ok(PoolLedgerSnapshot {
         accounting_semantics: POOL_ACCOUNTING_SEMANTICS.to_owned(),
         persistence,
@@ -4601,7 +6923,8 @@ fn snapshot_ledger(ledger: &DurableLedger) -> Result<PoolLedgerSnapshot, PoolErr
             .pplns_blocks
             .values()
             .filter(|record| record.distributed)
-            .count() as u64,
+            .count() as u64
+            + ledger.archived_canonical_blocks,
         canonical_pool_blocks,
         orphaned_pool_blocks,
         sessions,
@@ -4609,6 +6932,19 @@ fn snapshot_ledger(ledger: &DurableLedger) -> Result<PoolLedgerSnapshot, PoolErr
         blocks,
         payout_transactions,
         payout_protection: payout_protection::snapshot(&ledger),
+        bonus_funded_atoms: ledger.bonus_funded_atoms,
+        bonus_credited_atoms: ledger.bonus_credited_atoms,
+        bonus_reserve_atoms: ledger.bonus_reserve_atoms,
+        bonus_scanned_height: ledger.bonus_scan.map(|mark| mark.height),
+        bonus_funding: ledger
+            .bonus_funding
+            .iter()
+            .map(|(txid, record)| PoolBonusFundingStats {
+                txid: hex::encode(txid),
+                height: record.height,
+                amount_atoms: record.amount_atoms,
+            })
+            .collect(),
     })
 }
 
@@ -4627,6 +6963,7 @@ pub struct PoolClient {
     accounting_semantics: String,
     persistence: String,
     expected_network_id: [u8; 32],
+    consensus_fingerprint: [u8; 32],
     current_job: PoolJob,
 }
 
@@ -4644,6 +6981,8 @@ impl fmt::Debug for PoolClient {
 struct VerifiedPoolShare {
     work_digest: [u8; 32],
     chain_proof: Option<BlockProof>,
+    /// The pool's own replay result for a chain-winning share.
+    replay: Option<PoolReplayResult>,
 }
 
 fn evaluate_pool_share(
@@ -4656,18 +6995,35 @@ fn evaluate_pool_share(
             let evaluation = active
                 .mining
                 .evaluate_share(nonce, active.wire.share_target)?;
+            // The pool computed this proof itself, so its final activation is
+            // the pool's own result for the block. No GPU worker computed it:
+            // worker 0 is nominal and it carries no known answer, so it is
+            // trusted only where a GPU engine has a ready worker 0 that
+            // reproduces one (the devnet tests' scripted engine). A Devnet
+            // node without a GPU engine never trusts it and runs the block.
+            let replay = match (&evaluation.proof, evaluation.meets_chain_target) {
+                (BlockProof::V2Reference(proof), true) => Some(PoolReplayResult::new(
+                    proof.challenge_digest,
+                    proof.final_activation_digest,
+                    0,
+                )),
+                _ => None,
+            };
             Ok(VerifiedPoolShare {
                 work_digest: evaluation.work_digest,
                 chain_proof: evaluation.meets_chain_target.then_some(evaluation.proof),
+                replay,
             })
         }
         ProofProfile::ProductionV3 => Err(PoolError::ProductionV3Unsupported),
-        ProofProfile::ProductionV4 => evaluate_production_v4_pool_share(
-            shared.production_v4_share_verifier.as_deref(),
-            &active.mining.template,
-            nonce,
-            active.wire.share_target,
-        ),
+        ProofProfile::ProductionV4 | ProofProfile::ProductionV4Direct => {
+            evaluate_production_v4_pool_share(
+                shared.production_v4_share_verifier.as_deref(),
+                &active.mining.template,
+                nonce,
+                active.wire.share_target,
+            )
+        }
     }
 }
 
@@ -4679,12 +7035,22 @@ fn evaluate_production_v4_pool_share(
 ) -> Result<VerifiedPoolShare, PoolError> {
     let verifier = verifier.ok_or(PoolError::ProductionV4Unsupported)?;
     let evaluation = verifier.evaluate(template, nonce, share_target)?;
+    verified_production_v4_share(template, evaluation)
+}
+
+/// Accepts a verifier's result only when its proof matches whether the share
+/// meets the chain target.
+fn verified_production_v4_share(
+    template: &crate::BlockTemplate,
+    evaluation: ProductionV4PoolShareEvaluation,
+) -> Result<VerifiedPoolShare, PoolError> {
     let meets_chain_target = evaluation.work_digest <= template.challenge.target;
     match (meets_chain_target, evaluation.chain_proof) {
         (true, Some(proof)) if proof.work_digest() == evaluation.work_digest => {
             Ok(VerifiedPoolShare {
                 work_digest: evaluation.work_digest,
                 chain_proof: Some(proof),
+                replay: evaluation.replay,
             })
         }
         (true, Some(_)) => Err(PoolError::ProductionV4ProofMismatch),
@@ -4693,6 +7059,7 @@ fn evaluate_production_v4_pool_share(
         (false, None) => Ok(VerifiedPoolShare {
             work_digest: evaluation.work_digest,
             chain_proof: None,
+            replay: None,
         }),
     }
 }
@@ -4700,7 +7067,7 @@ fn evaluate_production_v4_pool_share(
 impl PoolClient {
     pub fn connect(config: PoolClientConfig) -> Result<Self, PoolError> {
         validate_worker(&config.worker)?;
-        VerifyingKey::from_bytes(&config.payout)
+        VerifyingKey::from_slice(&config.payout)
             .map_err(|_| PoolError::Node(NodeError::InvalidMinerDestination))?;
         if let Some(signer) = &config.payout_signer
             && config.payout != signer.payout()
@@ -4721,7 +7088,7 @@ impl PoolClient {
                 .map_err(map_tls_io_error)?;
         }
         let mut stream = StreamOwned::new(connection, socket);
-        let authentication_nonce = match read_frame(&mut stream)? {
+        let (authentication_nonce, selected_fingerprint) = match read_frame(&mut stream)? {
             ServerMessage::AuthChallenge {
                 protocol_version,
                 network_id,
@@ -4734,10 +7101,10 @@ impl PoolClient {
                 if network_id != config.expected_network_id {
                     return Err(PoolError::NetworkMismatch);
                 }
-                if consensus_fingerprint != config.expected_consensus_fingerprint {
+                if !config.accepts_consensus_fingerprint(consensus_fingerprint) {
                     return Err(PoolError::FingerprintMismatch);
                 }
-                nonce
+                (nonce, consensus_fingerprint)
             }
             ServerMessage::Error { code, .. } => return Err(server_error(code)),
             _ => {
@@ -4752,7 +7119,7 @@ impl PoolClient {
             .map_or_else(Vec::new, |signer| {
                 signer.sign(payout_auth_digest(
                     config.expected_network_id,
-                    config.expected_consensus_fingerprint,
+                    selected_fingerprint,
                     authentication_nonce,
                     &config.worker,
                     config.payout,
@@ -4763,7 +7130,7 @@ impl PoolClient {
             &ClientMessage::Hello {
                 protocol_version: POOL_PROTOCOL_VERSION,
                 network_id: config.expected_network_id,
-                consensus_fingerprint: config.expected_consensus_fingerprint,
+                consensus_fingerprint: selected_fingerprint,
                 worker: config.worker,
                 payout: config.payout,
                 payout_signature,
@@ -4784,7 +7151,7 @@ impl PoolClient {
                 if network_id != config.expected_network_id {
                     return Err(PoolError::NetworkMismatch);
                 }
-                if consensus_fingerprint != config.expected_consensus_fingerprint {
+                if consensus_fingerprint != selected_fingerprint {
                     return Err(PoolError::FingerprintMismatch);
                 }
                 (session_id, accounting_semantics, persistence)
@@ -4814,12 +7181,19 @@ impl PoolClient {
             accounting_semantics,
             persistence,
             expected_network_id: config.expected_network_id,
+            consensus_fingerprint: selected_fingerprint,
             current_job,
         })
     }
 
     pub fn session_id(&self) -> u64 {
         self.session_id
+    }
+
+    /// The pinned identity selected for this TLS session. A reconnect negotiates
+    /// again; an acknowledgement cannot switch identities within a handshake.
+    pub fn consensus_fingerprint(&self) -> [u8; 32] {
+        self.consensus_fingerprint
     }
 
     pub fn accounting_semantics(&self) -> &str {
@@ -4890,13 +7264,33 @@ impl PoolClient {
     where
         F: FnMut() -> bool,
     {
-        write_frame(
-            &mut self.stream,
-            &ClientMessage::SubmitShare { job_id, nonce },
-        )?;
+        self.send_share(job_id, nonce)?;
         wait_for_share_result(
             Instant::now() + POOL_SHARE_RESPONSE_TIMEOUT,
             should_cancel,
+            || self.receive(),
+        )
+    }
+
+    /// Sends a share without waiting for the pool's answer. The answer is a
+    /// `ShareResult` naming this job and nonce, from `try_receive` or
+    /// `wait_for_share_result`.
+    pub fn send_share(&mut self, job_id: [u8; 32], nonce: u64) -> Result<(), PoolError> {
+        write_frame(
+            &mut self.stream,
+            &ClientMessage::SubmitShare { job_id, nonce },
+        )
+    }
+
+    /// Waits for the answer to a share sent with `send_share`; `None` when
+    /// `stop` is set first.
+    pub fn wait_for_share_result(
+        &mut self,
+        stop: &AtomicBool,
+    ) -> Result<Option<PoolShareResult>, PoolError> {
+        wait_for_share_result(
+            Instant::now() + POOL_SHARE_RESPONSE_TIMEOUT,
+            || stop.load(Ordering::Acquire),
             || self.receive(),
         )
     }
@@ -4913,6 +7307,18 @@ impl PoolClient {
             ServerMessage::AuthChallenge { .. } | ServerMessage::HelloAck { .. } => Err(
                 PoolError::InvalidMessage("unexpected pool handshake message".to_owned()),
             ),
+        }
+    }
+
+    /// Returns a message that has already arrived, without waiting for one.
+    pub fn try_receive(&mut self) -> Result<Option<PoolClientEvent>, PoolError> {
+        self.stream.sock.set_nonblocking(true)?;
+        let received = self.receive();
+        self.stream.sock.set_nonblocking(false)?;
+        match received {
+            Ok(event) => Ok(Some(event)),
+            Err(PoolError::Io(error)) if is_timeout(&error) => Ok(None),
+            Err(error) => Err(error),
         }
     }
 }
@@ -5137,7 +7543,7 @@ fn verify_payout_authentication(
     digest: [u8; 32],
     signature: &[u8],
 ) -> Result<(), PoolError> {
-    let key = VerifyingKey::from_bytes(&payout).map_err(|_| PoolError::PayoutAuthentication)?;
+    let key = VerifyingKey::from_slice(&payout).map_err(|_| PoolError::PayoutAuthentication)?;
     let signature = Signature::try_from(signature).map_err(|_| PoolError::PayoutAuthentication)?;
     key.verify(&digest, &signature)
         .map_err(|_| PoolError::PayoutAuthentication)
@@ -5151,6 +7557,22 @@ fn random_nonce() -> Result<[u8; 32], PoolError> {
 
 fn easier_target(configured: [u8; 32], chain: [u8; 32]) -> [u8; 32] {
     configured.max(chain)
+}
+
+/// Checks the total and per-source connection limits against the compiled ceilings.
+fn validate_connection_limits(
+    max_connections: usize,
+    max_connections_per_source: usize,
+) -> Result<(), PoolError> {
+    if max_connections == 0 || max_connections > POOL_MAX_CONNECTIONS {
+        return Err(PoolError::InvalidConnectionLimit);
+    }
+    if max_connections_per_source == 0
+        || max_connections_per_source > POOL_MAX_CONNECTIONS_PER_SOURCE
+    {
+        return Err(PoolError::InvalidSourceConnectionLimit);
+    }
+    Ok(())
 }
 
 fn validate_private_address(address: SocketAddr) -> Result<(), PoolError> {
@@ -5263,13 +7685,6 @@ fn read_frame_stateful<R: Read, T: DeserializeOwned>(
     Ok(decoded)
 }
 
-fn read_frame_interruptible<R: Read, T: DeserializeOwned>(
-    reader: &mut R,
-    stop: &AtomicBool,
-) -> Result<T, PoolError> {
-    read_frame_interruptible_inner(reader, stop, None)
-}
-
 fn read_frame_interruptible_until<R: Read, T: DeserializeOwned>(
     reader: &mut R,
     stop: &AtomicBool,
@@ -5371,10 +7786,126 @@ fn decode_hex_32(value: &str) -> Result<[u8; 32], PoolError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "compact-mainnet")]
+    #[test]
+    fn pool_wire_identity_tracks_the_job_height_across_fork_and_reorg() {
+        use super::pool_fingerprint_at_height;
+        use cmfd_consensus::compact_mainnet_fork::CompactMainnetForkIdentity;
+
+        let fork = CompactMainnetForkIdentity::pinned();
+        let after = fork.fingerprint();
+        assert_eq!(
+            pool_fingerprint_at_height(fork.network_id, after, fork.activation_height - 1),
+            fork.predecessor_fingerprint
+        );
+        assert_eq!(
+            pool_fingerprint_at_height(fork.network_id, after, fork.activation_height),
+            after
+        );
+        assert_eq!(
+            pool_fingerprint_at_height(fork.network_id, after, fork.activation_height - 1),
+            fork.predecessor_fingerprint
+        );
+        assert_eq!(
+            pool_fingerprint_at_height(fork.network_id, fork.predecessor_fingerprint, 1),
+            fork.predecessor_fingerprint
+        );
+        assert_eq!(pool_fingerprint_at_height([0; 32], after, 1), after);
+    }
+
+    #[test]
+    fn dashboard_keeps_the_newest_payout_transactions() {
+        use super::{PoolPayoutTransactionStats, retain_recent_payout_transactions};
+
+        let mut transactions = (1..=102)
+            .rev()
+            .map(|confirmations| PoolPayoutTransactionStats {
+                txid: format!("{confirmations:064x}"),
+                payout: String::new(),
+                amount_atoms: 1,
+                fee_atoms: 0,
+                state: "confirmed".to_owned(),
+                confirmations,
+            })
+            .collect::<Vec<_>>();
+        transactions.push(PoolPayoutTransactionStats {
+            txid: "pending".to_owned(),
+            payout: String::new(),
+            amount_atoms: 1,
+            fee_atoms: 0,
+            state: "broadcast".to_owned(),
+            confirmations: 0,
+        });
+
+        retain_recent_payout_transactions(&mut transactions);
+
+        assert_eq!(transactions.len(), 100);
+        assert_eq!(transactions[0].txid, "pending");
+        assert_eq!(transactions[1].confirmations, 1);
+        assert_eq!(transactions[99].confirmations, 99);
+    }
+
+    #[test]
+    fn a_payout_pause_is_reported_once_until_a_payment_is_prepared() {
+        let pause = super::PayoutPause::default();
+        assert!(pause.begin(), "the first wait starts a pause");
+        assert!(!pause.begin());
+        assert!(!pause.begin());
+        pause.end();
+        assert!(pause.begin(), "a wait after a payment starts another");
+    }
+
+    #[test]
+    fn expected_shares_per_block_is_the_work_ratio_of_the_targets() {
+        use super::{expected_shares_per_block, target_with_leading_zero_bits};
+        let block = target_with_leading_zero_bits(20);
+        let share = target_with_leading_zero_bits(7);
+        assert_eq!(expected_shares_per_block(block, share).unwrap(), 1 << 13);
+        assert_eq!(expected_shares_per_block(share, share).unwrap(), 1);
+    }
+
+    #[test]
+    fn connection_limits_accept_the_full_range_and_reject_outside_it() {
+        use super::{
+            DEFAULT_POOL_CONNECTIONS, DEFAULT_POOL_CONNECTIONS_PER_SOURCE, POOL_MAX_CONNECTIONS,
+            POOL_MAX_CONNECTIONS_PER_SOURCE, PoolError, validate_connection_limits,
+        };
+        assert!(
+            validate_connection_limits(
+                DEFAULT_POOL_CONNECTIONS,
+                DEFAULT_POOL_CONNECTIONS_PER_SOURCE
+            )
+            .is_ok()
+        );
+        assert!(validate_connection_limits(128, 32).is_ok());
+        assert!(
+            validate_connection_limits(POOL_MAX_CONNECTIONS, POOL_MAX_CONNECTIONS_PER_SOURCE)
+                .is_ok()
+        );
+        assert!(matches!(
+            validate_connection_limits(0, 8),
+            Err(PoolError::InvalidConnectionLimit)
+        ));
+        assert!(matches!(
+            validate_connection_limits(POOL_MAX_CONNECTIONS + 1, 8),
+            Err(PoolError::InvalidConnectionLimit)
+        ));
+        assert!(matches!(
+            validate_connection_limits(64, 0),
+            Err(PoolError::InvalidSourceConnectionLimit)
+        ));
+        assert!(matches!(
+            validate_connection_limits(64, POOL_MAX_CONNECTIONS_PER_SOURCE + 1),
+            Err(PoolError::InvalidSourceConnectionLimit)
+        ));
+    }
+
     use super::*;
 
     include!("pool_lifecycle_tests.rs");
     include!("pool_payout_protection_tests.rs");
+    include!("pool_ledger_archive_tests.rs");
+    include!("pool_channel_close_tests.rs");
 
     #[derive(Debug)]
     struct FixedProductionV4ShareVerifier {
@@ -5444,21 +7975,25 @@ mod tests {
             Err(PoolError::ProductionV4Unsupported)
         ));
 
+        let replay = PoolReplayResult::new([4; 32], [5; 32], 2);
         let ordinary = FixedProductionV4ShareVerifier {
             evaluation: ProductionV4PoolShareEvaluation {
                 work_digest: [0xff; 32],
                 chain_proof: None,
+                replay: Some(replay),
             },
         };
         let ordinary =
             evaluate_production_v4_pool_share(Some(&ordinary), &template, 7, [0xff; 32]).unwrap();
         assert_eq!(ordinary.work_digest, [0xff; 32]);
         assert!(ordinary.chain_proof.is_none());
+        assert!(ordinary.replay.is_none(), "only a block's replay is kept");
 
         let missing = FixedProductionV4ShareVerifier {
             evaluation: ProductionV4PoolShareEvaluation {
                 work_digest: [0; 32],
                 chain_proof: None,
+                replay: None,
             },
         };
         assert!(matches!(
@@ -5470,6 +8005,7 @@ mod tests {
             evaluation: ProductionV4PoolShareEvaluation {
                 work_digest: [0; 32],
                 chain_proof: Some(test_proof([1; 32])),
+                replay: None,
             },
         };
         assert!(matches!(
@@ -5481,6 +8017,7 @@ mod tests {
             evaluation: ProductionV4PoolShareEvaluation {
                 work_digest: [0xff; 32],
                 chain_proof: Some(test_proof([0xff; 32])),
+                replay: None,
             },
         };
         assert!(matches!(
@@ -5492,11 +8029,13 @@ mod tests {
             evaluation: ProductionV4PoolShareEvaluation {
                 work_digest: [0; 32],
                 chain_proof: Some(test_proof([0; 32])),
+                replay: Some(replay),
             },
         };
         let winning =
             evaluate_production_v4_pool_share(Some(&winning), &template, 7, [0xff; 32]).unwrap();
         assert_eq!(winning.work_digest, [0; 32]);
+        assert_eq!(winning.replay, Some(replay));
         assert_eq!(winning.chain_proof.unwrap().work_digest(), [0; 32]);
     }
 
@@ -5805,7 +8344,7 @@ mod tests {
     }
 
     fn test_payout_signer() -> PoolPayoutSigner {
-        let signer = PoolPayoutSigner::new(SigningKey::from_bytes(&[0x13; 32]).unwrap());
+        let signer = PoolPayoutSigner::new(SigningKey::from_slice(&[0x13; 32]).unwrap());
         assert_eq!(signer.payout(), default_miner_destination());
         signer
     }
@@ -5990,7 +8529,7 @@ mod tests {
     #[test]
     fn payout_authentication_binds_key_network_challenge_and_worker() {
         let signer = test_payout_signer();
-        let other = PoolPayoutSigner::new(SigningKey::from_bytes(&[0x21; 32]).unwrap());
+        let other = PoolPayoutSigner::new(SigningKey::from_slice(&[0x21; 32]).unwrap());
         let network = [0x31; 32];
         let fingerprint = [0x32; 32];
         let challenge = [0x33; 32];
@@ -6042,9 +8581,21 @@ mod tests {
         let duplicate = client.submit_share(work.job().job_id, nonce).unwrap();
         assert!(!duplicate.accepted);
         assert_eq!(duplicate.code, "duplicate_share");
+        let non_share = (0_u64..)
+            .find(|candidate| {
+                matches!(
+                    work.search_range(*candidate, 1, || false).unwrap(),
+                    PoolWorkSearchResult::Exhausted { .. }
+                )
+            })
+            .unwrap();
+        let low_difficulty = client.submit_share(work.job().job_id, non_share).unwrap();
+        assert!(!low_difficulty.accepted);
+        assert_eq!(low_difficulty.code, "low_difficulty_share");
         let ledger = server.ledger_snapshot().unwrap();
         assert_eq!(ledger.accepted_shares, 1);
-        assert_eq!(ledger.rejected_shares, 1);
+        assert_eq!(ledger.rejected_shares, 2);
+        assert_eq!(ledger.stale_shares, 0);
         assert_eq!(ledger.pool_blocks, 0);
         assert_eq!(ledger.credited_devnet_atoms, 1);
         let dashboard = server.dashboard_source().snapshot().unwrap();
@@ -6062,12 +8613,16 @@ mod tests {
         );
         assert!(dashboard.storage_healthy);
         assert_eq!(dashboard.ledger.accepted_shares, 1);
-        assert_eq!(dashboard.ledger.rejected_shares, 1);
+        assert_eq!(dashboard.ledger.rejected_shares, 2);
         assert_eq!(dashboard.ledger.credited_devnet_atoms, 1);
         assert_eq!(dashboard.workers.len(), 1);
         assert_eq!(dashboard.workers[0].worker, "worker-a");
         assert_eq!(dashboard.workers[0].accepted_shares, 1);
-        assert_eq!(dashboard.workers[0].rejected_shares, 1);
+        assert_eq!(dashboard.workers[0].rejected_shares, 2);
+        assert_eq!(dashboard.workers[0].stale_shares, 0);
+        assert_eq!(dashboard.workers[0].duplicate_shares, 1);
+        assert_eq!(dashboard.workers[0].low_difficulty_shares, 1);
+        assert_eq!(dashboard.workers[0].invalid_proof_shares, 0);
         assert_eq!(dashboard.workers[0].credited_devnet_atoms, 1);
         server.stop().unwrap();
     }
@@ -6114,6 +8669,346 @@ mod tests {
         );
         assert!(dashboard.workers[0].estimated_24h_earnings_atoms.is_some());
         server.stop().unwrap();
+    }
+
+    #[test]
+    fn dashboard_listener_serves_assets_and_live_state_and_refuses_an_occupied_port() {
+        use crate::pool_dashboard::{PoolDashboardConfig, spawn_pool_dashboard};
+        let (root, pool, _node, pin) = server("dashboard-listener");
+        let assets = match std::env::var_os("CMFD_DASHBOARD_TEST_ASSETS") {
+            Some(path) => PathBuf::from(path),
+            None => {
+                let path = root.path().join("dashboard");
+                fs::create_dir(&path).unwrap();
+                fs::write(path.join("index.html"), "<!doctype html><html>pool</html>").unwrap();
+                path
+            }
+        };
+        let mut config = PoolDashboardConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            assets_directory: assets,
+            public_pool_url: format!("cmfd+tls://127.0.0.1:23445?pin={}", hex::encode(pin)),
+            certificate_sha256: pin,
+        };
+        let dashboard = spawn_pool_dashboard(pool.dashboard_source(), config.clone()).unwrap();
+        let address = dashboard.local_addr();
+        let request = |target: &str| {
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            write!(
+                stream,
+                "GET {target} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        };
+        assert!(request("/").starts_with("HTTP/1.1 200 OK"));
+        let response = request("/api/v1/pool");
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let document: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(document["public_pool_url"], config.public_pool_url);
+        assert!(document["pool"].is_object());
+        config.bind = address;
+        assert!(spawn_pool_dashboard(pool.dashboard_source(), config).is_err());
+        dashboard.stop().unwrap();
+        pool.stop().unwrap();
+    }
+
+    #[test]
+    fn reconnecting_worker_reuses_its_disconnected_session() {
+        let ledger = DurableLedger::open(None, [0x41; 32], [0x42; 32]).unwrap();
+        let payout = test_payout_signer().payout();
+        let other = PoolPayoutSigner::new(SigningKey::from_slice(&[0x52; 32]).unwrap()).payout();
+        assert_eq!(
+            register_session(&ledger, 1, "rig".to_owned(), payout).unwrap(),
+            1
+        );
+        credit_accepted_share(&ledger, 1, 5).unwrap();
+        // Still connected: a second connection of the same worker is a new session.
+        assert_eq!(
+            register_session(&ledger, 2, "rig".to_owned(), payout).unwrap(),
+            2
+        );
+        for session in [1, 2] {
+            ledger
+                .transaction(|ledger| {
+                    ledger.sessions.get_mut(&session).unwrap().connected = false;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        // Reconnecting reuses the newest disconnected session of that worker
+        // and payout, with its counters, instead of adding a record.
+        assert_eq!(
+            register_session(&ledger, 3, "rig".to_owned(), payout).unwrap(),
+            2
+        );
+        assert_eq!(
+            register_session(&ledger, 4, "rig".to_owned(), payout).unwrap(),
+            1
+        );
+        // A different worker name or payout never shares a session.
+        assert_eq!(
+            register_session(&ledger, 5, "rig2".to_owned(), payout).unwrap(),
+            5
+        );
+        ledger
+            .transaction(|ledger| {
+                ledger.sessions.get_mut(&1).unwrap().connected = false;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            register_session(&ledger, 6, "rig".to_owned(), other).unwrap(),
+            6
+        );
+        let state = ledger.state.lock().unwrap();
+        assert_eq!(state.sessions.len(), 4);
+        let reused = &state.sessions[&1];
+        assert_eq!((reused.connected, reused.accepted_shares), (false, 1));
+        assert!(state.sessions[&2].connected);
+        // The payout's newest session is the "rig2" one registered last.
+        assert_eq!(state.payouts[&payout].last_session_id, 5);
+    }
+
+    #[test]
+    fn reconnecting_client_gets_its_previous_session_id() {
+        let (_root, server, _node, pin) = server("session-reuse");
+        let first = client(server.local_addr(), pin, "rig");
+        let session = first.session_id();
+        // Two connections of one worker at the same time stay separate.
+        let second = client(server.local_addr(), pin, "rig");
+        let newest = second.session_id();
+        assert_ne!(newest, session);
+        drop(second);
+        drop(first);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let disconnected = server
+                .shared
+                .ledger
+                .state
+                .lock()
+                .unwrap()
+                .sessions
+                .values()
+                .all(|session| !session.connected);
+            if disconnected {
+                break;
+            }
+            assert!(Instant::now() < deadline, "sessions never disconnected");
+            thread::sleep(Duration::from_millis(20));
+        }
+        // The newest disconnected session of that worker comes back.
+        let again = client(server.local_addr(), pin, "rig");
+        assert_eq!(again.session_id(), newest);
+        assert_eq!(server.shared.ledger.state.lock().unwrap().sessions.len(), 2);
+        drop(again);
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn pool_blocks_the_node_dropped_are_orphaned_once_deep_enough() {
+        let deep = POOL_LEDGER_RETIRE_CONFIRMATIONS;
+        assert_eq!(
+            classify_pool_block(Some(3), false, None, 1_000, 997),
+            (PoolBlockState::Canonical, 3)
+        );
+        assert_eq!(
+            classify_pool_block(None, true, None, 1_000, 999),
+            (PoolBlockState::Orphaned, 0)
+        );
+        assert_eq!(
+            classify_pool_block(None, false, Some(900), 1_000, 900),
+            (PoolBlockState::Orphaned, 0)
+        );
+        // Not held, above the prune point, but deeper than any settled record
+        // could be reorganized: orphaned, so it retires instead of staying
+        // unknown forever.
+        assert_eq!(
+            classify_pool_block(None, false, None, 1_000, 1_000 - deep),
+            (PoolBlockState::Orphaned, 0)
+        );
+        assert_eq!(
+            classify_pool_block(None, false, Some(300), 1_000, 1_000 - deep + 1),
+            (PoolBlockState::Unknown, 0)
+        );
+        // A block above the tip (just submitted) is never deep.
+        assert_eq!(
+            classify_pool_block(None, false, None, 1_000, 1_001),
+            (PoolBlockState::Unknown, 0)
+        );
+    }
+
+    #[test]
+    fn reconciliation_waits_for_a_node_behind_the_ledger() {
+        let root = TestRoot::new("behind-ledger");
+        let mut node =
+            Node::open_with_profile(root.path().join("node"), crate::DEVNET_PROFILE).unwrap();
+        let miner = node.wallet_destination();
+        let timestamp = |height: u64| crate::DEVNET_GENESIS_TIMESTAMP + height * 60;
+        for height in 1..=10 {
+            node.mine_once(miner, timestamp(height), crate::DEFAULT_MINING_ATTEMPTS)
+                .unwrap();
+        }
+        let block_id = node.active_block_id_at_height(5).unwrap();
+        let parent = node.active_block_id_at_height(4).unwrap();
+        let ledger = DurableLedger::open(None, [0x41; 32], [0x42; 32]).unwrap();
+        register_session(
+            &ledger,
+            1,
+            "miner".to_owned(),
+            test_payout_signer().payout(),
+        )
+        .unwrap();
+        let policy = PoolPplnsPolicy {
+            operator_fee_bps: 300,
+            window_shares: 4,
+        };
+        record_accepted_share(&ledger, 1, 1, Some(policy), [0xff; 32]).unwrap();
+        reserve_pending_pool_block(
+            &ledger,
+            1,
+            PoolBlockCredit {
+                block_id,
+                parent,
+                height: 5,
+                miner_reward_atoms: 1_000,
+                share_target: [0xff; 32],
+                block_target: [0x3f; 32],
+            },
+            1,
+            Some(policy),
+        )
+        .unwrap();
+        // The ledger last saw this block with 15 confirmations from a node at
+        // height 20; this node has only reached height 10 so far.
+        finalize_pending_pool_block(&ledger, block_id, PoolBlockState::Canonical, 15, 0).unwrap();
+        ledger
+            .transaction(|ledger| {
+                ledger.observed_chain_height = 20;
+                Ok(())
+            })
+            .unwrap();
+        let generation = ledger.state.lock().unwrap().generation;
+        reconcile_pool_blocks_for_node(&ledger, &node, true, 0).unwrap();
+        {
+            let state = ledger.state.lock().unwrap();
+            assert_eq!(
+                state.generation, generation,
+                "nothing is written while behind"
+            );
+            assert_eq!(state.blocks[&block_id].confirmations, 15);
+            assert!(state.payout_protection.is_empty());
+            assert_eq!(state.observed_chain_height, 20);
+        }
+        // Once the node passes the ledger's height, reconciliation resumes and
+        // records how far it has now seen.
+        for height in 11..=21 {
+            node.mine_once(miner, timestamp(height), crate::DEFAULT_MINING_ATTEMPTS)
+                .unwrap();
+        }
+        reconcile_pool_blocks_for_node(&ledger, &node, true, 0).unwrap();
+        let state = ledger.state.lock().unwrap();
+        assert_eq!(
+            state.blocks[&block_id].confirmations,
+            node.active_chain_confirmations(block_id).unwrap()
+        );
+        assert_eq!(state.observed_chain_height, 21);
+        assert!(state.payout_protection.is_empty());
+    }
+
+    #[test]
+    fn durable_ledger_size_limit_is_configurable() {
+        let root = TestRoot::new("durable-ledger-size-limit");
+        let directory = root.path().join("ledger");
+        let network_id = [0x33; 32];
+        let fingerprint = [0x34; 32];
+        let payout = default_miner_destination();
+        {
+            let ledger =
+                DurableLedger::open(Some(directory.clone()), network_id, fingerprint).unwrap();
+            register_session(&ledger, 1, "worker".to_owned(), payout).unwrap();
+            credit_accepted_share(&ledger, 1, 7).unwrap();
+        }
+        let snapshot_bytes = (0..=1)
+            .filter_map(|slot| {
+                fs::metadata(directory.join(format!("{POOL_LEDGER_FILE_PREFIX}.{slot}.json"))).ok()
+            })
+            .map(|metadata| metadata.len() as usize)
+            .max()
+            .unwrap();
+        assert!(snapshot_bytes > 0);
+
+        // A durable snapshot above the limit is refused, and the message names
+        // the flag that raises it rather than only the guard mismatch.
+        match DurableLedger::open_with_limit(
+            Some(directory.clone()),
+            network_id,
+            fingerprint,
+            snapshot_bytes - 1,
+        ) {
+            Err(PoolError::LedgerCorrupt(message)) => {
+                assert!(message.contains("pool-ledger-max-bytes"), "{message}");
+            }
+            other => panic!("unexpected result: {:?}", other.map(|_| ())),
+        }
+
+        // The same snapshot loads once the limit covers it. The first write
+        // that would exceed the limit is refused and faults the ledger instead
+        // of persisting a truncated snapshot.
+        let ledger = DurableLedger::open_with_limit(
+            Some(directory.clone()),
+            network_id,
+            fingerprint,
+            snapshot_bytes + 64,
+        )
+        .unwrap();
+        assert_eq!(ledger.next_session_id().unwrap(), 2);
+        let mut refused = None;
+        for session in 2_u64..64 {
+            if let Err(error) =
+                register_session(&ledger, session, format!("worker-{session}"), payout)
+            {
+                refused = Some(error);
+                break;
+            }
+        }
+        match refused {
+            Some(PoolError::LedgerSizeLimit { bytes, limit }) => {
+                assert!(bytes > limit, "{bytes} <= {limit}");
+                assert_eq!(limit, snapshot_bytes + 64);
+            }
+            other => panic!("expected a ledger size limit error, got {other:?}"),
+        }
+        assert!(matches!(
+            register_session(&ledger, 99, "late".to_owned(), payout),
+            Err(PoolError::LedgerFaulted)
+        ));
+        drop(ledger);
+
+        // Reopening with the default limit recovers the last durable snapshot.
+        let recovered = DurableLedger::open(Some(directory), network_id, fingerprint).unwrap();
+        assert_eq!(recovered.next_session_id().unwrap(), 2);
+        let snapshot = snapshot_ledger(&recovered).unwrap();
+        assert_eq!(snapshot.accepted_shares, 1);
+    }
+
+    #[test]
+    fn pool_server_rejects_ledger_size_limit_outside_range() {
+        assert!(validate_ledger_size_limit(POOL_MIN_LEDGER_MAX_BYTES - 1).is_err());
+        assert!(validate_ledger_size_limit(POOL_MIN_LEDGER_MAX_BYTES).is_ok());
+        assert!(validate_ledger_size_limit(DEFAULT_POOL_LEDGER_MAX_BYTES).is_ok());
+        assert!(validate_ledger_size_limit(POOL_MAX_LEDGER_MAX_BYTES).is_ok());
+        assert!(matches!(
+            validate_ledger_size_limit(POOL_MAX_LEDGER_MAX_BYTES + 1),
+            Err(PoolError::InvalidLedgerSizeLimit)
+        ));
     }
 
     #[test]
@@ -6214,6 +9109,151 @@ mod tests {
     }
 
     #[test]
+    fn guarded_v2_rebind_preserves_payload_and_archive_without_writing_source() {
+        let root = TestRoot::new("ledger-fingerprint-rebind");
+        let source = root.path().join("source");
+        let output = root.path().join("output");
+        let network = [0x41; 32];
+        let old = [0x42; 32];
+        let new = [0x43; 32];
+        let payout = default_miner_destination();
+        let generation;
+        {
+            let ledger = DurableLedger::open(Some(source.clone()), network, old).unwrap();
+            register_session(&ledger, 1, "worker".to_owned(), payout).unwrap();
+            credit_accepted_share(&ledger, 1, 9).unwrap();
+            let payment = Transaction {
+                network_id: network,
+                version: 1,
+                inputs: Vec::new(),
+                outputs: vec![crate::TxOutput {
+                    value: 5,
+                    lock: OutputLock::Key(payout),
+                    spendable_height: 0,
+                }],
+            };
+            ledger
+                .transaction(|state| {
+                    state.payout_transactions.insert(
+                        payment.txid(),
+                        PayoutTransactionRecord {
+                            payout,
+                            amount_atoms: 5,
+                            fee_atoms: 1,
+                            transaction: payment,
+                            state: PoolPayoutTransactionState::Broadcast,
+                            confirmations: 0,
+                            created_at: None,
+                            confirmed_at: None,
+                            absent_through: None,
+                        },
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            generation = ledger.state.lock().unwrap().generation;
+            assert!(matches!(
+                rebind_pool_ledger_fingerprint(
+                    &source,
+                    &output,
+                    network,
+                    old,
+                    new,
+                    generation,
+                    DEFAULT_POOL_LEDGER_MAX_BYTES,
+                ),
+                Err(PoolError::LedgerInUse)
+            ));
+        }
+        let archive_bytes = b"{\"kind\":\"payout_transaction\",\"txid\":\"audit\"}\n";
+        fs::write(source.join(POOL_LEDGER_ARCHIVE_FILE), archive_bytes).unwrap();
+        let slot = generation as u8 & 1;
+        let source_snapshot = fs::read(source.join(format!("pool-ledger-v2.{slot}.json"))).unwrap();
+        let source_guard = fs::read(source.join(POOL_LEDGER_GUARD_FILE)).unwrap();
+
+        let report = rebind_pool_ledger_fingerprint(
+            &source,
+            &output,
+            network,
+            old,
+            new,
+            generation,
+            DEFAULT_POOL_LEDGER_MAX_BYTES,
+        )
+        .unwrap();
+        assert_eq!(report.archive_bytes, Some(archive_bytes.len() as u64));
+        assert_eq!(
+            fs::read(source.join(POOL_LEDGER_GUARD_FILE)).unwrap(),
+            source_guard
+        );
+        assert_eq!(
+            fs::read(source.join(format!("pool-ledger-v2.{slot}.json"))).unwrap(),
+            source_snapshot
+        );
+        assert_eq!(
+            fs::read(output.join(POOL_LEDGER_ARCHIVE_FILE)).unwrap(),
+            archive_bytes
+        );
+        let before: serde_json::Value = serde_json::from_slice(&source_snapshot).unwrap();
+        let after: serde_json::Value = serde_json::from_slice(
+            &fs::read(output.join(format!("pool-ledger-v2.{slot}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(before["payload"], after["payload"]);
+        assert_ne!(before["payload_blake3"], after["payload_blake3"]);
+        let reopened = DurableLedger::open(Some(output), network, new).unwrap();
+        let snapshot = snapshot_ledger(&reopened).unwrap();
+        assert_eq!(snapshot.credited_devnet_atoms, 9);
+        assert_eq!(snapshot.payout_transactions.len(), 1);
+        assert_eq!(snapshot.payout_transactions[0].amount_atoms, 5);
+    }
+
+    #[test]
+    fn guarded_v2_rebind_rejects_wrong_identity_generation_and_missing_guard() {
+        let root = TestRoot::new("ledger-rebind-reject");
+        let source = root.path().join("source");
+        let output = root.path().join("output");
+        let network = [0x51; 32];
+        let old = [0x52; 32];
+        let new = [0x53; 32];
+        let generation;
+        {
+            let ledger = DurableLedger::open(Some(source.clone()), network, old).unwrap();
+            register_session(&ledger, 1, "worker".to_owned(), default_miner_destination()).unwrap();
+            generation = ledger.state.lock().unwrap().generation;
+        }
+        for (fingerprint, expected) in [(old, generation + 1), ([0x54; 32], generation)] {
+            assert!(
+                rebind_pool_ledger_fingerprint(
+                    &source,
+                    &output,
+                    network,
+                    fingerprint,
+                    new,
+                    expected,
+                    DEFAULT_POOL_LEDGER_MAX_BYTES,
+                )
+                .is_err()
+            );
+            assert!(!output.exists());
+        }
+        fs::remove_file(source.join(POOL_LEDGER_GUARD_FILE)).unwrap();
+        assert!(
+            rebind_pool_ledger_fingerprint(
+                &source,
+                &output,
+                network,
+                old,
+                new,
+                generation,
+                DEFAULT_POOL_LEDGER_MAX_BYTES,
+            )
+            .is_err()
+        );
+        assert!(!output.exists());
+    }
+
+    #[test]
     fn payout_policy_requires_nonzero_values_and_the_pool_wallet() {
         let root = TestRoot::new("payout-policy");
         let node = Arc::new(Mutex::new(
@@ -6238,7 +9278,7 @@ mod tests {
             Err(PoolError::InvalidPayoutPolicy)
         ));
 
-        let other_destination: [u8; 32] = SigningKey::from_bytes(&[0x62; 32])
+        let other_destination: [u8; 32] = SigningKey::from_slice(&[0x62; 32])
             .unwrap()
             .verifying_key()
             .to_bytes()
@@ -6309,6 +9349,78 @@ mod tests {
             Err(PoolError::InvalidPplnsWindow)
         ));
 
+        let sponsor: [u8; 32] = SigningKey::from_slice(&[0x5b; 32])
+            .unwrap()
+            .verifying_key()
+            .to_bytes()
+            .into();
+        // x = 5 is not the x-coordinate of any secp256k1 point.
+        let mut not_a_point = [0; 32];
+        not_a_point[31] = 5;
+        for (rate_bps, sponsor, rate_error) in [
+            (0, sponsor, true),
+            (MAX_POOL_BONUS_RATE_BPS + 1, sponsor, true),
+            (1_000, destination, false),
+            (1_000, not_a_point, false),
+        ] {
+            let mut bonus = config();
+            bonus.bonus_policy = Some(PoolBonusPolicy {
+                rate_bps,
+                sponsor,
+                scan_from_height: None,
+            });
+            let error = spawn_pool_server(Arc::clone(&node), bonus)
+                .err()
+                .unwrap_or_else(|| panic!("{rate_bps} {} accepted", hex::encode(sponsor)));
+            assert!(
+                match error {
+                    PoolError::InvalidBonusRate => rate_error,
+                    PoolError::InvalidBonusSponsor => !rate_error,
+                    _ => false,
+                },
+                "{rate_bps} {error}"
+            );
+        }
+
+        for (size, wait) in [
+            (0, DEFAULT_POOL_SHARE_BATCH_WAIT_MS),
+            (
+                POOL_MAX_SHARE_BATCH_SIZE + 1,
+                DEFAULT_POOL_SHARE_BATCH_WAIT_MS,
+            ),
+        ] {
+            let mut batch = config();
+            batch.share_batch_size = size;
+            batch.share_batch_wait = Duration::from_millis(wait);
+            assert!(matches!(
+                spawn_pool_server(Arc::clone(&node), batch),
+                Err(PoolError::InvalidShareBatchSize)
+            ));
+        }
+        for wait in [0, POOL_MAX_SHARE_BATCH_WAIT_MS + 1] {
+            let mut batch = config();
+            batch.share_batch_size = 8;
+            batch.share_batch_wait = Duration::from_millis(wait);
+            assert!(matches!(
+                spawn_pool_server(Arc::clone(&node), batch),
+                Err(PoolError::InvalidShareBatchWait)
+            ));
+        }
+        // The devnet reference profile replays shares without a ProductionV4
+        // verifier, so there is nothing to batch.
+        let mut batch = config();
+        batch.share_batch_size = 8;
+        assert!(matches!(
+            spawn_pool_server(Arc::clone(&node), batch),
+            Err(PoolError::ShareBatchingUnsupported)
+        ));
+
+        // Batching is off by default: no queue and no batch thread.
+        let server = spawn_pool_server(Arc::clone(&node), config()).unwrap();
+        assert!(server.shared.share_batcher.is_none());
+        assert!(server.share_batch_threads.is_empty());
+        server.stop().unwrap();
+
         let mut queued = config();
         queued.max_queued_share_verifications = POOL_MAX_QUEUED_SHARE_VERIFICATIONS + 1;
         assert!(matches!(
@@ -6317,12 +9429,320 @@ mod tests {
         ));
     }
 
+    fn batch_result(nonce: u64) -> Result<ProductionV4PoolShareEvaluation, PoolError> {
+        Ok(ProductionV4PoolShareEvaluation {
+            work_digest: [nonce as u8; 32],
+            chain_proof: None,
+            replay: None,
+        })
+    }
+
+    /// A verifier with two replay workers; worker 1 always fails with the
+    /// replay-worker error, worker 0 answers.
+    #[derive(Debug)]
+    struct FlakyWorkerVerifier {
+        calls: Mutex<Vec<(usize, usize)>>,
+        failure: fn() -> PoolError,
+    }
+
+    impl ProductionV4PoolShareVerifier for FlakyWorkerVerifier {
+        fn evaluate(
+            &self,
+            _template: &crate::BlockTemplate,
+            nonce: u64,
+            _share_target: [u8; 32],
+        ) -> Result<ProductionV4PoolShareEvaluation, PoolError> {
+            batch_result(nonce)
+        }
+
+        fn replay_workers(&self) -> usize {
+            2
+        }
+
+        fn evaluate_batch_on(
+            &self,
+            worker: usize,
+            shares: &[ProductionV4PoolShareRequest<'_>],
+        ) -> Vec<Result<ProductionV4PoolShareEvaluation, PoolError>> {
+            self.calls.lock().unwrap().push((worker, shares.len()));
+            shares
+                .iter()
+                .map(|share| {
+                    if worker == 1 {
+                        Err((self.failure)())
+                    } else {
+                        batch_result(share.nonce)
+                    }
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_batch_whose_worker_failed_is_retried_once_on_the_next_worker() {
+        let template = production_v4_share_template();
+        let requests = [1_u64, 2, 3].map(|nonce| ProductionV4PoolShareRequest {
+            template: &template,
+            nonce,
+            share_target: [0xff; 32],
+        });
+        let verifier = FlakyWorkerVerifier {
+            calls: Mutex::new(Vec::new()),
+            failure: || PoolError::ProductionV4Replay("worker crashed".to_owned()),
+        };
+        let results = evaluate_batch_with_retry(&verifier, 1, &requests);
+        let digests = results
+            .into_iter()
+            .map(|result| result.unwrap().work_digest)
+            .collect::<Vec<_>>();
+        assert_eq!(digests, vec![[1; 32], [2; 32], [3; 32]]);
+        // The failed batch went to worker 1, then once to worker 0.
+        assert_eq!(*verifier.calls.lock().unwrap(), vec![(1, 3), (0, 3)]);
+
+        // A healthy worker is not retried, and a failure that is not the
+        // replay worker's (here: no verifier for the profile) is final.
+        verifier.calls.lock().unwrap().clear();
+        assert!(
+            evaluate_batch_with_retry(&verifier, 0, &requests)
+                .into_iter()
+                .all(|result| result.is_ok())
+        );
+        assert_eq!(*verifier.calls.lock().unwrap(), vec![(0, 3)]);
+        let final_failure = FlakyWorkerVerifier {
+            calls: Mutex::new(Vec::new()),
+            failure: || PoolError::ProductionV4Unsupported,
+        };
+        assert!(
+            evaluate_batch_with_retry(&final_failure, 1, &requests)
+                .into_iter()
+                .all(|result| matches!(result, Err(PoolError::ProductionV4Unsupported)))
+        );
+        assert_eq!(*final_failure.calls.lock().unwrap(), vec![(1, 3)]);
+    }
+
+    #[test]
+    fn share_batcher_spreads_batches_over_several_runners() {
+        // Two runners; each batch takes long enough that both must work at once.
+        let batcher = Arc::new(ShareBatcher::<u64>::new(2, Duration::from_millis(20), 0, 2));
+        let stop = Arc::new(AtomicBool::new(false));
+        assert_eq!(batcher.capacity, 4, "room for one batch per runner");
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let runners = (0..2)
+            .map(|_| {
+                let (batcher, stop, active, peak) = (
+                    Arc::clone(&batcher),
+                    Arc::clone(&stop),
+                    Arc::clone(&active),
+                    Arc::clone(&peak),
+                );
+                thread::spawn(move || {
+                    batcher.run(&stop, |batch| {
+                        let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                        peak.fetch_max(now, Ordering::AcqRel);
+                        thread::sleep(Duration::from_millis(300));
+                        active.fetch_sub(1, Ordering::AcqRel);
+                        batch
+                            .iter()
+                            .map(|share| batch_result(share.nonce))
+                            .collect()
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        let started = Instant::now();
+        let submitters = (1..=4_u64)
+            .map(|nonce| {
+                let (batcher, stop) = (Arc::clone(&batcher), Arc::clone(&stop));
+                thread::spawn(move || batcher.submit(&stop, 0, nonce).unwrap())
+            })
+            .collect::<Vec<_>>();
+        for (nonce, submitter) in (1..=4_u64).zip(submitters) {
+            let evaluation = submitter.join().unwrap().expect("share was checked");
+            assert_eq!(evaluation.work_digest, [nonce as u8; 32]);
+        }
+        // Two batches of two, checked side by side: well under two batch times.
+        assert!(
+            started.elapsed() < Duration::from_millis(550),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(peak.load(Ordering::Acquire), 2);
+        stop.store(true, Ordering::Release);
+        batcher.wake();
+        for runner in runners {
+            runner.join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn share_batcher_checks_concurrent_shares_together() {
+        let batcher = Arc::new(ShareBatcher::<u64>::new(4, Duration::from_secs(1), 8, 1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let runner = {
+            let (batcher, stop, sizes) =
+                (Arc::clone(&batcher), Arc::clone(&stop), Arc::clone(&sizes));
+            thread::spawn(move || {
+                batcher.run(&stop, |batch| {
+                    sizes.lock().unwrap().push(batch.len());
+                    batch
+                        .iter()
+                        .map(|share| batch_result(share.nonce + share.payload))
+                        .collect()
+                })
+            })
+        };
+        let submitters = (1..=4_u64)
+            .map(|nonce| {
+                let (batcher, stop) = (Arc::clone(&batcher), Arc::clone(&stop));
+                thread::spawn(move || batcher.submit(&stop, 100, nonce).unwrap())
+            })
+            .collect::<Vec<_>>();
+        for (nonce, submitter) in (1..=4_u64).zip(submitters) {
+            let evaluation = submitter.join().unwrap().expect("share was checked");
+            assert_eq!(evaluation.work_digest, [(nonce + 100) as u8; 32]);
+        }
+        assert_eq!(*sizes.lock().unwrap(), vec![4]);
+        stop.store(true, Ordering::Release);
+        batcher.wake();
+        runner.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn share_batcher_runs_a_partial_batch_after_the_wait() {
+        let batcher = Arc::new(ShareBatcher::<u64>::new(8, Duration::from_millis(50), 8, 1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let runner = {
+            let (batcher, stop, sizes) =
+                (Arc::clone(&batcher), Arc::clone(&stop), Arc::clone(&sizes));
+            thread::spawn(move || {
+                batcher.run(&stop, |batch| {
+                    sizes.lock().unwrap().push(batch.len());
+                    batch
+                        .iter()
+                        .map(|share| batch_result(share.nonce))
+                        .collect()
+                })
+            })
+        };
+        let started = Instant::now();
+        let evaluation = batcher
+            .submit(&stop, 0, 7)
+            .unwrap()
+            .expect("share was checked");
+        assert_eq!(evaluation.work_digest, [7; 32]);
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(*sizes.lock().unwrap(), vec![1]);
+        stop.store(true, Ordering::Release);
+        batcher.wake();
+        runner.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn share_batcher_reports_busy_when_full_or_stopping() {
+        // Room for one batch of two and no extra queue; nothing is running it.
+        let batcher = Arc::new(ShareBatcher::<u64>::new(2, Duration::from_secs(1), 0, 1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let waiting = (1..=2_u64)
+            .map(|nonce| {
+                let (batcher, stop) = (Arc::clone(&batcher), Arc::clone(&stop));
+                thread::spawn(move || batcher.submit(&stop, 0, nonce).unwrap())
+            })
+            .collect::<Vec<_>>();
+        while batcher.queue.lock().unwrap().len() < 2 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(batcher.submit(&stop, 0, 3).unwrap().is_none());
+        stop.store(true, Ordering::Release);
+        for submitter in waiting {
+            assert!(submitter.join().unwrap().is_none());
+        }
+        assert!(batcher.next_batch(&stop).unwrap().is_none());
+        assert!(batcher.queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn share_batcher_fails_only_the_batch_that_panicked() {
+        let batcher = Arc::new(ShareBatcher::<u64>::new(1, Duration::from_millis(1), 4, 1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let runner = {
+            let (batcher, stop) = (Arc::clone(&batcher), Arc::clone(&stop));
+            thread::spawn(move || {
+                batcher.run(&stop, |batch| {
+                    if batch[0].nonce == 1 {
+                        panic!("broken batch");
+                    }
+                    batch
+                        .iter()
+                        .map(|share| batch_result(share.nonce))
+                        .collect()
+                })
+            })
+        };
+        let error = batcher.submit(&stop, 0, 1).unwrap_err();
+        assert!(error.to_string().contains("panicked"), "{error}");
+        let evaluation = batcher
+            .submit(&stop, 0, 2)
+            .unwrap()
+            .expect("share was checked");
+        assert_eq!(evaluation.work_digest, [2; 32]);
+        stop.store(true, Ordering::Release);
+        batcher.wake();
+        runner.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn share_batcher_rejects_a_wrong_result_count() {
+        let batcher = Arc::new(ShareBatcher::<u64>::new(1, Duration::from_millis(1), 4, 1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let runner = {
+            let (batcher, stop) = (Arc::clone(&batcher), Arc::clone(&stop));
+            thread::spawn(move || batcher.run(&stop, |_| Vec::new()))
+        };
+        let error = batcher.submit(&stop, 0, 1).unwrap_err();
+        assert!(error.to_string().contains("wrong number"), "{error}");
+        stop.store(true, Ordering::Release);
+        batcher.wake();
+        runner.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn default_batch_evaluation_checks_each_share_in_order() {
+        #[derive(Debug)]
+        struct NonceVerifier;
+        impl ProductionV4PoolShareVerifier for NonceVerifier {
+            fn evaluate(
+                &self,
+                _template: &crate::BlockTemplate,
+                nonce: u64,
+                _share_target: [u8; 32],
+            ) -> Result<ProductionV4PoolShareEvaluation, PoolError> {
+                batch_result(nonce)
+            }
+        }
+        let template = production_v4_share_template();
+        let requests = [5_u64, 6, 7].map(|nonce| ProductionV4PoolShareRequest {
+            template: &template,
+            nonce,
+            share_target: [0xff; 32],
+        });
+        let digests = NonceVerifier
+            .evaluate_batch(&requests)
+            .into_iter()
+            .map(|result| result.unwrap().work_digest)
+            .collect::<Vec<_>>();
+        assert_eq!(digests, vec![[5; 32], [6; 32], [7; 32]]);
+    }
+
     #[test]
     fn pplns_waits_for_maturity_and_deducts_the_frozen_operator_fee() {
         let ledger = DurableLedger::open(None, [0x41; 32], [0x42; 32]).unwrap();
-        let first = PoolPayoutSigner::new(SigningKey::from_bytes(&[0x51; 32]).unwrap()).payout();
-        let second = PoolPayoutSigner::new(SigningKey::from_bytes(&[0x52; 32]).unwrap()).payout();
-        let third = PoolPayoutSigner::new(SigningKey::from_bytes(&[0x53; 32]).unwrap()).payout();
+        let first = PoolPayoutSigner::new(SigningKey::from_slice(&[0x51; 32]).unwrap()).payout();
+        let second = PoolPayoutSigner::new(SigningKey::from_slice(&[0x52; 32]).unwrap()).payout();
+        let third = PoolPayoutSigner::new(SigningKey::from_slice(&[0x53; 32]).unwrap()).payout();
         register_session(&ledger, 1, "first".to_owned(), first).unwrap();
         register_session(&ledger, 2, "second".to_owned(), second).unwrap();
         register_session(&ledger, 3, "third".to_owned(), third).unwrap();
@@ -6342,7 +9762,8 @@ mod tests {
             block_target: [0x3f; 32],
         };
         reserve_pending_pool_block(&ledger, 3, block, 1, Some(policy)).unwrap();
-        finalize_pending_pool_block(&ledger, block.block_id, PoolBlockState::Canonical, 1).unwrap();
+        finalize_pending_pool_block(&ledger, block.block_id, PoolBlockState::Canonical, 1, 0)
+            .unwrap();
         let immature = snapshot_ledger(&ledger).unwrap();
         assert_eq!(immature.credited_devnet_atoms, 0);
         assert_eq!(immature.operator_fee_atoms, 0);
@@ -6353,6 +9774,7 @@ mod tests {
             block.block_id,
             PoolBlockState::Canonical,
             COINBASE_MATURITY - 1,
+            0,
         )
         .unwrap();
         assert_eq!(snapshot_ledger(&ledger).unwrap().credited_devnet_atoms, 0);
@@ -6361,6 +9783,7 @@ mod tests {
             block.block_id,
             PoolBlockState::Canonical,
             COINBASE_MATURITY,
+            0,
         )
         .unwrap();
         let mature = snapshot_ledger(&ledger).unwrap();
@@ -6398,6 +9821,7 @@ mod tests {
             block.block_id,
             PoolBlockState::Canonical,
             COINBASE_MATURITY + 1,
+            0,
         )
         .unwrap();
         assert_eq!(snapshot_ledger(&ledger).unwrap().credited_devnet_atoms, 98);
@@ -6472,7 +9896,8 @@ mod tests {
             block_target: [0x7f; 32],
         };
         reserve_pending_pool_block(&ledger, 1, block, 1, Some(policy)).unwrap();
-        finalize_pending_pool_block(&ledger, block.block_id, PoolBlockState::Orphaned, 0).unwrap();
+        finalize_pending_pool_block(&ledger, block.block_id, PoolBlockState::Orphaned, 0, 0)
+            .unwrap();
 
         let snapshot = snapshot_ledger(&ledger).unwrap();
         assert_eq!(snapshot.pool_blocks, 1);
@@ -6511,6 +9936,7 @@ mod tests {
                 block.block_id,
                 PoolBlockState::Canonical,
                 COINBASE_MATURITY - 1,
+                0,
             )
             .unwrap();
             assert_eq!(snapshot_ledger(&ledger).unwrap().credited_devnet_atoms, 0);
@@ -6524,6 +9950,7 @@ mod tests {
                 block.block_id,
                 PoolBlockState::Canonical,
                 COINBASE_MATURITY,
+                0,
             )
             .unwrap();
             finalize_pending_pool_block(
@@ -6531,6 +9958,7 @@ mod tests {
                 block.block_id,
                 PoolBlockState::Canonical,
                 COINBASE_MATURITY + 1,
+                0,
             )
             .unwrap();
         }
@@ -6578,6 +10006,7 @@ mod tests {
             first.block_id,
             PoolBlockState::Canonical,
             COINBASE_MATURITY,
+            0,
         )
         .unwrap();
         reserve_pending_pool_block(&ledger, 1, second, 1, Some(second_policy)).unwrap();
@@ -6586,6 +10015,7 @@ mod tests {
             second.block_id,
             PoolBlockState::Canonical,
             COINBASE_MATURITY,
+            0,
         )
         .unwrap();
 
@@ -6599,8 +10029,8 @@ mod tests {
     #[test]
     fn pplns_window_is_frozen_before_later_shares_arrive() {
         let ledger = DurableLedger::open(None, [0x81; 32], [0x82; 32]).unwrap();
-        let finder = PoolPayoutSigner::new(SigningKey::from_bytes(&[0x83; 32]).unwrap()).payout();
-        let later = PoolPayoutSigner::new(SigningKey::from_bytes(&[0x84; 32]).unwrap()).payout();
+        let finder = PoolPayoutSigner::new(SigningKey::from_slice(&[0x83; 32]).unwrap()).payout();
+        let later = PoolPayoutSigner::new(SigningKey::from_slice(&[0x84; 32]).unwrap()).payout();
         register_session(&ledger, 1, "finder".to_owned(), finder).unwrap();
         register_session(&ledger, 2, "later".to_owned(), later).unwrap();
         let policy = PoolPplnsPolicy {
@@ -6622,6 +10052,7 @@ mod tests {
             block.block_id,
             PoolBlockState::Canonical,
             COINBASE_MATURITY,
+            0,
         )
         .unwrap();
 
@@ -6707,9 +10138,9 @@ mod tests {
 
         let recovered =
             DurableLedger::open(Some(directory.clone()), network_id, fingerprint).unwrap();
-        finalize_pending_pool_block(&recovered, block.block_id, PoolBlockState::Canonical, 1)
+        finalize_pending_pool_block(&recovered, block.block_id, PoolBlockState::Canonical, 1, 0)
             .unwrap();
-        finalize_pending_pool_block(&recovered, block.block_id, PoolBlockState::Canonical, 1)
+        finalize_pending_pool_block(&recovered, block.block_id, PoolBlockState::Canonical, 1, 0)
             .unwrap();
         drop(recovered);
 
@@ -6750,7 +10181,7 @@ mod tests {
         });
         let server = spawn_pool_server(Arc::clone(&node), config).unwrap();
         let recipient =
-            PoolPayoutSigner::new(SigningKey::from_bytes(&[0x61; 32]).unwrap()).payout();
+            PoolPayoutSigner::new(SigningKey::from_slice(&[0x61; 32]).unwrap()).payout();
         register_session(&server.shared.ledger, 1, "worker".to_owned(), recipient).unwrap();
         credit_accepted_share(&server.shared.ledger, 1, 120).unwrap();
 
@@ -6780,7 +10211,7 @@ mod tests {
 
         let mut fork =
             Node::open_with_profile(root.path().join("fork"), crate::DEVNET_PROFILE).unwrap();
-        let alternate_destination: [u8; 32] = SigningKey::from_bytes(&[0x63; 32])
+        let alternate_destination: [u8; 32] = SigningKey::from_slice(&[0x63; 32])
             .unwrap()
             .verifying_key()
             .to_bytes()
@@ -6820,19 +10251,108 @@ mod tests {
 
         server.stop().unwrap();
         let params = devnet_pool_params().unwrap();
-        let recovered = DurableLedger::open(
-            Some(root.path().join("ledger")),
-            params.network_id,
-            params.fingerprint().unwrap(),
-        )
-        .unwrap();
-        let recovered = snapshot_ledger(&recovered).unwrap();
+        let recovered = {
+            let ledger = DurableLedger::open(
+                Some(root.path().join("ledger")),
+                params.network_id,
+                params.fingerprint().unwrap(),
+            )
+            .unwrap();
+            snapshot_ledger(&ledger).unwrap()
+        };
         assert_eq!(recovered.payout_transactions.len(), 1);
         assert_eq!(recovered.payout_transactions[0].state, "prepared");
         assert_eq!(recovered.payouts[0].confirmed_payout_atoms, 0);
         assert_eq!(recovered.payouts[0].available_payout_atoms, 0);
         assert_eq!(recovered.payouts[0].reserved_payout_atoms, 120);
         assert!(recovered.payouts[0].payout_on_hold);
+
+        let source = root.path().join("ledger");
+        let output = root.path().join("rebound-ledger");
+        let generation = {
+            let source_guard: LedgerGuard =
+                serde_json::from_slice(&fs::read(source.join(POOL_LEDGER_GUARD_FILE)).unwrap())
+                    .unwrap();
+            source_guard.generation
+        };
+        let new_fingerprint = [0xa5; 32];
+        rebind_pool_ledger_fingerprint(
+            &source,
+            &output,
+            params.network_id,
+            params.fingerprint().unwrap(),
+            new_fingerprint,
+            generation,
+            DEFAULT_POOL_LEDGER_MAX_BYTES,
+        )
+        .unwrap();
+        let rebound =
+            DurableLedger::open(Some(output), params.network_id, new_fingerprint).unwrap();
+        let rebound = snapshot_ledger(&rebound).unwrap();
+        assert_eq!(rebound.payout_transactions, recovered.payout_transactions);
+        assert_eq!(rebound.payouts, recovered.payouts);
+        assert_eq!(rebound.payout_protection, recovered.payout_protection);
+    }
+
+    #[test]
+    fn payouts_spend_checked_coins_while_the_pools_newest_block_waits_for_its_check() {
+        use crate::work_gate::test_support::{ScriptedEngine, install};
+        use cmfd_consensus::ForgeMatrixV4WorkRule;
+
+        let root = TestRoot::new("payout-unchecked-tip");
+        let node = Arc::new(Mutex::new(
+            Node::open_with_profile(root.path().join("node"), crate::DEVNET_PROFILE).unwrap(),
+        ));
+        let pool_wallet = node.lock().unwrap().wallet_destination();
+        let now = unix_time_seconds().unwrap();
+        for offset in 0..100 {
+            node.lock()
+                .unwrap()
+                .mine_once(pool_wallet, now + offset, 10_000)
+                .unwrap();
+        }
+        {
+            // Every block up to 99 is checked; block 100, like a stored block
+            // not checked yet after a restart or a catch-up, or while no
+            // engine is ready, waits for the background check.
+            let mut node = node.lock().unwrap();
+            let checkpoint = node.index.active_chain[99];
+            let rule = ForgeMatrixV4WorkRule::with_pinned_heights(99, checkpoint, []).unwrap();
+            install(
+                &mut node,
+                Some(rule),
+                Some(ScriptedEngine::new(crate::honest_work::WorkEngineKind::Cpu)),
+                None,
+            );
+            assert_eq!(node.work_validated_height(), Some(99));
+            assert!(node.wallet_history_cache.is_none());
+        }
+        let (certificate, key, _pin) = certificate(&root);
+        let mut config = PoolServerConfig::devnet(
+            "127.0.0.1:0".parse().unwrap(),
+            fs::read(certificate).unwrap(),
+            fs::read(key).unwrap(),
+            pool_wallet,
+        );
+        config.ledger_directory = Some(root.path().join("ledger"));
+        config.payout_policy = Some(PoolPayoutPolicy {
+            minimum_payout_atoms: 100,
+            fee_atoms: 1,
+        });
+        let server = spawn_pool_server(Arc::clone(&node), config).unwrap();
+        let recipient =
+            PoolPayoutSigner::new(SigningKey::from_slice(&[0x62; 32]).unwrap()).payout();
+        register_session(&server.shared.ledger, 1, "worker".to_owned(), recipient).unwrap();
+        credit_accepted_share(&server.shared.ledger, 1, 120).unwrap();
+
+        // Block 1's coin, the mature one, is below the validated height, so
+        // the payout spends it although no wallet snapshot was taken.
+        reconcile_pool_payouts(&server.shared, true).unwrap();
+        let broadcast = server.ledger_snapshot().unwrap();
+        assert_eq!(broadcast.payout_transactions.len(), 1);
+        assert_eq!(broadcast.payout_transactions[0].state, "broadcast");
+        assert_eq!(broadcast.payout_transactions[0].amount_atoms, 120);
+        server.stop().unwrap();
     }
 
     #[test]
@@ -6868,6 +10388,299 @@ mod tests {
         let address = server.local_addr();
         server.stop().unwrap();
         assert!(TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err());
+    }
+
+    /// Run in a separate process so this exercises the real global subscriber
+    /// without racing other tests' tracing configuration.
+    #[test]
+    fn pool_timings_reach_the_file_before_shutdown_without_diagnostic_flags() {
+        use std::process::{Command, Stdio};
+        struct Child(std::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let root = TestRoot::new("live-timing-logs");
+        let mut child = Child(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "pool::tests::timing_log_writer_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("CMFD_POOL_TIMING_LOG_TEST_DIR", root.path())
+                .env_remove("CMFD_DROPOUT_REHEARSAL_TELEMETRY")
+                // Even a silent console must not suppress the rotating file.
+                .env("CMFD_LOG", "off")
+                .env("RUST_LOG", "off")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let contents = loop {
+            let contents = fs::read_dir(root.path().join("logs"))
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if contents.contains("pool proof timing")
+                && contents.contains("pool block accepted timing")
+            {
+                break contents;
+            }
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "timing child exited before its logs appeared"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "timing records did not reach the live log file: {contents}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "the process must still be running when its logs are read"
+        );
+        assert_eq!(contents.matches("pool block accepted timing").count(), 1);
+        let proof = contents
+            .lines()
+            .find(|line| line.contains("pool proof timing"))
+            .unwrap();
+        for field in [
+            "height=",
+            "nonce=",
+            "full_replay_seconds=",
+            "proof_seconds=",
+            "pool_evaluation_wall_seconds=",
+            "proof_bytes=",
+        ] {
+            assert!(proof.contains(field), "missing {field}: {proof}");
+        }
+        let accepted = contents
+            .lines()
+            .find(|line| line.contains("pool block accepted timing"))
+            .unwrap();
+        let number = |name: &str| -> f64 {
+            accepted
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix(name))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let total = number("total_acceptance_seconds=");
+        assert!(total.is_finite() && total >= 0.0);
+        assert!(total >= number("node_submission_seconds=") + number("share_evaluation_seconds="));
+        writeln!(child.0.stdin.as_mut().unwrap(), "release").unwrap();
+        let exit_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            assert!(
+                Instant::now() < exit_deadline,
+                "timing child failed to shut down"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    #[ignore = "subprocess helper for the live timing-log regression"]
+    fn timing_log_writer_child() {
+        let Some(root) = std::env::var_os("CMFD_POOL_TIMING_LOG_TEST_DIR") else {
+            return;
+        };
+        assert!(std::env::var_os("CMFD_DROPOUT_REHEARSAL_TELEMETRY").is_none());
+        let _log_guard = crate::logging::init_tracing(Path::new(&root), 0);
+        let (_root, server, _node, pin) = server("timing-log-child");
+        let mut client = client(server.local_addr(), pin, "timing-worker");
+        let work = client.current_work().unwrap();
+        let partial_nonce = find_share(&work, false);
+        let partial = client
+            .submit_share(work.job().job_id, partial_nonce)
+            .unwrap();
+        assert!(partial.accepted && !partial.block_accepted);
+        let nonce = find_share(&work, true);
+        crate::pool_timing::ProofTiming {
+            network_id: work.job().challenge.network_id,
+            height: work.job().challenge.height,
+            parent: work.job().challenge.previous_block,
+            nonce,
+            search_replay_seconds: 0.01,
+            full_replay_seconds: 0.02,
+            replay_handoff_seconds: 0.003,
+            proof_seconds: 0.04,
+            pool_evaluation_wall_seconds: 0.08,
+            proof_bytes: 5_700_000,
+        }
+        .record();
+        let accepted = client.submit_share(work.job().job_id, nonce).unwrap();
+        assert!(accepted.accepted && accepted.block_accepted);
+        // Hold the pool and the writer guard alive until the parent has read
+        // the file. A shutdown-only flush cannot make this test pass.
+        let mut release = String::new();
+        assert!(std::io::stdin().read_line(&mut release).unwrap() > 0);
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn a_found_block_is_checked_against_the_pools_own_replay_of_it() {
+        use crate::honest_work::WorkEngineKind;
+        use crate::work_gate::test_support::{ScriptedEngine, install, provisional, recorded};
+
+        let (_root, server, node, pin) = server("work-check-own-replay");
+        let cpu = ScriptedEngine::new(WorkEngineKind::Cpu);
+        let gpu = ScriptedEngine::new(WorkEngineKind::Gpu);
+        install(
+            &mut node.lock().unwrap(),
+            None,
+            Some(cpu.clone()),
+            Some(gpu.clone()),
+        );
+        let known_answers = gpu.known_answer_calls();
+        let mut client = client(server.local_addr(), pin, "own-replay-worker");
+        let work = client.current_work().unwrap();
+        let height = work.job().challenge.height;
+        let nonce = find_share(&work, true);
+        let cmfd_consensus::BlockProof::V2Reference(proof) =
+            work.verifier.mine(&work.job().challenge, nonce, 1).unwrap()
+        else {
+            panic!("Devnet pool work carries a reference proof");
+        };
+        // Either engine would also find the block's work matches.
+        cpu.answer_challenge(proof.challenge_digest, proof.final_activation_digest);
+        gpu.answer_challenge(proof.challenge_digest, proof.final_activation_digest);
+        let accepted = client.submit_share(work.job().job_id, nonce).unwrap();
+        assert!(accepted.block_accepted);
+        // The pool's own result for its block is used: no engine runs the
+        // block, only one known answer on the replay worker that produced it.
+        assert_eq!((cpu.block_calls(), gpu.block_calls()), (0, 0));
+        assert_eq!(gpu.known_answer_calls(), known_answers + 1);
+        let node = node.lock().unwrap();
+        assert_eq!(recorded(&node), (1, 0));
+        // Provisional until this node's own engines run it.
+        assert_eq!(provisional(&node), vec![(height, node.state.tip())]);
+        drop(node);
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn a_found_block_is_kept_while_its_work_check_is_unavailable() {
+        use crate::honest_work::{WorkEngineError, WorkEngineKind};
+        use crate::work_gate::test_support::{ScriptedEngine, install, recorded};
+
+        let (_root, server, node, pin) = server("work-check-retry");
+        let engine = ScriptedEngine::new(WorkEngineKind::Cpu);
+        install(&mut node.lock().unwrap(), None, Some(engine.clone()), None);
+        let mut client = client(server.local_addr(), pin, "work-check-worker");
+        let work = client.current_work().unwrap();
+        let nonce = find_share(&work, true);
+        let cmfd_consensus::BlockProof::V2Reference(proof) =
+            work.verifier.mine(&work.job().challenge, nonce, 1).unwrap()
+        else {
+            panic!("Devnet pool work carries a reference proof");
+        };
+        assert_eq!(proof.nonce, nonce);
+        engine.answer_challenge(proof.challenge_digest, proof.final_activation_digest);
+        // The first two checks cannot run; the pool retries while the block
+        // still extends the tip instead of discarding it.
+        engine.fail_next(WorkEngineError::Busy);
+        engine.fail_next(WorkEngineError::Busy);
+        let accepted = client.submit_share(work.job().job_id, nonce).unwrap();
+        assert!(accepted.accepted);
+        assert!(accepted.block_accepted);
+        assert_eq!(accepted.code, "block_accepted");
+        assert_eq!(engine.block_calls(), 3);
+        assert_eq!(recorded(&node.lock().unwrap()), (1, 0));
+        assert_eq!(server.ledger_snapshot().unwrap().pool_blocks, 1);
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn a_found_block_is_kept_while_admission_is_halted() {
+        use crate::honest_work::WorkEngineKind;
+        use crate::work_gate::test_support::{ScriptedEngine, install, recorded, set_halted};
+
+        let (_root, server, node, pin) = server("work-check-halted");
+        let engine = ScriptedEngine::new(WorkEngineKind::Cpu);
+        {
+            let mut node = node.lock().unwrap();
+            install(&mut node, None, Some(engine.clone()), None);
+            set_halted(&node, true);
+        }
+        let mut client = client(server.local_addr(), pin, "work-check-halted-worker");
+        let work = client.current_work().unwrap();
+        let nonce = find_share(&work, true);
+        let cmfd_consensus::BlockProof::V2Reference(proof) =
+            work.verifier.mine(&work.job().challenge, nonce, 1).unwrap()
+        else {
+            panic!("Devnet pool work carries a reference proof");
+        };
+        engine.answer_challenge(proof.challenge_digest, proof.final_activation_digest);
+        let job_id = work.job().job_id;
+        let submission = thread::spawn(move || client.submit_share(job_id, nonce).unwrap());
+        thread::sleep(Duration::from_secs(1));
+        assert!(
+            !submission.is_finished(),
+            "the found block is still retried"
+        );
+        assert_eq!(engine.block_calls(), 0);
+
+        set_halted(&node.lock().unwrap(), false);
+        let accepted = submission.join().unwrap();
+        assert!(accepted.accepted);
+        assert!(accepted.block_accepted);
+        assert_eq!(engine.block_calls(), 1);
+        assert_eq!(recorded(&node.lock().unwrap()), (1, 0));
+        assert_eq!(server.ledger_snapshot().unwrap().pool_blocks, 1);
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn new_tip_job_is_pushed_without_waiting_for_a_share() {
+        let (_root, server, node, pin) = server("push-new-tip-job");
+        let mut client = client(server.local_addr(), pin, "push-worker");
+        let first = client.current_job().clone();
+        let tip = {
+            let mut node = node.lock().unwrap();
+            node.mine_once(
+                default_miner_destination(),
+                unix_time_seconds().unwrap(),
+                10_000,
+            )
+            .unwrap();
+            node.state.tip()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pushed = loop {
+            assert!(Instant::now() < deadline, "new-tip job was not pushed");
+            match client.receive() {
+                Ok(PoolClientEvent::Job(job)) => break job,
+                Ok(PoolClientEvent::ShareResult(_)) => panic!("unsolicited share result"),
+                Err(PoolError::Io(error)) if is_timeout(&error) => {}
+                Err(error) => panic!("{error}"),
+            }
+        };
+        assert_ne!(pushed.job_id, first.job_id);
+        assert_eq!(pushed.challenge.previous_block, tip);
+        assert_eq!(client.current_job().job_id, pushed.job_id);
+
+        let work = client.current_work().unwrap();
+        let nonce = find_share(&work, false);
+        let accepted = client.submit_share(pushed.job_id, nonce).unwrap();
+        assert!(accepted.accepted);
+        server.stop().unwrap();
     }
 
     #[test]
@@ -6937,11 +10750,7 @@ mod tests {
             make_job_id(startup, job_nonce, 7, &challenge, easier)
         );
 
-        let ledger = DurableLedger {
-            state: Mutex::new(Ledger::default()),
-            store: None,
-            faulted: AtomicBool::new(false),
-        };
+        let ledger = DurableLedger::open(None, [0; 32], [0; 32]).unwrap();
         for session_id in 1..=(POOL_MAX_LEDGER_SESSIONS as u64 + 1) {
             register_session(&ledger, session_id, format!("w{session_id}"), [0x22; 32]).unwrap();
             ledger
@@ -6958,17 +10767,13 @@ mod tests {
             POOL_MAX_LEDGER_SESSIONS
         );
 
-        let payout_ledger = DurableLedger {
-            state: Mutex::new(Ledger::default()),
-            store: None,
-            faulted: AtomicBool::new(false),
-        };
+        let payout_ledger = DurableLedger::open(None, [0; 32], [0; 32]).unwrap();
         {
             let mut ledger = payout_ledger.state.lock().unwrap();
             for index in 0..POOL_MAX_LEDGER_PAYOUTS {
                 let mut secret = [0_u8; 32];
                 secret[24..].copy_from_slice(&(index as u64 + 1).to_be_bytes());
-                let payout: [u8; 32] = k256::schnorr::SigningKey::from_bytes(&secret)
+                let payout: [u8; 32] = k256::schnorr::SigningKey::from_slice(&secret)
                     .unwrap()
                     .verifying_key()
                     .to_bytes()
@@ -6994,6 +10799,221 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_ledger_updates_share_durable_writes_and_reload_exactly() {
+        const SESSIONS: u64 = 8;
+        const CREDITS: u64 = 10;
+        let root = TestRoot::new("ledger-group-commit");
+        let directory = root.path().join("ledger");
+        let ledger =
+            Arc::new(DurableLedger::open(Some(directory.clone()), [1; 32], [2; 32]).unwrap());
+        let payout = test_payout_signer().payout();
+        for session_id in 1..=SESSIONS {
+            register_session(&ledger, session_id, format!("w{session_id}"), payout).unwrap();
+        }
+        let generation_before = ledger.state.lock().unwrap().generation;
+        let writes_before = ledger.persist_count.load(Ordering::Relaxed);
+        ledger.persist_delay_millis.store(100, Ordering::Relaxed);
+        let workers = (1..=SESSIONS)
+            .map(|session_id| {
+                let ledger = Arc::clone(&ledger);
+                thread::spawn(move || {
+                    for credit in 1..=CREDITS {
+                        let stats = credit_accepted_share(&ledger, session_id, 7).unwrap();
+                        // Returned only once durable, so the caller reads its own write.
+                        assert_eq!(stats.accepted_shares, credit);
+                        assert_eq!(
+                            ledger.state.lock().unwrap().sessions[&session_id].accepted_shares,
+                            credit
+                        );
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        // Readers see only durable snapshots and never wait for a write.
+        for _ in 0..20 {
+            let started = Instant::now();
+            snapshot_ledger(&ledger).unwrap();
+            assert!(started.elapsed() < Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(25));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let writes = ledger.persist_count.load(Ordering::Relaxed) - writes_before;
+        assert!(
+            writes < SESSIONS * CREDITS / 2,
+            "{writes} writes for {} updates",
+            SESSIONS * CREDITS
+        );
+        let generation = ledger.state.lock().unwrap().generation;
+        assert_eq!(generation, generation_before + SESSIONS * CREDITS);
+        drop(ledger);
+
+        let reopened = DurableLedger::open(Some(directory.clone()), [1; 32], [2; 32]).unwrap();
+        {
+            let state = reopened.state.lock().unwrap();
+            assert_eq!(state.generation, generation);
+            for session_id in 1..=SESSIONS {
+                assert_eq!(state.sessions[&session_id].accepted_shares, CREDITS);
+            }
+        }
+        // Writes after a grouped run keep alternating slots and reload exactly.
+        credit_accepted_share(&reopened, 1, 7).unwrap();
+        credit_accepted_share(&reopened, 2, 7).unwrap();
+        drop(reopened);
+        let reopened = DurableLedger::open(Some(directory), [1; 32], [2; 32]).unwrap();
+        let state = reopened.state.lock().unwrap();
+        assert_eq!(state.generation, generation + 2);
+        assert_eq!(state.sessions[&1].accepted_shares, CREDITS + 1);
+        assert_eq!(state.sessions[&2].accepted_shares, CREDITS + 1);
+    }
+
+    #[test]
+    #[ignore = "profiles a real pool ledger copy; set CMFD_LEDGER_BENCH_DIR"]
+    fn real_ledger_transaction_cost_breakdown() {
+        let Ok(source) = std::env::var("CMFD_LEDGER_BENCH_DIR") else {
+            return;
+        };
+        let root = TestRoot::new("real-ledger-bench");
+        let directory = root.path().join("ledger");
+        fs::create_dir_all(&directory).unwrap();
+        for name in [
+            "pool-ledger-v2.0.json",
+            "pool-ledger-v2.1.json",
+            POOL_LEDGER_GUARD_FILE,
+        ] {
+            fs::copy(Path::new(&source).join(name), directory.join(name)).unwrap();
+        }
+        let network: [u8; 32] =
+            hex::decode("88296bc39c10e8bc1dd4818d4d42412fe5f08210651110377f495da299812f62")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let fingerprint: [u8; 32] =
+            hex::decode("e9d81f15c580031302656609eb24fa8351efe0a34135ad894c793f3dd9044079")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let started = Instant::now();
+        let ledger = DurableLedger::open(Some(directory), network, fingerprint).unwrap();
+        eprintln!("open {:?}", started.elapsed());
+        let payout = {
+            let state = ledger.state.lock().unwrap();
+            let payout = *state.payouts.keys().next().unwrap();
+            eprintln!(
+                "sessions {} payouts {} pplns_shares {} pplns_blocks {} earning_events {} blocks {} payout_txs {}",
+                state.sessions.len(),
+                state.payouts.len(),
+                state.pplns_shares.len(),
+                state.pplns_blocks.len(),
+                state.earning_events.len(),
+                state.blocks.len(),
+                state.payout_transactions.len()
+            );
+            let t = Instant::now();
+            let cloned = state.clone();
+            eprintln!("clone {:?}", t.elapsed());
+            let t = Instant::now();
+            validate_ledger(&cloned).unwrap();
+            eprintln!("validate {:?}", t.elapsed());
+            let t = Instant::now();
+            let bytes = serde_json::to_vec(&ledger_payload(&cloned)).unwrap();
+            eprintln!("serialize {:?} bytes {}", t.elapsed(), bytes.len());
+            payout
+        };
+        let next_id = ledger.next_session_id().unwrap();
+        for i in 0..5_u64 {
+            let t = Instant::now();
+            register_session(&ledger, next_id + i, format!("bench{i}"), payout).unwrap();
+            eprintln!("register_session {:?}", t.elapsed());
+        }
+        for _ in 0..5 {
+            let t = Instant::now();
+            credit_accepted_share(&ledger, next_id, 7).unwrap();
+            eprintln!("credit_accepted_share {:?}", t.elapsed());
+        }
+        for _ in 0..3 {
+            let t = Instant::now();
+            credit_rejected_share(&ledger, next_id, true).unwrap();
+            eprintln!("credit_rejected_share {:?}", t.elapsed());
+        }
+        let t = Instant::now();
+        ledger
+            .transaction(|state| {
+                if let Some(session) = state.sessions.get_mut(&next_id) {
+                    session.connected = false;
+                }
+                Ok(())
+            })
+            .unwrap();
+        eprintln!("disconnect {:?}", t.elapsed());
+        eprintln!("persists {}", ledger.persist_count.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    #[ignore = "profiles a real pool ledger copy under a handshake burst; set CMFD_LEDGER_BENCH_DIR"]
+    fn real_ledger_handshake_burst_is_batched() {
+        let Ok(source) = std::env::var("CMFD_LEDGER_BENCH_DIR") else {
+            return;
+        };
+        let root = TestRoot::new("real-ledger-burst");
+        let directory = root.path().join("ledger");
+        fs::create_dir_all(&directory).unwrap();
+        for name in [
+            "pool-ledger-v2.0.json",
+            "pool-ledger-v2.1.json",
+            POOL_LEDGER_GUARD_FILE,
+        ] {
+            fs::copy(Path::new(&source).join(name), directory.join(name)).unwrap();
+        }
+        let network: [u8; 32] =
+            hex::decode("88296bc39c10e8bc1dd4818d4d42412fe5f08210651110377f495da299812f62")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let fingerprint: [u8; 32] =
+            hex::decode("e9d81f15c580031302656609eb24fa8351efe0a34135ad894c793f3dd9044079")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let ledger = Arc::new(DurableLedger::open(Some(directory), network, fingerprint).unwrap());
+        let payout = *ledger.state.lock().unwrap().payouts.keys().next().unwrap();
+        let next_id = ledger.next_session_id().unwrap();
+        const BURST: u64 = 48;
+        let persists_before = ledger.persist_count.load(Ordering::Relaxed);
+        let started = Instant::now();
+        let workers = (0..BURST)
+            .map(|i| {
+                let ledger = Arc::clone(&ledger);
+                thread::spawn(move || {
+                    let t = Instant::now();
+                    register_session(&ledger, next_id + i, format!("burst{i}"), payout).unwrap();
+                    credit_accepted_share(&ledger, next_id + i, 7).unwrap();
+                    t.elapsed()
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut latencies = workers
+            .into_iter()
+            .map(|w| w.join().unwrap())
+            .collect::<Vec<_>>();
+        latencies.sort();
+        let wall = started.elapsed();
+        let persists = ledger.persist_count.load(Ordering::Relaxed) - persists_before;
+        eprintln!(
+            "burst of {BURST} register+credit: wall {:?}, persists {persists}, median latency {:?}, max latency {:?}",
+            wall,
+            latencies[latencies.len() / 2],
+            latencies[latencies.len() - 1]
+        );
+        let state = ledger.state.lock().unwrap();
+        for i in 0..BURST {
+            assert_eq!(state.sessions[&(next_id + i)].accepted_shares, 1);
+        }
+        assert!(wall < Duration::from_secs(8), "burst took {wall:?}");
+    }
+
+    #[test]
     fn pool_block_ledger_marks_a_reorganized_block_orphaned() {
         let (root, server, node, pin) = server("pool-block-reorg");
         let mut client = client(server.local_addr(), pin, "pool-worker");
@@ -7007,7 +11027,7 @@ mod tests {
 
         let mut fork =
             Node::open_with_profile(root.path().join("fork"), crate::DEVNET_PROFILE).unwrap();
-        let alternate_destination: [u8; 32] = k256::schnorr::SigningKey::from_bytes(&[0x41; 32])
+        let alternate_destination: [u8; 32] = k256::schnorr::SigningKey::from_slice(&[0x41; 32])
             .unwrap()
             .verifying_key()
             .to_bytes()
@@ -7129,7 +11149,7 @@ mod tests {
             calls: 0,
         };
         let decoded: ClientMessage =
-            read_frame_interruptible(&mut fragmented, &AtomicBool::new(false)).unwrap();
+            read_frame_interruptible_inner(&mut fragmented, &AtomicBool::new(false), None).unwrap();
         assert!(matches!(
             decoded,
             ClientMessage::SubmitShare {
@@ -7417,5 +11437,349 @@ mod tests {
         println!(
             "CMFD_POOL_TLS_IDENTITY_OK tls=1.3 correct_pin=accepted wrong_pin=rejected mismatched_key=rejected malformed_der=rejected no_node=true no_gpu=true"
         );
+    }
+
+    #[test]
+    fn bonus_split_is_exact_proportional_with_largest_remainders_and_empty_safe() {
+        // The reserve covers every bonus: each allocation earns its floor.
+        assert_eq!(
+            bonus_split(&[1_000, 2_000, 3_005], 1_000, 10_000),
+            vec![100, 200, 300]
+        );
+        assert_eq!(
+            bonus_split(&[1_000, 2_000, 3_005], 1_000, 600),
+            vec![100, 200, 300]
+        );
+        // One atom short: 99.83, 199.67 and 299.5 floor to 597, and the two
+        // largest remainders (the first, then the second) take one more each.
+        assert_eq!(
+            bonus_split(&[1_000, 2_000, 3_005], 1_000, 599),
+            vec![100, 200, 299]
+        );
+        // Equal remainders are broken in allocation order.
+        assert_eq!(bonus_split(&[10, 10, 10], 10_000, 2), vec![1, 1, 0]);
+        for reserve in [0, 1, 7, 599, 600] {
+            let bonuses = bonus_split(&[1_000, 2_000, 3_005], 1_000, reserve);
+            assert_eq!(bonuses.iter().sum::<u64>(), reserve.min(600), "{reserve}");
+        }
+        // Nothing to pay: an empty reserve, a zero rate or no allocations.
+        assert_eq!(bonus_split(&[1_000, 2_000], 1_000, 0), vec![0, 0]);
+        assert_eq!(bonus_split(&[1_000, 2_000], 0, u64::MAX), vec![0, 0]);
+        assert!(bonus_split(&[], 1_000, u64::MAX).is_empty());
+        // Sub-atom bonuses floor to zero.
+        assert_eq!(bonus_split(&[9, 10], 1_000, u64::MAX), vec![0, 1]);
+        // The arithmetic is u128: a full-rate bonus on the largest allocations.
+        assert_eq!(
+            bonus_split(&[u64::MAX, u64::MAX], 10_000, u64::MAX),
+            vec![u64::MAX / 2 + 1, u64::MAX / 2]
+        );
+    }
+
+    /// Distributes one mature PPLNS block (reward 1000, 3% operator fee) on
+    /// clones of the same ledger under different bonus rates and reserves.
+    #[test]
+    fn mature_block_bonus_distribution_pays_from_the_reserve_or_nothing() {
+        let ledger = DurableLedger::open(None, [0x41; 32], [0x42; 32]).unwrap();
+        let payout = test_payout_signer().payout();
+        register_session(&ledger, 1, "miner".to_owned(), payout).unwrap();
+        let policy = PoolPplnsPolicy {
+            operator_fee_bps: 300,
+            window_shares: 4,
+        };
+        record_accepted_share(&ledger, 1, 1, Some(policy), [0xff; 32]).unwrap();
+        let block_id = [0x5d; 32];
+        reserve_pending_pool_block(
+            &ledger,
+            1,
+            PoolBlockCredit {
+                block_id,
+                parent: [0x62; 32],
+                height: 7,
+                miner_reward_atoms: 1_000,
+                share_target: [0xff; 32],
+                block_target: [0x3f; 32],
+            },
+            1,
+            Some(policy),
+        )
+        .unwrap();
+        finalize_pending_pool_block(
+            &ledger,
+            block_id,
+            PoolBlockState::Canonical,
+            COINBASE_MATURITY - 1,
+            1_000,
+        )
+        .unwrap();
+        let immature = ledger.state.lock().unwrap().clone();
+        assert_eq!(immature.bonus_reserve_atoms, 0);
+        let credited = |ledger: &Ledger| {
+            (
+                ledger.credited_devnet_atoms,
+                ledger.operator_fee_atoms,
+                ledger.sessions[&1].credited_devnet_atoms,
+                ledger
+                    .payouts
+                    .get(&payout)
+                    .map_or(0, |record| record.credited_devnet_atoms),
+            )
+        };
+        let before = credited(&immature);
+        let bytes = |ledger: &Ledger| serde_json::to_vec(&ledger_payload(ledger)).unwrap();
+
+        // No policy, and a policy with an empty reserve: the same bytes.
+        let mut plain = immature.clone();
+        distribute_mature_pplns_block(&mut plain, block_id, 0).unwrap();
+        let mut empty_reserve = immature.clone();
+        distribute_mature_pplns_block(&mut empty_reserve, block_id, 1_000).unwrap();
+        // Only the earning clock may differ between the two calls.
+        empty_reserve.earning_history_started_at_unix_seconds =
+            plain.earning_history_started_at_unix_seconds;
+        for (event, reference) in empty_reserve
+            .earning_events
+            .iter_mut()
+            .zip(&plain.earning_events)
+        {
+            event.credited_at_unix_seconds = reference.credited_at_unix_seconds;
+        }
+        assert_eq!(bytes(&empty_reserve), bytes(&plain));
+        assert!(!String::from_utf8(bytes(&plain)).unwrap().contains("bonus"));
+        let after = credited(&plain);
+        assert_eq!(after.0 - before.0, 970);
+        assert_eq!(after.1 - before.1, 30);
+        assert_eq!(after.2 - before.2, 970);
+        assert_eq!(after.3 - before.3, 970);
+        validate_ledger(&plain).unwrap();
+
+        // A reserve short of the 97-atom bonus pays what is left, and the
+        // operator fee stays at 3% of the reward.
+        let fund = |ledger: &mut Ledger, amount_atoms: u64| {
+            ledger.bonus_funded_atoms = amount_atoms;
+            ledger.bonus_reserve_atoms = amount_atoms;
+            ledger.bonus_funding.insert(
+                [0x71; 32],
+                BonusFundingRecord {
+                    height: 1,
+                    amount_atoms,
+                },
+            );
+        };
+        let mut short = immature.clone();
+        fund(&mut short, 50);
+        distribute_mature_pplns_block(&mut short, block_id, 1_000).unwrap();
+        let after = credited(&short);
+        assert_eq!(after.0 - before.0, 1_020);
+        assert_eq!(after.1 - before.1, 30);
+        assert_eq!(after.2 - before.2, 1_020);
+        assert_eq!(after.3 - before.3, 1_020);
+        assert_eq!(short.bonus_credited_atoms, 50);
+        assert_eq!(short.bonus_reserve_atoms, 0);
+        assert_eq!(short.payouts[&payout].bonus_atoms, 50);
+        let pplns = &short.pplns_blocks[&block_id];
+        assert_eq!((pplns.bonus_rate_bps, pplns.bonus_atoms), (1_000, 50));
+        assert_eq!(short.earning_events.back().unwrap().atoms, 1_020);
+        validate_ledger(&short).unwrap();
+
+        // A reserve that covers it pays the full rate, once.
+        let mut covered = immature.clone();
+        fund(&mut covered, 1_000);
+        distribute_mature_pplns_block(&mut covered, block_id, 1_000).unwrap();
+        distribute_mature_pplns_block(&mut covered, block_id, 1_000).unwrap();
+        assert_eq!(credited(&covered).0 - before.0, 1_067);
+        assert_eq!(covered.bonus_credited_atoms, 97);
+        assert_eq!(covered.bonus_reserve_atoms, 903);
+        assert_eq!(covered.pplns_blocks[&block_id].bonus_atoms, 97);
+        validate_ledger(&covered).unwrap();
+    }
+
+    #[test]
+    fn ledger_bonus_fields_round_trip_and_default_when_absent() {
+        let ledger = DurableLedger::open(None, [0x41; 32], [0x42; 32]).unwrap();
+        let payout = test_payout_signer().payout();
+        register_session(&ledger, 1, "miner".to_owned(), payout).unwrap();
+        credit_accepted_share(&ledger, 1, 60).unwrap();
+        ledger
+            .transaction(|ledger| {
+                ledger.bonus_funded_atoms = 150;
+                ledger.bonus_credited_atoms = 50;
+                ledger.bonus_reserve_atoms = 100;
+                ledger.bonus_funding.insert(
+                    [0x71; 32],
+                    BonusFundingRecord {
+                        height: 10,
+                        amount_atoms: 100,
+                    },
+                );
+                ledger.bonus_funding.insert(
+                    [0x72; 32],
+                    BonusFundingRecord {
+                        height: 12,
+                        amount_atoms: 50,
+                    },
+                );
+                ledger.bonus_scan = Some(BonusScanMark {
+                    height: 12,
+                    block_id: [0x73; 32],
+                });
+                ledger.payouts.get_mut(&payout).unwrap().bonus_atoms = 50;
+                Ok(())
+            })
+            .unwrap();
+        let state = ledger.state.lock().unwrap().clone();
+        let json = serde_json::to_vec(&ledger_payload(&state)).unwrap();
+        let restored =
+            ledger_from_payload(state.generation, serde_json::from_slice(&json).unwrap()).unwrap();
+        assert_eq!(
+            (
+                restored.bonus_funded_atoms,
+                restored.bonus_credited_atoms,
+                restored.bonus_reserve_atoms
+            ),
+            (150, 50, 100)
+        );
+        assert_eq!(restored.bonus_funding, state.bonus_funding);
+        assert_eq!(restored.bonus_scan, state.bonus_scan);
+        assert_eq!(restored.payouts[&payout].bonus_atoms, 50);
+        let snapshot = snapshot_ledger(&ledger).unwrap();
+        assert_eq!(
+            (
+                snapshot.bonus_funded_atoms,
+                snapshot.bonus_credited_atoms,
+                snapshot.bonus_reserve_atoms,
+                snapshot.bonus_scanned_height
+            ),
+            (150, 50, 100, Some(12))
+        );
+        assert_eq!(
+            snapshot.bonus_funding,
+            vec![
+                PoolBonusFundingStats {
+                    txid: hex::encode([0x71; 32]),
+                    height: 10,
+                    amount_atoms: 100,
+                },
+                PoolBonusFundingStats {
+                    txid: hex::encode([0x72; 32]),
+                    height: 12,
+                    amount_atoms: 50,
+                },
+            ]
+        );
+        assert_eq!(snapshot.payouts[0].bonus_atoms, 50);
+
+        // A snapshot written before the bonus reserve existed has none of
+        // its keys and loads with an empty reserve.
+        let mut value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        for key in [
+            "bonus_funded_atoms",
+            "bonus_credited_atoms",
+            "bonus_reserve_atoms",
+            "bonus_funding",
+            "bonus_scan",
+        ] {
+            assert!(
+                value.as_object_mut().unwrap().remove(key).is_some(),
+                "{key}"
+            );
+        }
+        assert!(
+            value["payouts"][0]["record"]
+                .as_object_mut()
+                .unwrap()
+                .remove("bonus_atoms")
+                .is_some()
+        );
+        let legacy = ledger_from_payload(1, serde_json::from_value(value).unwrap()).unwrap();
+        assert_eq!(
+            (
+                legacy.bonus_funded_atoms,
+                legacy.bonus_credited_atoms,
+                legacy.bonus_reserve_atoms
+            ),
+            (0, 0, 0)
+        );
+        assert!(legacy.bonus_funding.is_empty());
+        assert!(legacy.bonus_scan.is_none());
+        assert_eq!(legacy.payouts[&payout].bonus_atoms, 0);
+
+        // A ledger that never had a bonus still writes no bonus key.
+        let plain = DurableLedger::open(None, [0x41; 32], [0x42; 32]).unwrap();
+        register_session(&plain, 1, "miner".to_owned(), payout).unwrap();
+        credit_accepted_share(&plain, 1, 60).unwrap();
+        let plain_json =
+            serde_json::to_string(&ledger_payload(&plain.state.lock().unwrap())).unwrap();
+        assert!(!plain_json.contains("bonus"));
+    }
+
+    #[test]
+    fn ledger_rejects_an_inconsistent_bonus_reserve_and_duplicate_funding() {
+        let ledger = DurableLedger::open(None, [0x41; 32], [0x42; 32]).unwrap();
+        let payout = test_payout_signer().payout();
+        register_session(&ledger, 1, "miner".to_owned(), payout).unwrap();
+        credit_accepted_share(&ledger, 1, 60).unwrap();
+        let funding = BonusFundingRecord {
+            height: 10,
+            amount_atoms: 100,
+        };
+        ledger
+            .transaction(|ledger| {
+                ledger.bonus_funded_atoms = 100;
+                ledger.bonus_reserve_atoms = 100;
+                ledger.bonus_funding.insert([0x71; 32], funding);
+                Ok(())
+            })
+            .unwrap();
+        let base = ledger.state.lock().unwrap().clone();
+        validate_ledger(&base).unwrap();
+        let corrupt =
+            |broken: &Ledger| matches!(validate_ledger(broken), Err(PoolError::LedgerCorrupt(_)));
+
+        let mut reserve = base.clone();
+        reserve.bonus_reserve_atoms = 99;
+        assert!(corrupt(&reserve));
+        let mut credited = base.clone();
+        credited.bonus_credited_atoms = 1;
+        assert!(corrupt(&credited));
+        let mut unfunded = base.clone();
+        unfunded.bonus_funding.insert(
+            [0x72; 32],
+            BonusFundingRecord {
+                height: 11,
+                amount_atoms: 1,
+            },
+        );
+        assert!(corrupt(&unfunded));
+        let mut zero = base.clone();
+        zero.bonus_funding
+            .get_mut(&[0x71; 32])
+            .unwrap()
+            .amount_atoms = 0;
+        zero.bonus_funded_atoms = 0;
+        zero.bonus_reserve_atoms = 0;
+        assert!(corrupt(&zero));
+        let mut payout_bonus = base.clone();
+        payout_bonus.payouts.get_mut(&payout).unwrap().bonus_atoms = 1;
+        assert!(corrupt(&payout_bonus));
+
+        let mut duplicate = ledger_payload(&base);
+        duplicate.bonus_funding.push(StoredBonusFundingRecordV1 {
+            txid: [0x71; 32],
+            record: funding,
+        });
+        assert!(matches!(
+            ledger_from_payload(base.generation, duplicate),
+            Err(PoolError::LedgerCorrupt(message)) if message.contains("duplicate stored bonus funding")
+        ));
+
+        let mut full = base.clone();
+        for index in 0..POOL_MAX_BONUS_FUNDING_RECORDS as u64 {
+            let mut txid = [0x74; 32];
+            txid[..8].copy_from_slice(&index.to_le_bytes());
+            full.bonus_funding.insert(txid, funding);
+        }
+        assert!(matches!(
+            validate_ledger(&full),
+            Err(PoolError::LedgerCapacity)
+        ));
     }
 }

@@ -1,12 +1,16 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -68,6 +72,22 @@ using LocalityTensorCoreGemm = cutlass::gemm::device::Gemm<
     cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<8>, 3>;
 
 bool use_ada_gemm = false;
+
+// --- fork: extra Sm80 tile variants for Ampere/Ada tuning (select with CMFD_GEMM) ---
+template <int M, int N, int K, int WM, int WN, int WK, int Stages, int Swz>
+using Sm80Gemm = cutlass::gemm::device::Gemm<
+    int8_t, cutlass::layout::RowMajor, int8_t, cutlass::layout::ColumnMajor,
+    int32_t, cutlass::layout::RowMajor, int32_t, cutlass::arch::OpClassTensorOp,
+    cutlass::arch::Sm80, cutlass::gemm::GemmShape<M, N, K>,
+    cutlass::gemm::GemmShape<WM, WN, WK>, cutlass::gemm::GemmShape<16, 8, 32>,
+    cutlass::epilogue::thread::LinearCombinationClamp<int32_t, 4, int32_t, int32_t>,
+    cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<Swz>, Stages>;
+using ForkGemm128x128s4 = Sm80Gemm<128, 128, 64, 64, 64, 64, 4, 8>;
+using ForkGemm256x128s3 = Sm80Gemm<256, 128, 64, 64, 64, 64, 3, 8>;
+using ForkGemm128x256s4 = Sm80Gemm<128, 256, 64, 64, 64, 64, 4, 8>;
+using ForkGemm128x128k128 = Sm80Gemm<128, 128, 128, 64, 64, 128, 3, 8>;
+using ForkGemm64x256s4 = Sm80Gemm<64, 256, 64, 64, 64, 64, 4, 8>;
+int fork_gemm_variant = 0;  // 0 = upstream selection
 bool use_dp4a_gemm = false;
 
 void cuda_check(cudaError_t result, const char* operation) {
@@ -129,14 +149,17 @@ __host__ __device__ uint32_t coordinate_mask(const uint32_t* coefficients,
     return static_cast<uint32_t>(mask % KOALA_BEAR_MODULUS);
 }
 
+// fused branch: limb j of cell (row, col) lives at offset (4*row + j)*width + col,
+// so that GEMM row m = 4*row + j holds limb j (limb-interleaved A layout).
 __device__ void write_centered_limbs(uint32_t value, int8_t* limbs,
-                                     size_t limb_stride, size_t index) {
-    limbs[index] = static_cast<int8_t>(static_cast<int32_t>(value & 0xffU) - 128);
-    limbs[limb_stride + index] =
+                                     size_t width, size_t row, size_t col) {
+    const size_t base = 4 * row * width + col;
+    limbs[base] = static_cast<int8_t>(static_cast<int32_t>(value & 0xffU) - 128);
+    limbs[width + base] =
         static_cast<int8_t>(static_cast<int32_t>((value >> 8) & 0xffU) - 128);
-    limbs[2 * limb_stride + index] =
+    limbs[2 * width + base] =
         static_cast<int8_t>(static_cast<int32_t>((value >> 16) & 0xffU) - 128);
-    limbs[3 * limb_stride + index] =
+    limbs[3 * width + base] =
         static_cast<int8_t>(static_cast<int32_t>((value >> 24) & 0xffU) - 128);
 }
 
@@ -214,7 +237,7 @@ __global__ void initialize_activation(const int8_t* base_input, int8_t* limbs,
     if (value >= KOALA_BEAR_MODULUS) value -= KOALA_BEAR_MODULUS;
     value = cube_field(value);
     activation_trace[index] = value;
-    write_centered_limbs(value, limbs, count, index);
+    write_centered_limbs(value, limbs, width, row, column);
 }
 
 __global__ void reduce_layer(const int32_t* limb_accumulators, int8_t* limbs,
@@ -226,17 +249,18 @@ __global__ void reduce_layer(const int32_t* limb_accumulators, int8_t* limbs,
     const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t count = size_t(rows) * width;
     if (index >= count) return;
+    const uint32_t row = static_cast<uint32_t>(index / width);
+    const uint32_t column = static_cast<uint32_t>(index % width);
+    const size_t acc_base = 4 * size_t(row) * width + column;
     const int64_t dot =
-        int64_t(limb_accumulators[index]) +
-        256LL * int64_t(limb_accumulators[count + index]) +
-        65'536LL * int64_t(limb_accumulators[2 * count + index]) +
-        16'777'216LL * int64_t(limb_accumulators[3 * count + index]) +
+        int64_t(limb_accumulators[acc_base]) +
+        256LL * int64_t(limb_accumulators[width + acc_base]) +
+        65'536LL * int64_t(limb_accumulators[2 * width + acc_base]) +
+        16'777'216LL * int64_t(limb_accumulators[3 * width + acc_base]) +
         CENTER_OFFSET *
             (weight_row_sums == nullptr ? -int64_t(width / 2)
                                         : int64_t(weight_row_sums[index % width]));
     const uint32_t accumulator = canonicalize_signed(dot);
-    const uint32_t row = static_cast<uint32_t>(index / width);
-    const uint32_t column = static_cast<uint32_t>(index % width);
     const uint32_t row_bits = __ffs(static_cast<int>(rows)) - 1;
     const uint32_t column_bits = __ffs(static_cast<int>(width)) - 1;
     const uint32_t mask =
@@ -246,7 +270,7 @@ __global__ void reduce_layer(const int32_t* limb_accumulators, int8_t* limbs,
     preactivation_trace[index] = value;
     value = cube_field(value);
     activation_trace[index] = value;
-    write_centered_limbs(value, limbs, count, index);
+    write_centered_limbs(value, limbs, width, row, column);
 }
 
 __global__ void initialize_activation_batch(
@@ -271,8 +295,8 @@ __global__ void initialize_activation_batch(
     uint32_t value = base + mask;
     if (value >= KOALA_BEAR_MODULUS) value -= KOALA_BEAR_MODULUS;
     value = cube_field(value);
-    activations[index] = value;
-    write_centered_limbs(value, limbs + lane * 4 * cells, cells, within_lane);
+    if (activations != nullptr) activations[index] = value;  // fork: only the last layer is stored
+    write_centered_limbs(value, limbs + lane * 4 * cells, width, row, column);
 }
 
 __global__ void reduce_layer_batch(
@@ -287,17 +311,17 @@ __global__ void reduce_layer_batch(
     const size_t lane = index / cells;
     const size_t within_lane = index - lane * cells;
     const size_t lane_limb_offset = lane * 4 * cells;
-    const int64_t dot =
-        int64_t(limb_accumulators[lane_limb_offset + within_lane]) +
-        256LL * int64_t(limb_accumulators[lane_limb_offset + cells + within_lane]) +
-        65'536LL *
-            int64_t(limb_accumulators[lane_limb_offset + 2 * cells + within_lane]) +
-        16'777'216LL *
-            int64_t(limb_accumulators[lane_limb_offset + 3 * cells + within_lane]) +
-        CENTER_OFFSET * int64_t(weight_row_sums[within_lane % width]);
-    const uint32_t accumulator = canonicalize_signed(dot);
     const uint32_t row = static_cast<uint32_t>(within_lane / width);
     const uint32_t column = static_cast<uint32_t>(within_lane % width);
+    const size_t acc_base = lane_limb_offset + 4 * size_t(row) * width + column;
+    const int64_t dot =
+        int64_t(limb_accumulators[acc_base]) +
+        256LL * int64_t(limb_accumulators[width + acc_base]) +
+        65'536LL *
+            int64_t(limb_accumulators[2 * width + acc_base]) +
+        16'777'216LL * int64_t(limb_accumulators[3 * width + acc_base]) +
+        CENTER_OFFSET * int64_t(weight_row_sums[within_lane % width]);
+    const uint32_t accumulator = canonicalize_signed(dot);
     const uint32_t row_bits = __ffs(static_cast<int>(rows)) - 1;
     const uint32_t column_bits = __ffs(static_cast<int>(width)) - 1;
     const uint32_t* lane_coefficients =
@@ -308,10 +332,10 @@ __global__ void reduce_layer_batch(
         coordinate_mask(lane_coefficients, row, column, row_bits, column_bits);
     uint32_t value = accumulator + mask;
     if (value >= KOALA_BEAR_MODULUS) value -= KOALA_BEAR_MODULUS;
-    preactivations[index] = value;
+    if (preactivations != nullptr) preactivations[index] = value;  // fork: unused in search
     value = cube_field(value);
-    activations[index] = value;
-    write_centered_limbs(value, limbs + lane * 4 * cells, cells, within_lane);
+    if (activations != nullptr) activations[index] = value;  // fork: only the last layer is stored
+    write_centered_limbs(value, limbs + lane_limb_offset, width, row, column);
 }
 
 // Volta has signed INT8 DP4A but not the SM75 INT8 Tensor Core instruction.
@@ -405,6 +429,16 @@ void launch_stacked_limb_gemm(const int8_t* limbs, const int8_t* weights,
                               int32_t* limb_accumulators, uint32_t rows,
                               uint32_t width) {
     // Preserve the low-latency SM120 tile below the miner's 32-forward batch.
+    switch (fork_gemm_variant) {
+        case 1: launch_gemm<TensorCoreGemm>(limbs, weights, limb_accumulators, 4 * rows, width); return;
+        case 2: launch_gemm<LocalityTensorCoreGemm>(limbs, weights, limb_accumulators, 4 * rows, width); return;
+        case 3: launch_gemm<ForkGemm128x128s4>(limbs, weights, limb_accumulators, 4 * rows, width); return;
+        case 4: launch_gemm<ForkGemm256x128s3>(limbs, weights, limb_accumulators, 4 * rows, width); return;
+        case 5: launch_gemm<ForkGemm128x256s4>(limbs, weights, limb_accumulators, 4 * rows, width); return;
+        case 6: launch_gemm<ForkGemm128x128k128>(limbs, weights, limb_accumulators, 4 * rows, width); return;
+        case 7: launch_gemm<ForkGemm64x256s4>(limbs, weights, limb_accumulators, 4 * rows, width); return;
+        default: break;
+    }
     if (use_dp4a_gemm) {
         launch_dp4a_gemm(limbs, weights, limb_accumulators, 4 * rows, width);
     } else if (use_blackwell_gemm && rows < 32 * PRODUCTION_ROWS) {
@@ -418,6 +452,16 @@ void launch_stacked_limb_gemm(const int8_t* limbs, const int8_t* weights,
             limbs, weights, limb_accumulators, 4 * rows, width);
     }
 }
+
+#include "fused_limb_layer.cuh"
+#include "wide_limb_layer.cuh"
+
+// fork: -1 = classic CUTLASS GEMM + reduce kernel, otherwise fused configuration id.
+int fused_config = -1;
+// Lanes the fused path carries through all layers together. A group this small
+// keeps its limbs in the GPU's L2 cache, so each layer reads only its weights
+// from memory. 0 = the whole batch at once.
+uint32_t fused_sub_batch = 0;
 
 std::vector<uint32_t> make_coefficients(uint32_t layers) {
     std::vector<uint32_t> coefficients(size_t(layers + 1) * MASK_COEFFICIENTS);
@@ -494,6 +538,137 @@ __global__ void canonical_to_montgomery(uint32_t* values, size_t count) {
             KOALA_BEAR_MODULUS);
     }
 }
+
+
+// ===================== fork: BLAKE3 final-activation digest on GPU =====================
+// digest = BLAKE3 derive_key("CommonFoundry/ForgeMatrix/V4/FinalActivation/v1",
+//            challenge(32) || u64_le(cells) || canonical_u32_le(final_activation))
+// Identical to cmfd-node final_activation_digest_from_bytes; only 32 bytes leave the GPU.
+namespace fork_b3 {
+constexpr uint32_t CHUNK_START = 1, CHUNK_END = 2, PARENT = 4, ROOT = 8,
+                   DERIVE_KEY_CONTEXT = 32, DERIVE_KEY_MATERIAL = 64;
+__host__ __device__ constexpr uint32_t iv(int i) {
+    return i == 0 ? 0x6A09E667U : i == 1 ? 0xBB67AE85U : i == 2 ? 0x3C6EF372U :
+           i == 3 ? 0xA54FF53AU : i == 4 ? 0x510E527FU : i == 5 ? 0x9B05688CU :
+           i == 6 ? 0x1F83D9ABU : 0x5BE0CD19U;
+}
+__host__ __device__ inline uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+__host__ __device__ inline void g(uint32_t* v, int a, int b, int c, int d, uint32_t x, uint32_t y) {
+    v[a] = v[a] + v[b] + x; v[d] = rotr(v[d] ^ v[a], 16);
+    v[c] = v[c] + v[d];     v[b] = rotr(v[b] ^ v[c], 12);
+    v[a] = v[a] + v[b] + y; v[d] = rotr(v[d] ^ v[a], 8);
+    v[c] = v[c] + v[d];     v[b] = rotr(v[b] ^ v[c], 7);
+}
+// out[16] = full compression output (first 8 words = chaining value)
+__host__ __device__ inline void compress(const uint32_t cv[8], const uint32_t m_in[16],
+                                         uint64_t counter, uint32_t block_len,
+                                         uint32_t flags, uint32_t out[16]) {
+    const int perm[16] = {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8};
+    uint32_t m[16], t[16], v[16];
+    for (int i = 0; i < 16; ++i) m[i] = m_in[i];
+    for (int i = 0; i < 8; ++i) v[i] = cv[i];
+    v[8] = iv(0); v[9] = iv(1); v[10] = iv(2); v[11] = iv(3);
+    v[12] = uint32_t(counter); v[13] = uint32_t(counter >> 32); v[14] = block_len; v[15] = flags;
+    for (int r = 0; r < 7; ++r) {
+        g(v, 0, 4, 8, 12, m[0], m[1]);   g(v, 1, 5, 9, 13, m[2], m[3]);
+        g(v, 2, 6, 10, 14, m[4], m[5]);  g(v, 3, 7, 11, 15, m[6], m[7]);
+        g(v, 0, 5, 10, 15, m[8], m[9]);  g(v, 1, 6, 11, 12, m[10], m[11]);
+        g(v, 2, 7, 8, 13, m[12], m[13]); g(v, 3, 4, 9, 14, m[14], m[15]);
+        if (r < 6) { for (int i = 0; i < 16; ++i) t[i] = m[perm[i]]; for (int i = 0; i < 16; ++i) m[i] = t[i]; }
+    }
+    for (int i = 0; i < 8; ++i) { out[i] = v[i] ^ v[i + 8]; out[i + 8] = v[i + 8] ^ cv[i]; }
+}
+// Host: context key for derive_key mode (context string < 64 bytes -> single block).
+inline void context_key(const char* context, uint32_t key[8]) {
+    uint8_t block[64] = {0};
+    const size_t len = std::strlen(context);
+    if (len > 64) throw std::runtime_error("BLAKE3 context too long");
+    std::memcpy(block, context, len);
+    uint32_t m[16], cv[8], out[16];
+    for (int i = 0; i < 16; ++i)
+        m[i] = uint32_t(block[4 * i]) | uint32_t(block[4 * i + 1]) << 8 |
+               uint32_t(block[4 * i + 2]) << 16 | uint32_t(block[4 * i + 3]) << 24;
+    for (int i = 0; i < 8; ++i) cv[i] = iv(i);
+    compress(cv, m, 0, uint32_t(len), CHUNK_START | CHUNK_END | ROOT | DERIVE_KEY_CONTEXT, out);
+    for (int i = 0; i < 8; ++i) key[i] = out[i];
+}
+struct Key { uint32_t w[8]; };
+
+// message word m of one lane: 8 challenge words, u64 length (2 words), then activation words
+__device__ inline uint32_t message_word(const uint32_t* challenge, const uint32_t* act,
+                                        uint32_t cells, uint32_t m) {
+    if (m < 8) return challenge[m];
+    if (m == 8) return cells;
+    if (m == 9) return 0;
+    return act[m - 10];
+}
+
+__global__ void chunk_cvs(const uint32_t* activations, const uint32_t* challenges,
+                          uint32_t cells, uint32_t chunks, Key key, uint32_t* cvs,
+                          unsigned int* noncanonical) {
+    const uint32_t chunk = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t lane = blockIdx.y;
+    if (chunk >= chunks) return;
+    const uint32_t* act = activations + size_t(lane) * cells;
+    const uint32_t* ch = challenges + size_t(lane) * 8;
+    const uint32_t total_words = 10 + cells;           // message length in words
+    const uint32_t first = chunk * 256;                // first word of the chunk
+    const uint32_t words = min(256U, total_words - first);
+    const uint32_t blocks = (words + 15) / 16;
+    uint32_t cv[8], out[16], m[16];
+    for (int i = 0; i < 8; ++i) cv[i] = key.w[i];
+    unsigned int bad = 0;
+    for (uint32_t b = 0; b < blocks; ++b) {
+        const uint32_t base = first + b * 16;
+        const uint32_t in_block = min(16U, total_words - base);
+        for (uint32_t i = 0; i < 16; ++i) {
+            uint32_t value = 0;
+            if (i < in_block) {
+                value = message_word(ch, act, cells, base + i);
+                if (base + i >= 10 && value >= KOALA_BEAR_MODULUS) bad = 1;
+            }
+            m[i] = value;
+        }
+        uint32_t flags = DERIVE_KEY_MATERIAL;
+        if (b == 0) flags |= CHUNK_START;
+        if (b + 1 == blocks) flags |= CHUNK_END;
+        compress(cv, m, chunk, in_block * 4, flags, out);
+        for (int i = 0; i < 8; ++i) cv[i] = out[i];
+    }
+    uint32_t* dst = cvs + (size_t(lane) * chunks + chunk) * 8;
+    for (int i = 0; i < 8; ++i) dst[i] = cv[i];
+    if (bad) atomicOr(noncanonical, 1U);
+}
+
+// One block per lane. Requires chunks == 2^k + 1 (left perfect subtree of 2^k chunks + 1 chunk),
+// which holds for the production size (2049 chunks), and blockDim >= 2^(k-1).
+__global__ void tree_root(uint32_t* cvs, uint32_t chunks, Key key, uint32_t* digests) {
+    const uint32_t lane = blockIdx.x;
+    uint32_t* cv = cvs + size_t(lane) * chunks * 8;
+    uint32_t count = chunks - 1;
+    while (count > 1) {
+        const uint32_t pairs = count / 2;
+        uint32_t result[8];
+        const bool active = threadIdx.x < pairs;
+        if (active) {
+            uint32_t m[16], out[16];
+            for (int i = 0; i < 8; ++i) { m[i] = cv[(2 * threadIdx.x) * 8 + i]; m[8 + i] = cv[(2 * threadIdx.x + 1) * 8 + i]; }
+            compress(key.w, m, 0, 64, PARENT | DERIVE_KEY_MATERIAL, out);
+            for (int i = 0; i < 8; ++i) result[i] = out[i];
+        }
+        __syncthreads();
+        if (active) for (int i = 0; i < 8; ++i) cv[threadIdx.x * 8 + i] = result[i];
+        __syncthreads();
+        count = pairs;
+    }
+    if (threadIdx.x == 0) {
+        uint32_t m[16], out[16];
+        for (int i = 0; i < 8; ++i) { m[i] = cv[i]; m[8 + i] = cv[(chunks - 1) * 8 + i]; }
+        compress(key.w, m, 0, 64, PARENT | ROOT | DERIVE_KEY_MATERIAL, out);
+        for (int i = 0; i < 8; ++i) digests[lane * 8 + i] = out[i];
+    }
+}
+}  // namespace fork_b3
 
 void write_final_activation(const char* prefix, const uint32_t* final_activation,
                             size_t cells) {
@@ -855,8 +1030,8 @@ void run_production_replay(ProductionModel& model, const char* coefficient_path,
     cuda_check(cudaMemGetInfo(&free_after, &total_bytes), "read allocated device memory");
     cudaEvent_t start{};
     cudaEvent_t stop{};
-    cuda_check(cudaEventCreate(&start), "create start event");
-    cuda_check(cudaEventCreate(&stop), "create stop event");
+    cuda_check(cudaEventCreateWithFlags(&start, cudaEventBlockingSync), "create start event");
+    cuda_check(cudaEventCreateWithFlags(&stop, cudaEventBlockingSync), "create stop event");
     cuda_check(cudaEventRecord(start), "record replay start");
     const uint32_t blocks = static_cast<uint32_t>((cells + THREADS - 1) / THREADS);
     initialize_activation<<<blocks, THREADS>>>(model.base(), limbs, activation_trace,
@@ -962,7 +1137,8 @@ void run_production_replay(ProductionModel& model, const char* coefficient_path,
 
 void run_production_search_batch(ProductionModel& model, uint32_t batch_size,
                                  const char* coefficient_path,
-                                 const char* output_prefix) {
+                                 const char* output_prefix,
+                                 const char* challenge_path = nullptr) {
     if (output_prefix == nullptr || coefficient_path == nullptr || batch_size == 0 ||
         batch_size > 64) {
         throw std::runtime_error("invalid ProductionV4 search batch");
@@ -974,21 +1150,42 @@ void run_production_search_batch(ProductionModel& model, uint32_t batch_size,
     const auto coefficients =
         load_coefficient_batch(coefficient_path, PRODUCTION_LAYERS, batch_size);
 
-    int8_t* limbs = nullptr;
-    int32_t* limb_accumulators = nullptr;
-    uint32_t* preactivations = nullptr;
-    uint32_t* activations = nullptr;
-    uint32_t* device_coefficients = nullptr;
-    cuda_check(cudaMalloc(&limbs, 4 * batch_cells),
-               "allocate production search-batch activation limbs");
-    cuda_check(cudaMalloc(&limb_accumulators, 4 * batch_cells * sizeof(int32_t)),
-               "allocate production search-batch limb accumulators");
-    cuda_check(cudaMalloc(&preactivations, batch_cells * sizeof(uint32_t)),
-               "allocate production search-batch preactivations");
-    cuda_check(cudaMalloc(&activations, batch_cells * sizeof(uint32_t)),
-               "allocate production search-batch activations");
-    cuda_check(cudaMalloc(&device_coefficients, coefficients.size() * sizeof(uint32_t)),
-               "allocate production search-batch coefficients");
+    // fork: buffers persist across batches (allocated for the largest batch seen),
+    // instead of ~200-900 MB cudaMalloc/cudaFree per batch.
+    static uint32_t capacity = 0;
+    static int8_t* limbs = nullptr;
+    static int8_t* limbs_next = nullptr;  // fused: double-buffered limbs
+    static int32_t* limb_accumulators = nullptr;
+    static uint32_t* activations = nullptr;
+    static uint32_t* device_coefficients = nullptr;
+    // The two paths need different buffers, so a path change (the fused
+    // self-check falling back to the classic path) reallocates them.
+    static bool allocated_for_fused = false;
+    const bool wants_fused = fused_config >= 0;
+    if (batch_size > capacity || wants_fused != allocated_for_fused) {
+        cudaFree(limbs); cudaFree(limbs_next); cudaFree(limb_accumulators);
+        cudaFree(activations); cudaFree(device_coefficients);
+        limbs_next = nullptr; limb_accumulators = nullptr;
+        const uint32_t allocation = std::max(batch_size, capacity);
+        allocated_for_fused = wants_fused;
+        const size_t max_cells = size_t(allocation) * cells;
+        cuda_check(cudaMalloc(&limbs, 4 * max_cells),
+                   "allocate production search-batch activation limbs");
+        if (fused_config >= 0) {
+            // the fused kernel keeps accumulators in registers: 4x less memory
+            cuda_check(cudaMalloc(&limbs_next, 4 * max_cells),
+                       "allocate production search-batch next-layer limbs");
+        } else {
+            cuda_check(cudaMalloc(&limb_accumulators, 4 * max_cells * sizeof(int32_t)),
+                       "allocate production search-batch limb accumulators");
+        }
+        cuda_check(cudaMalloc(&activations, max_cells * sizeof(uint32_t)),
+                   "allocate production search-batch activations");
+        cuda_check(cudaMalloc(&device_coefficients,
+                              size_t(allocation) * (PRODUCTION_LAYERS + 1) * MASK_COEFFICIENTS * sizeof(uint32_t)),
+                   "allocate production search-batch coefficients");
+        capacity = allocation;
+    }
     cuda_check(cudaMemcpy(device_coefficients, coefficients.data(),
                           coefficients.size() * sizeof(uint32_t), cudaMemcpyHostToDevice),
                "copy production search-batch coefficients");
@@ -999,20 +1196,65 @@ void run_production_search_batch(ProductionModel& model, uint32_t batch_size,
                "read search-batch allocated device memory");
     cudaEvent_t start{};
     cudaEvent_t stop{};
-    cuda_check(cudaEventCreate(&start), "create search-batch start event");
-    cuda_check(cudaEventCreate(&stop), "create search-batch stop event");
+    cuda_check(cudaEventCreateWithFlags(&start, cudaEventBlockingSync),
+               "create search-batch start event");
+    cuda_check(cudaEventCreateWithFlags(&stop, cudaEventBlockingSync),
+               "create search-batch stop event");
     cuda_check(cudaEventRecord(start), "record search-batch start");
     const uint32_t blocks =
         static_cast<uint32_t>((batch_cells + THREADS - 1) / THREADS);
-    initialize_activation_batch<<<blocks, THREADS>>>(
-        model.base(), limbs, activations, device_coefficients, PRODUCTION_ROWS,
-        PRODUCTION_WIDTH, batch_size);
-    for (uint32_t layer = 0; layer < PRODUCTION_LAYERS; ++layer) {
+    if (fused_config < 0) {
+        initialize_activation_batch<<<blocks, THREADS>>>(
+            model.base(), limbs, nullptr, device_coefficients, PRODUCTION_ROWS,
+            PRODUCTION_WIDTH, batch_size);
+    }
+    const uint32_t group_lanes =
+        fused_sub_batch == 0 ? batch_size : std::min(fused_sub_batch, batch_size);
+    for (uint32_t first = 0; first < batch_size && fused_config >= 0; first += group_lanes) {
+        // Lanes [first, first + lanes) run every layer before the next group
+        // starts; every group reuses the first lanes' limb buffers.
+        const uint32_t lanes = std::min(group_lanes, batch_size - first);
+        const uint32_t* group_coefficients =
+            device_coefficients + size_t(first) * (PRODUCTION_LAYERS + 1) * MASK_COEFFICIENTS;
+        initialize_activation_batch<<<
+            static_cast<uint32_t>((size_t(lanes) * cells + THREADS - 1) / THREADS), THREADS>>>(
+            model.base(), limbs, nullptr, group_coefficients, PRODUCTION_ROWS,
+            PRODUCTION_WIDTH, lanes);
+        bool all_layers_done = false;
+        if (fused_config == wide::CHAIN_CONFIG) {
+            fused::LayerArgs args;
+            args.limbs_in = limbs;
+            args.limbs_out = limbs_next;
+            args.weights = model.weights();
+            args.activations_out = activations + size_t(first) * cells;
+            args.row_sums = model.row_sums();
+            args.coefficients = group_coefficients;
+            args.layer = 0;
+            args.m_rows = lanes * PRODUCTION_ROWS * 4;
+            all_layers_done = wide::launch_all_layers(args);
+        }
+        for (uint32_t layer = 0; layer < PRODUCTION_LAYERS && !all_layers_done; ++layer) {
+            fused::LayerArgs args;
+            args.limbs_in = (layer & 1) ? limbs_next : limbs;
+            args.limbs_out = (layer & 1) ? limbs : limbs_next;
+            args.weights = model.weights() + size_t(layer) * layer_cells;
+            args.activations_out =
+                layer + 1 == PRODUCTION_LAYERS ? activations + size_t(first) * cells : nullptr;
+            args.row_sums = model.row_sums() + size_t(layer) * PRODUCTION_WIDTH;
+            args.coefficients = group_coefficients;
+            args.layer = layer;
+            args.m_rows = lanes * PRODUCTION_ROWS * 4;
+            if (wide::config_exists(fused_config)) wide::launch_layer(args);
+            else fused::launch_fused_layer(fused_config, args);
+        }
+    }
+    for (uint32_t layer = 0; layer < PRODUCTION_LAYERS && fused_config < 0; ++layer) {
         launch_stacked_limb_gemm(
             limbs, model.weights() + size_t(layer) * layer_cells,
             limb_accumulators, batch_size * PRODUCTION_ROWS, PRODUCTION_WIDTH);
         reduce_layer_batch<<<blocks, THREADS>>>(
-            limb_accumulators, limbs, preactivations, activations,
+            limb_accumulators, limbs, nullptr,
+            layer + 1 == PRODUCTION_LAYERS ? activations : nullptr,
             device_coefficients,
             model.row_sums() + size_t(layer) * PRODUCTION_WIDTH, layer,
             PRODUCTION_ROWS, PRODUCTION_WIDTH, batch_size);
@@ -1023,7 +1265,62 @@ void run_production_search_batch(ProductionModel& model, uint32_t batch_size,
     cuda_check(cudaEventElapsedTime(&elapsed_ms, start, stop),
                "measure production search batch");
 
-    write_final_activation(output_prefix, activations, batch_cells);
+    if (challenge_path != nullptr) {
+        // fork: hash every lane on the GPU and return 32 bytes per lane.
+        std::ifstream challenge_input(challenge_path, std::ios::binary | std::ios::ate);
+        if (!challenge_input) throw std::runtime_error("open search-batch challenges");
+        if (static_cast<uint64_t>(challenge_input.tellg()) != uint64_t(batch_size) * 32)
+            throw std::runtime_error("search-batch challenges have the wrong byte length");
+        challenge_input.seekg(0, std::ios::beg);
+        std::vector<uint8_t> challenge_bytes(size_t(batch_size) * 32);
+        challenge_input.read(reinterpret_cast<char*>(challenge_bytes.data()), challenge_bytes.size());
+        if (!challenge_input) throw std::runtime_error("read search-batch challenges");
+        std::vector<uint32_t> challenge_words(size_t(batch_size) * 8);
+        for (size_t i = 0; i < challenge_words.size(); ++i)
+            challenge_words[i] = uint32_t(challenge_bytes[4 * i]) | uint32_t(challenge_bytes[4 * i + 1]) << 8 |
+                                 uint32_t(challenge_bytes[4 * i + 2]) << 16 | uint32_t(challenge_bytes[4 * i + 3]) << 24;
+        static fork_b3::Key key = [] {
+            fork_b3::Key k{};
+            fork_b3::context_key("CommonFoundry/ForgeMatrix/V4/FinalActivation/v1", k.w);
+            return k;
+        }();
+        const uint32_t lane_cells = static_cast<uint32_t>(cells);
+        const uint32_t chunks = (uint32_t((10 + uint64_t(lane_cells)) * 4) + 1023) / 1024;
+        if (chunks != 2049) throw std::runtime_error("unexpected BLAKE3 chunk count");
+        uint32_t* device_challenges = nullptr;
+        uint32_t* device_cvs = nullptr;
+        uint32_t* device_digests = nullptr;
+        unsigned int* device_flag = nullptr;
+        cuda_check(cudaMalloc(&device_challenges, challenge_words.size() * 4), "allocate digest challenges");
+        cuda_check(cudaMalloc(&device_cvs, size_t(batch_size) * chunks * 32), "allocate digest chaining values");
+        cuda_check(cudaMalloc(&device_digests, size_t(batch_size) * 32), "allocate digests");
+        cuda_check(cudaMalloc(&device_flag, sizeof(unsigned int)), "allocate digest flag");
+        cuda_check(cudaMemset(device_flag, 0, sizeof(unsigned int)), "clear digest flag");
+        cuda_check(cudaMemcpy(device_challenges, challenge_words.data(), challenge_words.size() * 4,
+                              cudaMemcpyHostToDevice), "copy digest challenges");
+        fork_b3::chunk_cvs<<<dim3((chunks + 127) / 128, batch_size), 128>>>(
+            activations, device_challenges, lane_cells, chunks, key, device_cvs, device_flag);
+        fork_b3::tree_root<<<batch_size, 1024>>>(device_cvs, chunks, key, device_digests);
+        cuda_check(cudaGetLastError(), "launch BLAKE3 digest kernels");
+        std::vector<uint32_t> digest_words(size_t(batch_size) * 8);
+        unsigned int flag = 0;
+        cuda_check(cudaMemcpy(digest_words.data(), device_digests, digest_words.size() * 4,
+                              cudaMemcpyDeviceToHost), "copy digests");
+        cuda_check(cudaMemcpy(&flag, device_flag, sizeof(flag), cudaMemcpyDeviceToHost), "copy digest flag");
+        cudaFree(device_flag); cudaFree(device_digests); cudaFree(device_cvs); cudaFree(device_challenges);
+        if (flag != 0) throw std::runtime_error("final activation contains a noncanonical field value");
+        std::vector<uint8_t> digest_bytes(digest_words.size() * 4);
+        for (size_t i = 0; i < digest_words.size(); ++i)
+            for (int b = 0; b < 4; ++b) digest_bytes[4 * i + b] = uint8_t(digest_words[i] >> (8 * b));
+        const std::string digest_path = std::string(output_prefix) + "-final-digest.bin";
+        std::ofstream digest_output(digest_path, std::ios::binary | std::ios::trunc);
+        if (!digest_output) throw std::runtime_error("create final digest file");
+        digest_output.write(reinterpret_cast<const char*>(digest_bytes.data()), digest_bytes.size());
+        digest_output.close();
+        std::printf("final_digest_path=%s bytes=%zu\n", digest_path.c_str(), digest_bytes.size());
+    } else {
+        write_final_activation(output_prefix, activations, batch_cells);
+    }
     std::printf("device_allocation_gib=%.6f\n",
                 double(model.baseline_free() - free_after) /
                     double(size_t{1} << 30));
@@ -1033,11 +1330,6 @@ void run_production_search_batch(ProductionModel& model, uint32_t batch_size,
 
     cudaEventDestroy(stop);
     cudaEventDestroy(start);
-    cudaFree(device_coefficients);
-    cudaFree(activations);
-    cudaFree(preactivations);
-    cudaFree(limb_accumulators);
-    cudaFree(limbs);
 }
 
 void run_production_benchmark(const char* model_path, const char* coefficient_path,
@@ -1058,9 +1350,86 @@ std::vector<std::string> split_command(const std::string& line) {
     return fields;
 }
 
+std::vector<char> read_whole_file(const std::string& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("open fused self-check output");
+    return std::vector<char>(std::istreambuf_iterator<char>(input), {});
+}
+
+// The fused kernel serves only batched search. Before a server reports ready,
+// three fixed lanes are replayed through it and through the classic per-nonce
+// path on this very GPU; their final activations must be identical. Any
+// difference or failure disables the fused kernel for this process, and the
+// classic path then serves every request. With lane groups in use the check
+// batch runs as a group of two lanes and a group of one, so it covers both a
+// multi-lane group and a group that does not start at lane 0. Where the wide
+// kernel is in use, the configuration that serves its other batch sizes is
+// checked in the same way.
+void run_fused_self_check(ProductionModel& model) {
+    namespace fs = std::filesystem;
+    const fs::path directory =
+        fs::temp_directory_path() /
+        ("cmfd-v4-fused-check-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const char* outcome = "EXACT";
+    constexpr uint32_t check_lanes = 3;
+    const uint32_t configured_sub_batch = fused_sub_batch;
+    const int configured_config = fused_config;
+    std::vector<int> configs{fused_config};
+    if (wide::config_exists(fused_config)) configs.push_back(wide::NARROW_FALLBACK);
+    try {
+        fs::create_directory(directory);
+        const size_t lane_bytes = size_t(PRODUCTION_LAYERS + 1) * MASK_COEFFICIENTS;
+        std::vector<char> both;
+        for (uint32_t lane = 0; lane < check_lanes; ++lane) {
+            std::vector<char> coefficients(lane_bytes);
+            for (size_t index = 0; index < lane_bytes; ++index) {
+                coefficients[index] = static_cast<char>((index * 131 + lane * 977 + 7) & 0xff);
+            }
+            both.insert(both.end(), coefficients.begin(), coefficients.end());
+            const std::string path = (directory / ("lane" + std::to_string(lane))).string();
+            std::ofstream(path + ".bin", std::ios::binary)
+                .write(coefficients.data(), coefficients.size());
+            run_production_replay(model, (path + ".bin").c_str(), path.c_str(), false);
+        }
+        const std::string batch = (directory / "batch").string();
+        std::ofstream(batch + ".bin", std::ios::binary).write(both.data(), both.size());
+        std::vector<char> classic;
+        for (uint32_t lane = 0; lane < check_lanes; ++lane) {
+            const auto single = read_whole_file(
+                (directory / ("lane" + std::to_string(lane) + "-final-activation.bin")).string());
+            classic.insert(classic.end(), single.begin(), single.end());
+        }
+        for (const int config : configs) {
+            fused_config = config;
+            // the wide kernel takes groups of 3 lanes
+            if (configured_sub_batch != 0) fused_sub_batch = wide::config_exists(config) ? 3 : 2;
+            run_production_search_batch(model, check_lanes, (batch + ".bin").c_str(), batch.c_str());
+            if (read_whole_file(batch + "-final-activation.bin") != classic) {
+                outcome = "MISMATCH";
+                std::fprintf(stderr,
+                             "fused self-check: configuration %d differs from the original path; "
+                             "using the original path\n",
+                             config);
+            }
+        }
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "fused self-check failed: %s\n", error.what());
+        outcome = "FAILED";
+    }
+    fused_sub_batch = configured_sub_batch;
+    fused_config = configured_config;
+    std::error_code ignored;
+    fs::remove_all(directory, ignored);
+    if (std::strcmp(outcome, "EXACT") != 0) fused_config = -1;
+    std::printf("fused_self_check=%s fused_config=%d\n", outcome, fused_config);
+    std::fflush(stdout);
+}
+
 void run_persistent_server(const char* model_path) {
     if (model_path == nullptr) throw std::runtime_error("server requires a model bank");
     ProductionModel model(model_path);
+    if (fused_config >= 0) run_fused_self_check(model);
     std::printf("CMFD_V4_REPLAY_READY\n");
     std::fflush(stdout);
     std::string line;
@@ -1071,6 +1440,19 @@ void run_persistent_server(const char* model_path) {
         if (fields.size() == 1 && fields[0] == "EVICT") {
             model.evict();
             std::printf("CMFD_V4_REPLAY_EVICTED\n");
+            std::fflush(stdout);
+            continue;
+        }
+        if (fields.size() == 5 && fields[0] == "RUNBATCHDIGEST" &&
+            !fields[1].empty() && !fields[2].empty() && !fields[3].empty() && !fields[4].empty()) {
+            size_t consumed = 0;
+            const unsigned long parsed = std::stoul(fields[1], &consumed);
+            if (consumed != fields[1].size() || parsed == 0 || parsed > 64) {
+                throw std::runtime_error("invalid persistent replay batch size");
+            }
+            run_production_search_batch(model, static_cast<uint32_t>(parsed),
+                                        fields[2].c_str(), fields[3].c_str(), fields[4].c_str());
+            std::printf("CMFD_V4_REPLAY_DONE\n");
             std::fflush(stdout);
             continue;
         }
@@ -1104,6 +1486,9 @@ void run_persistent_server(const char* model_path) {
 int main(int argc, char** argv) {
     using namespace cmfd_v4_replay;
     try {
+        // Wait for the GPU by sleeping instead of spinning, as FreeForgeMiner does. The
+        // search rate measured the same either way.
+        cuda_check(cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync), "set blocking GPU sync");
         cudaDeviceProp properties{};
         cuda_check(cudaGetDeviceProperties(&properties, 0), "read CUDA device");
         std::printf("device=%s compute=%d.%d\n", properties.name, properties.major,
@@ -1134,7 +1519,7 @@ int main(int argc, char** argv) {
                            "read batched Tensor Core kernel target");
                 use_blackwell_gemm = attributes.ptxVersion >= 80;
             }
-        } else if (!use_dp4a_gemm && properties.major == 8 && properties.minor == 9) {
+        } else if (!use_dp4a_gemm && properties.major == 8 && properties.minor >= 6) {
             cudaFuncAttributes attributes{};
             cuda_check(cudaFuncGetAttributes(
                            &attributes,
@@ -1142,6 +1527,41 @@ int main(int argc, char** argv) {
                        "read Ada Tensor Core kernel target");
             use_ada_gemm = attributes.ptxVersion >= 80;
         }
+        // fork: Ampere (8.0/8.6/8.7) supports the same Sm80 integer MMA + cp.async pipeline as Ada.
+        if (!use_dp4a_gemm && properties.major == 8 && properties.minor != 9 && !use_ada_gemm) {
+            cudaFuncAttributes attributes{};
+            cuda_check(cudaFuncGetAttributes(
+                           &attributes,
+                           cutlass::Kernel<LocalityTensorCoreGemm::GemmKernel>),
+                       "read Ampere Tensor Core kernel target");
+            use_ada_gemm = attributes.ptxVersion >= 80;
+        }
+        if (const char* v = std::getenv("CMFD_GEMM")) {
+            fork_gemm_variant = std::atoi(v);
+            if (fork_gemm_variant < 0 || fork_gemm_variant > 7 || (use_dp4a_gemm && fork_gemm_variant)) fork_gemm_variant = 0;
+            std::printf("fork_gemm_variant=%d\n", fork_gemm_variant);
+        }
+        // fork: fused GEMM+reduce on sm_80+ (Ampere, Ada, Hopper, Blackwell); CMFD_FUSED=-1
+        // restores the classic path, CMFD_FUSED=<n> picks a tile configuration and
+        // CMFD_SUBBATCH=<n> the lanes per group (0 = the whole batch).
+        if (!use_dp4a_gemm && fork_gemm_variant == 0 && fused::fused_available(properties)) {
+            const fused::Tuning tuning = fused::default_tuning(properties);
+            fused_config = wide::default_config(properties, tuning.config);
+            fused_sub_batch = tuning.sub_batch;
+        }
+        if (const char* v = std::getenv("CMFD_FUSED")) {
+            const int requested = std::atoi(v);
+            if (requested < 0 || !fused::fused_available(properties)) fused_config = -1;
+            else if (fused::config_exists(requested) || wide::config_exists(requested))
+                fused_config = requested;
+        }
+        fused_sub_batch = wide::default_sub_batch(properties, fused_config, fused_sub_batch);
+        if (const char* v = std::getenv("CMFD_SUBBATCH")) {
+            const int requested = std::atoi(v);
+            if (requested >= 0 && requested <= 64) fused_sub_batch = uint32_t(requested);
+        }
+        std::printf("fused_config=%d\n", fused_config);
+        std::printf("fused_sub_batch=%u\n", fused_sub_batch);
         std::printf("gemm_backend=%s\n",
                     use_dp4a_gemm ? "sm70_dp4a_int8" :
                     use_blackwell_gemm ? "sm80_m16n8k32_blackwell_sw8_batch" :

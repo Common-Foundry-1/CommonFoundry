@@ -76,14 +76,15 @@ directory:
 .\target\debug\cmfd-node.exe --data-dir .\devnet-0-linear5y\offline status
 ```
 
-`mine-once` pays this data directory's test wallet unless a valid 64-character
-x-only Schnorr public key is supplied:
+`mine-once` pays this data directory's test wallet unless a valid x-only
+Schnorr public key is supplied, as 64 hex characters or as a checksummed
+`tcmfd1...` address:
 
 ```powershell
 .\target\debug\cmfd-node.exe `
   --data-dir .\devnet-0-linear5y\offline `
   mine-once `
-  --miner <64-hex-x-only-public-key> `
+  --miner <64-hex-key-or-tcmfd1-address> `
   --attempts 1000000
 ```
 
@@ -154,6 +155,14 @@ selects mature, unreserved outputs smallest-first, with a requested maximum of
 2 through 128 inputs. The selected fee is burned, and unconfirmed transactions
 reserve their inputs; mine the current consolidation before submitting the next
 batch.
+
+The installed wallet also offers **Automatic consolidation** on Transactions.
+It is off by default and saved for the current network and wallet address.
+While the wallet is open and unlocked, it waits for a healthy node and a
+connected peer at the same chain tip, then submits at most one batch of 128
+eligible outputs when the chosen threshold is reached. It skips pending wallet
+activity, waits for another block and at least 15 minutes between attempts,
+and burns 0.1 CMFD only when that fee is at most 1% of the selected inputs.
 
 Each new data directory creates a distinct unencrypted Schnorr test key in
 `wallet.key`. Stop the node before backing up that exact 32-byte file and never
@@ -226,8 +235,9 @@ ProductionV4 launchers supply it automatically. Hostnames are deliberately not
 accepted.
 `--share-leading-zero-bits` may be 0 through 7 on Devnet-0 and defaults to 7;
 smaller values make test shares easier. If `--miner` is omitted, blocks pay the
-pool node data directory's wallet destination. A supplied `--miner` must be a
-64-character x-only Schnorr public key.
+pool node data directory's wallet destination. A supplied `--miner` must be an
+x-only Schnorr public key: 64 hex characters or a checksummed `tcmfd1...`
+address.
 
 ProductionV4 operators may add `--pool-dashboard-assets <built-dist>` and
 `--pool-public-url <exact-pinned-url>` together. The read-only dashboard binds
@@ -272,7 +282,10 @@ unencrypted, unauthenticated protocol.
 The authenticated client hello commits to pool protocol v2, network ID,
 consensus fingerprint, worker label, payout key, and the challenge signature.
 The server then returns a session ID and a job containing an immutable
-`BlockChallenge`, a distinct easier share target, and a server-issued job ID. A
+`BlockChallenge`, a distinct easier share target, and a server-issued job ID.
+A worker that reconnects with the same worker label and payout key gets its
+previous session back, counters included, while no connection of that session
+is open; only a new worker and payout pair adds a session record. A
 share submission contains only that job ID and a nonce. It does not contain a
 trusted work digest or proof.
 
@@ -322,6 +335,41 @@ Operators can tune the verifier admission bounds with
 `--pool-max-connections-per-source`,
 `--pool-max-concurrent-share-verifications` and
 `--pool-max-queued-share-verifications` without changing consensus.
+
+A ProductionV4 pool can also check shares in GPU batches. By default each
+share is replayed on its own. With `--pool-share-batch-size N` (2 to 64), a
+batch thread collects shares and replays up to N of them in one call to the
+persistent replay worker. A batch runs once N shares are waiting, or once its
+oldest share has waited `--pool-share-batch-wait-ms` (default 100, at most
+1000). Each share still gets its own exact work digest, and a share that meets
+the chain target is replayed in full and proved exactly as before. While
+batching is on, up to N plus `--pool-max-queued-share-verifications` shares
+may wait; beyond that the pool answers `share_verifier_busy`. Batching is
+local to the pool: miners, the protocol and consensus are unchanged. With the
+fused replay worker a batch of 8 checked about 35 shares per second on an
+RTX 4090 against about 8 one at a time, and about 15 on an RTX 5070 Ti against
+about 6; larger batches gained less. With older replay workers, batches above
+2 are slower, so measure on your verifier GPU.
+
+A pool with several GPUs can check shares on all of them. Each
+`--production-v4-pool-replay-gpu <device>` (a CUDA device index or GPU UUID,
+repeatable) starts one replay worker pinned to that GPU, and the batch threads
+take batches from one queue, so the workers run side by side. A batch whose
+replay worker fails outright is handed to the next worker once before its
+shares are rejected (with one worker, to the same worker after its restart);
+a batch that ran into the worker deadline is not retried. The proof worker
+and single-share replays stay on the pool's own GPU. Omitting the flag keeps
+one replay worker on the pool's GPU; it is not available under WSL. Every
+replay worker loads the model bank on its GPU, so each listed GPU needs the
+replay worker's memory, and startup takes about as long as one model load.
+
+The pool ledger is written as one JSON snapshot, and the node refuses to load
+or write a snapshot above `--pool-ledger-max-bytes` (default 64 MiB) so a
+corrupt or runaway file cannot exhaust memory. A pool with thousands of
+sessions and payout cards outgrows the default; raise the limit (1 MiB to
+1 GiB) on `pool-serve`, and pass the same value to `pool-payout-status` and
+`pool-payout-reconcile`, which open the same ledger offline. A snapshot above
+the limit fails startup with a message naming the file size and the flag.
 
 ## Run two or three local nodes
 
@@ -504,9 +552,11 @@ Submission disconnects and peer protocol errors (including malformed frames
 and wrong response IDs) have separate miner counters; neither is counted as a
 cryptographic rejection. Node status reports each admission class as
 `proof_verification_normal_admission`,
-`proof_verification_priority_admission`, and
-`proof_verification_remote_admission`, with `active`, `queued`, `wait_events`,
-`rejections`, and `proof_failures`. It also reports
+`proof_verification_priority_admission`,
+`proof_verification_remote_admission`, and
+`proof_verification_reconstruction_admission` (the single lane that replays
+branch state for a block whose parent is not the active tip), with `active`,
+`queued`, `wait_events`, `rejections`, and `proof_failures`. It also reports
 `proof_verification_remote_admission_capacity` and
 `proof_verification_remote_admission_wait_timeout_ms`. External-worker status
 also exposes `proof_verification_teardown_failures`; this counter can rise while
@@ -525,12 +575,28 @@ The first node above uses `http://127.0.0.1:18443`.
 | `GET` | `/v1/status` | Fingerprint, active tip, cumulative work, target, UTXO count, and mempool totals |
 | `GET` | `/v1/mempool` | Ordered transaction IDs, encoded sizes, burned fees, and pool totals |
 | `GET` | `/v1/wallet` | Data-directory wallet destination, active-chain balances, output counts, mempool state, and history |
-| `GET` | `/v1/template?miner=<64-hex-x-only-public-key>` | JSON template containing the current mempool transactions and exact burned fees |
+| `GET` | `/v1/template?miner=<64-hex-key-or-tcmfd1-address>` | JSON template containing the current mempool transactions and exact burned fees |
 | `POST` | `/v1/wallet/send` | Sign and admit a test-wallet send from JSON `recipient`, `amount`, and `fee` fields |
 | `POST` | `/v1/wallet/consolidate` | Consolidate mature, unreserved test-wallet outputs from JSON `fee` and `max_inputs` fields |
 | `POST` | `/v1/transaction` | Admit one canonical raw transaction to the volatile mempool |
-| `POST` | `/v1/mine?miner=<64-hex-x-only-public-key>&attempts=<1..1000000>` | Build, mine, validate, persist, and apply one block; body must be empty |
+| `POST` | `/v1/mine?miner=<64-hex-key-or-tcmfd1-address>&attempts=<1..1000000>` | Build, mine, validate, persist, and apply one block; body must be empty |
 | `POST` | `/v1/block` | Validate, persist, and index one canonical raw block |
+
+The wallet routes (`/v1/wallet` and everything under `/v1/wallet/`),
+`/v1/mine`, `/v1/transaction` and `/v1/block` are local-only, because they read
+the node wallet or change node state. They answer only when the `Host` header
+names this machine: an IPv4 literal in `127.0.0.0/8`, `[::1]` or `localhost`, in
+any case and with any port. A browser `Origin` header, when present, must be an
+`http` or `https` loopback origin (`null` is refused), and
+`Sec-Fetch-Site: cross-site` is refused. Anything else, including a missing or
+repeated `Host`, gets `403 Forbidden` with a JSON `error`. This stops a web page
+that re-resolves its own hostname to 127.0.0.1 (DNS rebinding) from reading or
+spending the node wallet or submitting to the node. curl, PowerShell, Python
+`urllib` and the wallet's Vite proxy already send a loopback `Host` for
+`127.0.0.1` URLs. The public reads (`/health`, `/v1/status`, `/v1/mempool`,
+`/v1/template` and the `/v1/explorer` paths) ignore these headers, so the
+explorer can still reach its read paths through a tunnel that forwards its
+public hostname. HTTP/1.0 requests are rejected with `400` on every route.
 
 Wallet send and consolidation requests require the
 `Content-Type: application/json` header; CMFD amounts are decimal strings with
@@ -539,6 +605,137 @@ require
 `Content-Type: application/octet-stream`. Their body limits are 64 KiB and
 1 MiB respectively. Template JSON is descriptive; `/v1/block` accepts the
 canonical binary block frame, not that JSON.
+
+From 1.0.16, on a network with a work rule, nodes independently re-execute each
+block's work before they accept it, and `/v1/status` carries a `work_rule`
+object (`null` on a network without one). Its `validated_height` is the height
+up to which every active block has been checked; `unsettled_height` and
+`unsettled_block_id` name the stored block just above it when one engine found
+its work does not match and nothing has settled it; `backlog_paused` is true
+while the check of stored blocks is paused (a laptop on battery); `halted` and
+`engine_state` report whether blocks are admitted at all. `bank` says whether
+the CPU engine holds the model bank in memory (`resident`), so a block's check
+reads no disk, or reads it from the bank file for each block (`streamed`).
+`run --work-bank` chooses: the default `auto` holds it resident (about 6 GiB)
+when the memory available leaves 2 GiB beside it. On Linux, available memory
+also counts the limits of the node's cgroups (a container's memory limit or a
+systemd `MemoryMax=`), so a node limited to less than about 8 GiB streams.
+Within a limit, file cache the kernel counts as active (for example the bank
+pages the node just read) counts as used, so `auto` may stream even where the
+limit leaves room; set `--work-bank resident` on such a host instead.
+`pool-serve` streams it unless `--work-bank` says otherwise; the desktop
+wallet always streams it. `--work-bank resident` refuses to start, naming
+memory, when the bank cannot be allocated; on Linux with memory overcommit the
+allocation may succeed anyway and the kernel's out-of-memory killer then acts,
+so force it only on a host known to have the room. The resident copy is
+ordinary memory, not locked: on a host with swap it can be paged out under
+memory pressure, so keep swap off or `vm.swappiness` low on servers that rely
+on it, and prefer hosts with ECC memory. If a held byte changes in memory,
+the node's re-execution mismatches and it refuses blocks until its next
+known-answer round, which checks the held layers, takes the engine out of
+service. Loading it reads and checks the whole bank a second time at startup,
+after the read the node does when it opens; on a slow disk with a cold cache
+that adds about a minute before the node serves anything.
+
+`/v1/wallet` reports the same `validated_height`, a `balances.verifying_atoms`
+total and a
+`verifying_utxo_count` for coins in blocks above it (the wallet's own change
+is not among them: it can be spent at once). History entries in those blocks
+read `verifying`, except payments the wallet sent. `/v1/wallet/send` refuses a
+payment that needs those coins with the retryable `wallet_funds_verifying`
+(HTTP 422), to retry once the validated height passes them;
+`/v1/wallet/consolidate` leaves them out.
+
+The desktop wallet, started with the default `--work-check standard`, catches
+up faster after time offline. It takes a block without re-executing its work
+only when two Common Foundry relays run by different providers list it, the
+block lies at least 60 blocks below the height both report, and it extends the
+wallet's own tip; the newest blocks are always re-executed here, and the rest
+in the background, lowest first. Its coins become available once at least 60
+blocks this computer re-executed sit on top. Such a wallet's `/v1/status`
+`work_rule` carries a `wallet_catch_up` object: `state` (`caught_up`,
+`catching_up`, `checking_newest`, `waiting_for_check` with a `reason` of
+`earlier_blocks`, `difficulty` or `other`, `single_source` while fewer than two
+relays can be reached, or `release_stale` once the release's checkpoint block
+is more than 60 days old), `available_height`, `blocks_left` (the count the
+wallet shows), `newest_checked` of `newest_needed`, `sources_answering`, and
+`granted_above_available`, during which Solo mining waits. Its `/v1/wallet`
+then carries `available_height`: coins in blocks up to it are spendable, the
+rest count as `verifying`, and `validated_height` keeps its meaning. Servers,
+pools, relays and a wallet started with `--work-check full` never carry either
+field.
+
+`available_height` describes the local chain's spendability boundary; it is
+not the network tip. `target_height` is the highest height a catch-up source
+reported within the last ten minutes, and `download_blocks_left` is the gap
+between that target and the local `accepted_height`. Both are `null` without
+a recent source view. The wallet reports `catching_up` while a source is
+ahead, even if all locally stored blocks have been checked. Without a recent
+view, a locally available tip reports `catching_up` with
+`reason: "source_tip_unknown"`. `caught_up` requires a recent source view
+with no remaining download gap; it can still have older work checks running
+in the background, counted by `blocks_left`. Source heights are advisory and
+do not change consensus validation or make coins available.
+
+After fast startup, the retained-log audit gives live traffic a service window
+between batches. Batches target 8 MiB (a larger record runs alone), retain the
+96 MiB/s ceiling, and yield at least as long as the batch took. A slow read does
+not accumulate credit for another burst. The pause holds neither the shared
+node lock nor a log-reader lease, so status requests and pruning can proceed.
+Background auditing may finish later; every record and digest is still checked.
+
+Peer block reads use a separate per-node serialized lane. The shared node lock
+is released during disk reads and decoding, while the tracked log handle pins
+pruning. Completion checks the node instance and log epoch before returning or
+latching a storage failure; a concurrent storage fault refuses the reply.
+Proof, record, identifier and pruning checks remain in force. This avoids
+letting a slow historical block read monopolize status and sync scheduling.
+
+Wallet balances come from the local chain's UTXO state, including outputs
+created before a startup snapshot or prune anchor. Compare balances at the
+same chain height, including the Verifying and Immature amounts. The wallet
+rebuilds its in-memory transaction history from the beginning of the stored
+active chain after restart; proof-pruned records retain the transactions
+needed for that scan. Rebuilding the persistent address/transaction index
+(see [storage recovery](storage-recovery.md)) does not download missing
+blocks or replace the chain-state snapshot.
+
+Mainnet catch-up sources are the Germany seed and St. Louis (one provider),
+Singapore (AWS), and the independently hosted Proxmox relay. The retired
+Falkenstein endpoint is no longer a bootstrap or catch-up source. The two-provider
+requirement still applies; adding a custom peer does not change the compiled
+catch-up source list. Existing wallets need an updated binary for this relay change.
+
+Corroboration queries can include proof-pruned history. They opt in using a
+reserved leading locator, derived with BLAKE3 context
+`CommonFoundry/P2P/HeaderInventory/Locator/v1` and input `headers-only`, followed
+by the usual real block locators. An updated relay returns canonical block IDs
+for this query even when their proofs were pruned. Ordinary download queries
+still omit unservable blocks, and requesting a pruned block still fails. An old
+relay ignores the unknown locator and answers using the following real locator.
+The existing message encoding, locator limit and consensus fingerprint are unchanged.
+
+This prevents pruned relays from needlessly withholding the second provider's
+historical corroboration. It does not replace the archive peer that supplies
+the actual proof, lower the two-provider requirement, or change the depth,
+difficulty, proof-validation or background work-check rules. Upgrade relays and
+wallets to use this path; keep at least one reachable archive covering the
+wallet's missing blocks. Test an old-height download and independent provider
+corroboration after a rolling relay upgrade before distributing the wallet.
+
+A block that only one of the node's engines finds does not match is refused
+(`work_mismatch_unconfirmed`) at no cost to its peer. Each peer address (an
+IPv6 /64 counts as one) may have at most 2 such refusals in any 10 minutes.
+After that, its other blocks that would need a work check are answered as
+busy (`work_check_deferred`, retryable) and run nothing until its oldest
+refusal is 10 minutes old. This covers blocks a peer sends, blocks a sync
+session fetches from it and blocks noted for the background check. The
+peer's reputation does not change, it is not held off as a sync target, and
+the same block from any other peer is checked as usual. A block's work counts
+against the first peer whose copy of it was checked, not against every peer
+that relays it. Operator-configured, bootstrap and loopback peers are not
+counted. A mismatch that two engines agree on still costs its peer a penalty
+and a cooldown.
 
 PowerShell examples while `run` is active:
 
@@ -616,7 +813,8 @@ For an isolated fork-choice exercise, start A and B without `--peer`, mine a
 different branch into each directory, and give one branch strictly more
 cumulative work. Restart either one with the other as a static peer. Both must
 retain a local tip on equal work and switch only when the competing branch has
-strictly greater cumulative work.
+strictly greater cumulative work. A branch mined before the restart arrives
+late and also needs the extra work described below.
 
 ## Mempool, fork choice, and persistence
 
@@ -640,7 +838,16 @@ that peer session; later polling rounds and the inbound listener continue.
 
 Every received block is fully consensus-validated before indexing. Valid side
 branches are retained, and the active tip changes only for strictly greater
-cumulative work; an equal-work branch does not replace the current tip. The
+cumulative work; an equal-work branch does not replace the current tip. A
+branch that arrives late needs extra work on top of that. A branch block is
+late by the time between the node accepting its own block at that height and
+accepting the branch block, and the largest such delay in the branch counts.
+Up to 60 seconds costs nothing; each further started 60 seconds costs the work
+of one more block, measured at the first active block above the fork point, up
+to 30 blocks. A block on the active tip is never late. This is local node
+policy, not a validity rule: the node decides its stored blocks again in the
+order it appended them when it starts, so a restart keeps the same active
+chain. The
 node stores the immutable consensus fingerprint in `network.meta` and accepted
 blocks, including side branches, in an append-only checksummed `blocks.log`.
 Startup verifies canonical encodings, checksums, and consensus rules before

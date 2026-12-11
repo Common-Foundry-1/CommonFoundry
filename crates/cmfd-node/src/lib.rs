@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::Barrier;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -50,6 +50,8 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+pub mod address;
+mod canonical_read;
 #[cfg(windows)]
 pub(crate) mod exchange_acl;
 pub mod exchange_acl_qualification;
@@ -59,6 +61,11 @@ pub(crate) mod exchange_custody_engine;
 mod exchange_custody_rehearsal;
 pub(crate) mod exchange_custody_runtime_v3;
 pub use exchange_custody_runtime_v3::ExchangeCustodyV3Config;
+#[cfg(all(test, feature = "compact-mainnet"))]
+#[path = "compact_mainnet_node_tests.rs"]
+mod compact_mainnet_node_tests;
+#[cfg(feature = "compact-mainnet")]
+pub mod compact_proof_check;
 #[cfg(all(test, feature = "production-v4-testnet", target_os = "linux"))]
 mod difficulty_gpu_rehearsal;
 pub mod exchange_custody_tools;
@@ -69,6 +76,10 @@ pub(crate) mod exchange_policy;
 pub(crate) mod exchange_queries;
 pub mod exchange_rpc;
 pub(crate) mod exchange_signer;
+pub mod exchange_tx_tool;
+pub mod exchange_wallet;
+pub mod exchange_wallet_rpc;
+pub mod exchange_wallet_upstream;
 pub(crate) mod exchange_withdrawal;
 pub(crate) mod exchange_withdrawal_v3;
 pub mod explorer;
@@ -83,6 +94,13 @@ mod explorer_index_qualification;
 mod explorer_recovery_qualification;
 #[cfg(all(test, feature = "production-v4"))]
 mod explorer_resource_qualification;
+#[cfg(test)]
+mod fast_startup_tests;
+mod history_scrub;
+pub mod honest_work;
+mod late_branch;
+#[cfg(test)]
+mod late_branch_tests;
 pub mod logging;
 #[cfg(feature = "production-v4")]
 pub mod mainnet_custody;
@@ -93,16 +111,43 @@ pub mod p2p;
 pub mod peer;
 pub mod pool;
 pub mod pool_dashboard;
+pub mod pool_gpu_lease;
+pub mod pool_ram_witness;
+mod pool_timing;
 #[cfg(feature = "production-v4")]
 pub mod production_v4_pool;
+mod pruning;
+#[cfg(test)]
+mod pruning_tests;
 #[cfg(feature = "production-v4")]
 pub mod rcnet_candidate;
+#[cfg(all(test, feature = "production-v4"))]
+mod real_fork_checkpoint_tests;
+#[cfg(all(
+    test,
+    not(any(feature = "production-v3-testnet", feature = "production-v4-testnet"))
+))]
+mod rpc_host_guard_tests;
 pub mod seed_peers;
+pub mod startup_progress;
+pub use history_scrub::{HistoryScrub, spawn_history_scrub};
+use pruning::StoredBlock;
+pub use pruning::{
+    MIN_PRUNE_KEEP_BLOCKS, PRUNE_CHECK_INTERVAL, PruneReport, PrunerHandle, prune_shared_node,
+    prune_shared_node_until_stopped, spawn_pruner,
+};
+#[cfg(test)]
+mod catch_up_static_tests;
 mod startup_snapshot;
+#[cfg(test)]
+mod status_shape_tests;
 pub mod storage;
 pub mod wallet_backup;
+mod wallet_history;
 pub mod wallet_keyring;
 pub mod wallet_signing_protocol;
+pub mod work_checkpoint;
+pub mod work_gate;
 
 #[path = "../release_gate.rs"]
 #[allow(dead_code)]
@@ -112,6 +157,8 @@ pub use network_info::{
     canonical_network_info_json, canonical_network_info_json_with_artifacts,
     canonical_network_info_json_with_record, canonical_network_info_json_with_v4_artifacts,
 };
+#[cfg(feature = "direct-proof-testnet")]
+pub use network_profile::DIRECT_PROOF_TESTNET_PROFILE;
 pub use network_profile::{
     COMPILED_NETWORK_PROFILE, DEVNET_PROFILE, NetworkProfile, NetworkProfileKind,
     PRODUCTION_V3_TESTNET_PROFILE, PRODUCTION_V4_TESTNET_PROFILE, ProofProfile, RCNET1_PROFILE,
@@ -131,6 +178,12 @@ pub const DEFAULT_MINING_ATTEMPTS: u64 = 1_000_000;
 pub const MAX_MINING_SEARCH_ATTEMPTS: u64 = DEFAULT_MINING_ATTEMPTS;
 pub const MAX_MEMPOOL_TRANSACTIONS: usize = 1_024;
 pub const MAX_MEMPOOL_BYTES: usize = 512 * 1024;
+/// Channel closes may hold at most this many of the mempool's places, and
+/// [`MAX_MEMPOOL_CLOSE_BYTES`] of its bytes. A close is carried forward to
+/// each next height until a block mines it, and its fee is burned only then,
+/// so without a budget of their own closes could hold every place.
+pub const MAX_MEMPOOL_CLOSES: usize = 128;
+pub const MAX_MEMPOOL_CLOSE_BYTES: usize = 96 * 1024;
 pub const MIN_RELAY_FEE_PER_KIB: u64 = 1;
 pub const MAX_WALLET_HISTORY: usize = 100;
 pub const MAX_OBSERVED_PEERS: usize = 64;
@@ -163,6 +216,28 @@ const REMOTE_PROOF_CANCELLATION_POLL: Duration = Duration::from_millis(25);
 pub const MAX_REJECTED_BLOCK_IDS: usize = 1_024;
 pub const MAX_SUCCESSFUL_PROOF_CAPABILITIES: usize = 1_024;
 pub const MAX_EXTERNAL_RECONSTRUCTION_BLOCKS_PER_SLICE: usize = 8;
+/// Concurrent proof checks while pre-warming one fork-replay slice.
+const MAX_PARALLEL_REPLAY_PROOF_VERIFICATIONS: usize = 4;
+/// Node-wide concurrency for pre-warming proofs of blocks a sync session
+/// fetched itself (never for blocks peers push unsolicited): one core is left
+/// to the ordinary verifier and the node's own work.
+pub const MAX_PARALLEL_FETCHED_PROOF_VERIFICATIONS: usize = 4;
+const MAX_QUEUED_FETCHED_PROOF_VERIFICATIONS: usize = 32;
+const FETCHED_PROOF_VERIFICATION_QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_BRANCH_STATE_CHECKPOINTS: usize = 4;
+// One checkpoint's conservative charge follows the capacity of its UTXO
+// table, which doubles as the table grows, plus per-block history of roughly
+// 100 MiB per million blocks. At 92,000 blocks it is about 180 MiB from
+// 229,377 to 458,752 unspent outputs, 350 MiB up to 917,504 and 690 MiB up
+// to 1,835,008, so this budget holds all four entries up to 458,752 outputs
+// and two up to 917,504. With room for only one, the tip's own checkpoint
+// evicts every usable pre-tip anchor and a shallow competing tip is rebuilt
+// by replaying from the first retained block. This caches locally validated
+// state; it does not grant proof authority or relax fork/record
+// authentication.
+const MAX_BRANCH_STATE_CHECKPOINT_BYTES: usize = 1024 * 1024 * 1024;
+const ACTIVE_BRANCH_CHECKPOINT_INTERVAL: u64 = 16;
+const BRANCH_CHECKPOINT_RETURN_WAIT: Duration = Duration::from_millis(250);
 pub const PRODUCTION_V3_PACKAGE_ARTIFACT_DIRECTORY: &str = "production-v3";
 pub const PRODUCTION_V3_PACKAGE_BANK: &str = "MODEL-V2.bank";
 pub const PRODUCTION_V3_PACKAGE_MANIFEST: &str = "MODEL-V2.manifest.json";
@@ -300,6 +375,10 @@ pub(crate) fn production_v3_record_for_profile(
         (ProofProfile::ProductionV3, None) => Ok(None),
         (ProofProfile::ProductionV4, Some(_)) => Err(NodeError::ProductionV3ArtifactsUnexpected),
         (ProofProfile::ProductionV4, None) => Ok(None),
+        (ProofProfile::ProductionV4Direct, Some(_)) => {
+            Err(NodeError::ProductionV3ArtifactsUnexpected)
+        }
+        (ProofProfile::ProductionV4Direct, None) => Ok(None),
     }
 }
 
@@ -385,6 +464,16 @@ const RECORD_VERSION_V1: u16 = 1;
 const RECORD_VERSION_V2: u16 = 2;
 const RECORD_V1_HEADER_BYTES: usize = 20;
 const RECORD_V2_HEADER_BYTES: usize = 56;
+/// V2 plus a DEFLATE-compressed block: the V2 header, then the uncompressed
+/// block length. `block_len` in the header is the compressed length.
+const RECORD_VERSION_V3: u16 = 3;
+const RECORD_V3_HEADER_BYTES: usize = RECORD_V2_HEADER_BYTES + 4;
+const RECORD_V3_CHECKSUM_DOMAIN: &str = "CMFD/NODE/BLOCK-RECORD/V3";
+/// A pruned record: the V3 layout carrying a compressed pruned body (header,
+/// coinbase, transactions and proof summary) instead of the full block.
+const RECORD_VERSION_PRUNED: u16 = 4;
+const RECORD_PRUNED_CHECKSUM_DOMAIN: &str = "CMFD/NODE/BLOCK-RECORD/V4-PRUNED";
+const BLOCK_LOG_COMPRESSION_LEVEL: u32 = 6;
 const RECORD_CHECKSUM_BYTES: usize = 32;
 const RECORD_V1_CHECKSUM_DOMAIN: &str = "CMFD/NODE/BLOCK-RECORD/V1";
 const RECORD_V2_CHECKSUM_DOMAIN: &str = "CMFD/NODE/BLOCK-RECORD/V2";
@@ -468,6 +557,10 @@ pub enum NodeError {
     ProductionV4ActivationEvidence(&'static str),
     #[error("the authenticated ProductionV4 {0} does not match its compiled identity pin")]
     ProductionV4ArtifactIdentityMismatch(&'static str),
+    #[error(
+        "the ProductionV4 model bank needs {bytes} bytes of memory to be held resident; free memory or start with `--work-bank streamed`"
+    )]
+    ProductionV4WorkBankMemory { bytes: usize },
     #[error("offline RCNet-1 ProductionV4 qualification invariant failed: {0}")]
     ProductionV4QualificationInvariant(&'static str),
     #[error("network metadata is missing while a nonempty block log already exists")]
@@ -497,9 +590,13 @@ pub enum NodeError {
     InvalidSystemTime,
     #[error("no currently valid template timestamp exists; wait for wall clock time to catch up")]
     TemplateTimeUnavailable,
-    #[error("miner destination must be a 64-character hex Schnorr public key")]
+    #[error(
+        "miner destination must be a checksummed address (cmfd1..., tcmfd1... on test networks) or a 64-character hex Schnorr public key"
+    )]
     InvalidMinerDestination,
-    #[error("explorer address must be a 64-character hexadecimal key destination")]
+    #[error(
+        "explorer address must be a checksummed address (cmfd1..., tcmfd1... on test networks) or a 64-character hexadecimal key destination"
+    )]
     InvalidExplorerAddress,
     #[error("explorer cursor is invalid for this address")]
     InvalidExplorerCursor,
@@ -541,17 +638,63 @@ pub enum NodeError {
     DuplicateBlock([u8; 32]),
     #[error("block parent is not indexed: {0:?}")]
     UnknownParent([u8; 32]),
+    #[error("block {} was pruned; this node no longer stores its proof", hex::encode(.0))]
+    BlockProofPruned([u8; 32]),
+    #[error(
+        "block builds on {} below this node's prune point; a pruned node cannot follow a reorganization that deep",
+        hex::encode(.0)
+    )]
+    BelowPrunePoint([u8; 32]),
+    #[error("invalid prune setting: {0}")]
+    InvalidPruneSetting(String),
     #[error("block admission snapshot became stale while proof verification was in progress")]
     StaleBlockAdmission,
     #[error("block was already rejected by deterministic consensus validation: {0:?}")]
     CachedInvalidBlock([u8; 32]),
+    #[error("block {} does not match its independently re-executed work", hex::encode(.0))]
+    WorkRecomputationMismatch([u8; 32]),
+    #[error(
+        "block {} does not match the work this node re-executed; no second engine has checked it",
+        hex::encode(.0)
+    )]
+    WorkMismatchUnconfirmed([u8; 32]),
+    #[error(
+        "block {} at height {height} is not on the chain pinned by the release checkpoint at height {checkpoint_height}",
+        hex::encode(.block_id)
+    )]
+    WorkCheckpointConflict {
+        block_id: [u8; 32],
+        height: u64,
+        checkpoint_height: u64,
+    },
+    #[error("block builds on {}, whose work does not match", hex::encode(.0))]
+    InvalidAncestor([u8; 32]),
+    #[error("block work cannot be checked right now; retry later")]
+    WorkCheckUnavailable,
+    #[error("block was withdrawn by its sender while its work was being checked")]
+    WorkCheckWithdrawn,
+    #[error("block waits until earlier blocks of its branch are checked; retry later")]
+    WorkCheckPending,
+    #[error(
+        "this node recently refused several blocks from this peer on one engine's check; its other blocks wait, retry later"
+    )]
+    WorkCheckDeferred,
+    #[error("block above the release checkpoint has no work verdict yet; retry later")]
+    WorkCheckRequired,
+    #[error("block admission is halted until an operator reviews this node's work checks")]
+    WorkRuleHalted,
+    #[error(
+        "stored block {} cannot be removed in place because it is pruned; resync this node from an empty data directory",
+        hex::encode(.0)
+    )]
+    WorkRuleResyncRequired([u8; 32]),
     #[error("fork state reconstruction exceeded its bounded work slice; retry the candidate")]
     ForkReconstructionDeferred,
     #[error("transaction is already in the mempool: {0:?}")]
     DuplicateMempoolTransaction([u8; 32]),
-    #[error("transaction input conflicts with the first mempool spend: {0:?}")]
+    #[error("transaction input {}:{} conflicts with the first mempool spend", hex::encode(.0.txid), .0.index)]
     MempoolInputConflict(OutPoint),
-    #[error("transaction input is not confirmed on the active chain: {0:?}")]
+    #[error("transaction input {}:{} is not an unspent output on the active chain", hex::encode(.0.txid), .0.index)]
     MempoolUnconfirmedInput(OutPoint),
     #[error("transaction input is reserved by the exchange withdrawal journal: {0:?}")]
     ExchangeWithdrawalInputReserved(OutPoint),
@@ -561,9 +704,15 @@ pub enum NodeError {
     MempoolTransactionLimit,
     #[error("mempool bytes would exceed {MAX_MEMPOOL_BYTES}")]
     MempoolByteLimit,
+    #[error(
+        "mempool channel closes would exceed {MAX_MEMPOOL_CLOSES} or {MAX_MEMPOOL_CLOSE_BYTES} bytes"
+    )]
+    MempoolCloseLimit,
     #[error("transaction burns a fee of {actual}, below the relay minimum of {required}")]
     MempoolFeeTooLow { required: u64, actual: u64 },
-    #[error("wallet recipient must be a 64-character hex Schnorr public key")]
+    #[error(
+        "wallet recipient must be a checksummed address (cmfd1..., tcmfd1... on test networks) or a 64-character hex Schnorr public key"
+    )]
     InvalidWalletRecipient,
     #[error("wallet amount must be an unsigned decimal CMFD value with at most 8 decimal places")]
     InvalidWalletAmount,
@@ -575,6 +724,11 @@ pub enum NodeError {
     InvalidWalletPaymentPlan(&'static str),
     #[error("wallet funds are immature: {immature} atoms immature, {required} atoms required")]
     WalletFundsImmature { immature: u64, required: u64 },
+    #[error(
+        "wallet funds are still being verified: {verifying} atoms are in blocks this node has not \
+         finished checking yet, {required} atoms required"
+    )]
+    WalletFundsVerifying { verifying: u64, required: u64 },
     #[error(
         "wallet has insufficient funds: {available} atoms available, {required} atoms required"
     )]
@@ -589,6 +743,8 @@ pub enum NodeError {
     WalletNotEnoughUtxos(usize),
     #[error("wallet consolidation fee must be less than its {input} atom input total")]
     WalletConsolidationFee { input: u64 },
+    #[error("wallet consolidation fee {fee} atoms exceeds the {max_basis_points} basis-point limit for {input} input atoms")]
+    WalletConsolidationFeeCap { fee: u64, input: u64, max_basis_points: u16 },
     #[error("RPC request is invalid: {0}")]
     InvalidRpcRequest(String),
     #[error("RPC I/O failed: {0}")]
@@ -656,6 +812,7 @@ impl NodeError {
             | Self::ProductionV4ArtifactPinsMissing
             | Self::ProductionV4ActivationEvidence(_)
             | Self::ProductionV4ArtifactIdentityMismatch(_)
+            | Self::ProductionV4WorkBankMemory { .. }
             | Self::ProductionV4QualificationInvariant(_) => {
                 ("proof_verifier_configuration", 500, false)
             }
@@ -693,8 +850,22 @@ impl NodeError {
             Self::StorageFaulted => ("storage_faulted", 503, false),
             Self::DuplicateBlock(_) => ("duplicate_block", 409, false),
             Self::UnknownParent(_) => ("unknown_parent", 422, true),
+            Self::BlockProofPruned(_) => ("block_proof_pruned", 404, false),
+            Self::BelowPrunePoint(_) => ("below_prune_point", 409, false),
+            Self::InvalidPruneSetting(_) => ("invalid_prune_setting", 400, false),
             Self::StaleBlockAdmission => ("stale_block_admission", 409, true),
             Self::CachedInvalidBlock(_) => ("cached_invalid_block", 422, false),
+            Self::WorkRecomputationMismatch(_) => ("work_recomputation_mismatch", 422, false),
+            Self::WorkMismatchUnconfirmed(_) => ("work_mismatch_unconfirmed", 422, false),
+            Self::WorkCheckpointConflict { .. } => ("work_checkpoint_conflict", 422, false),
+            Self::InvalidAncestor(_) => ("invalid_ancestor", 422, false),
+            Self::WorkCheckUnavailable => ("work_check_unavailable", 503, true),
+            Self::WorkCheckWithdrawn => ("work_check_withdrawn", 503, true),
+            Self::WorkCheckPending => ("work_check_pending", 503, true),
+            Self::WorkCheckDeferred => ("work_check_deferred", 503, true),
+            Self::WorkCheckRequired => ("work_check_required", 503, true),
+            Self::WorkRuleHalted => ("work_rule_halted", 503, true),
+            Self::WorkRuleResyncRequired(_) => ("work_rule_resync_required", 500, false),
             Self::ForkReconstructionDeferred => ("fork_reconstruction_deferred", 503, true),
             Self::DuplicateMempoolTransaction(_) => ("duplicate_mempool_transaction", 409, false),
             Self::MempoolInputConflict(_) => ("mempool_input_conflict", 409, false),
@@ -707,6 +878,7 @@ impl NodeError {
             }
             Self::MempoolTransactionLimit => ("mempool_transaction_limit", 422, true),
             Self::MempoolByteLimit => ("mempool_byte_limit", 422, true),
+            Self::MempoolCloseLimit => ("mempool_close_limit", 422, true),
             Self::MempoolFeeTooLow { .. } => ("mempool_fee_too_low", 422, false),
             Self::InvalidWalletRecipient => ("invalid_wallet_recipient", 400, false),
             Self::InvalidWalletAmount => ("invalid_wallet_amount", 400, false),
@@ -714,11 +886,13 @@ impl NodeError {
             Self::WalletZeroAmount => ("wallet_zero_amount", 400, false),
             Self::InvalidWalletPaymentPlan(_) => ("invalid_wallet_payment_plan", 500, false),
             Self::WalletFundsImmature { .. } => ("wallet_funds_immature", 422, true),
+            Self::WalletFundsVerifying { .. } => ("wallet_funds_verifying", 422, true),
             Self::WalletInsufficientFunds { .. } => ("wallet_insufficient_funds", 422, false),
             Self::WalletInputLimit { .. } => ("wallet_input_limit", 422, false),
             Self::InvalidConsolidationMaxInputs => ("invalid_consolidation_max_inputs", 400, false),
             Self::WalletNotEnoughUtxos(_) => ("wallet_not_enough_utxos", 422, false),
             Self::WalletConsolidationFee { .. } => ("wallet_consolidation_fee", 422, false),
+            Self::WalletConsolidationFeeCap { .. } => ("wallet_consolidation_fee_cap", 422, false),
             Self::InvalidRpcRequest(_) => ("invalid_request", 400, false),
             Self::RpcIo(_) => ("rpc_io", 500, true),
             Self::SharedNodePoisoned => ("shared_node_poisoned", 500, false),
@@ -967,11 +1141,20 @@ impl ProofVerificationQueue {
         self: &Arc<Self>,
         request: RemoteProofRequest,
     ) -> Result<ProofVerificationPermit, NodeError> {
-        self.acquire_class(
-            ProofQueueClass::Normal,
-            Some(self.wait_timeout),
-            Some(request),
-        )
+        // A remote request carries its own bounded acceptance deadline, and
+        // remote admission already limits how many can wait. A fully received
+        // block must not be discarded after the short local queue timeout
+        // merely because a local block is being verified.
+        self.acquire_class(ProofQueueClass::Normal, None, Some(request))
+    }
+
+    /// A priority wait bounded by a remote request, for a block from a
+    /// trusted peer.
+    fn acquire_priority_cancellable(
+        self: &Arc<Self>,
+        request: RemoteProofRequest,
+    ) -> Result<ProofVerificationPermit, NodeError> {
+        self.acquire_class(ProofQueueClass::Priority, None, Some(request))
     }
 
     fn acquire_priority(self: &Arc<Self>) -> Result<ProofVerificationPermit, NodeError> {
@@ -1325,10 +1508,15 @@ impl RemoteProofPeerId {
 #[repr(u8)]
 enum RemoteProofRequestState {
     Active = 0,
+    /// Withdrawn by the peer: it closed its connection or sent other input.
     Cancelled = 1,
     Committing = 2,
     Completed = 3,
     Faulted = 4,
+    /// Reached its deadline.
+    Expired = 5,
+    /// Stopped by this node, which is shutting the session down.
+    Stopped = 6,
 }
 
 impl RemoteProofRequestState {
@@ -1338,8 +1526,14 @@ impl RemoteProofRequestState {
             1 => Self::Cancelled,
             2 => Self::Committing,
             3 => Self::Completed,
+            5 => Self::Expired,
+            6 => Self::Stopped,
             _ => Self::Faulted,
         }
+    }
+
+    fn ended_early(self) -> bool {
+        matches!(self, Self::Cancelled | Self::Expired | Self::Stopped)
     }
 }
 
@@ -1371,12 +1565,29 @@ impl RemoteProofRequest {
         RemoteProofRequestState::load(self.inner.state.load(Ordering::Acquire))
     }
 
+    /// Ends the request because its peer withdrew it. Returns whether this
+    /// ended it: the first of a withdrawal, the deadline and a local stop
+    /// wins, and only a withdrawal is the peer's doing.
     pub(crate) fn cancel(&self) -> bool {
+        self.end(RemoteProofRequestState::Cancelled)
+    }
+
+    /// Ends the request at its deadline.
+    pub(crate) fn expire(&self) -> bool {
+        self.end(RemoteProofRequestState::Expired)
+    }
+
+    /// Ends the request because this node is stopping the session.
+    pub(crate) fn stop(&self) -> bool {
+        self.end(RemoteProofRequestState::Stopped)
+    }
+
+    fn end(&self, cause: RemoteProofRequestState) -> bool {
         self.inner
             .state
             .compare_exchange(
                 RemoteProofRequestState::Active as u8,
-                RemoteProofRequestState::Cancelled as u8,
+                cause as u8,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
@@ -1385,13 +1596,28 @@ impl RemoteProofRequest {
 
     fn cancel_if_expired(&self) {
         if Instant::now() >= self.inner.deadline {
-            self.cancel();
+            self.expire();
         }
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancel_if_expired();
+        self.state().ended_early()
+    }
+
+    /// Whether the request ended because its peer withdrew it.
+    pub(crate) fn withdrawn(&self) -> bool {
         self.state() == RemoteProofRequestState::Cancelled
+    }
+
+    /// Whether the request ended because its peer withdrew it or this node
+    /// stopped it; unlike [`is_cancelled`](Self::is_cancelled), not because
+    /// its deadline passed.
+    pub(crate) fn withdrawn_or_stopped(&self) -> bool {
+        matches!(
+            self.state(),
+            RemoteProofRequestState::Cancelled | RemoteProofRequestState::Stopped
+        )
     }
 
     fn ensure_live(&self) -> Result<(), NodeError> {
@@ -1410,7 +1636,7 @@ impl RemoteProofRequest {
             .checked_duration_since(Instant::now())
             .filter(|remaining| !remaining.is_zero())
             .ok_or_else(|| {
-                self.cancel();
+                self.expire();
                 NodeError::ProofVerificationQueueTimeout
             })
     }
@@ -1431,7 +1657,7 @@ impl RemoteProofRequest {
         // read and CAS: an already-expired request gives up its owned
         // Committing state before any append begins.
         if Instant::now() >= self.inner.deadline {
-            self.cancel();
+            self.expire();
             return Err(NodeError::ProofVerificationQueueTimeout);
         }
         after_deadline_check();
@@ -1443,16 +1669,19 @@ impl RemoteProofRequest {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .map_err(|state| match RemoteProofRequestState::load(state) {
-                RemoteProofRequestState::Cancelled => NodeError::ProofVerificationQueueTimeout,
-                _ => NodeError::ProofVerificationQueuePoisoned,
+            .map_err(|state| {
+                if RemoteProofRequestState::load(state).ended_early() {
+                    NodeError::ProofVerificationQueueTimeout
+                } else {
+                    NodeError::ProofVerificationQueuePoisoned
+                }
             })?;
         if Instant::now() >= self.inner.deadline {
             self.inner
                 .state
                 .compare_exchange(
                     RemoteProofRequestState::Committing as u8,
-                    RemoteProofRequestState::Cancelled as u8,
+                    RemoteProofRequestState::Expired as u8,
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 )
@@ -1508,7 +1737,6 @@ struct RemoteProofAdmissionState {
     waiting_set: HashSet<RemoteProofPeerId>,
     cooldowns: HashMap<RemoteProofPeerId, Instant>,
     cooldown_order: VecDeque<RemoteProofPeerId>,
-    cooldown_saturated_until: Option<Instant>,
     wait_events: u64,
     rejections: u64,
     proof_failures: u64,
@@ -1544,7 +1772,6 @@ impl RemoteProofAdmissionQueue {
                 waiting_set: HashSet::new(),
                 cooldowns: HashMap::new(),
                 cooldown_order: VecDeque::new(),
-                cooldown_saturated_until: None,
                 wait_events: 0,
                 rejections: 0,
                 proof_failures: 0,
@@ -1593,10 +1820,7 @@ impl RemoteProofAdmissionQueue {
             return Err(NodeError::ProofVerificationQueueTimeout);
         }
         let in_flight = state.waiting.len() + usize::from(state.active.is_some());
-        if state
-            .cooldown_saturated_until
-            .is_some_and(|deadline| deadline > now)
-            || state.cooldowns.contains_key(&peer)
+        if state.cooldowns.contains_key(&peer)
             || state.active == Some(peer)
             || state.waiting_set.contains(&peer)
             || in_flight >= self.max_in_flight
@@ -1720,12 +1944,6 @@ impl RemoteProofAdmissionQueue {
 }
 
 fn prune_remote_proof_cooldowns(state: &mut RemoteProofAdmissionState, now: Instant) {
-    if state
-        .cooldown_saturated_until
-        .is_some_and(|deadline| deadline <= now)
-    {
-        state.cooldown_saturated_until = None;
-    }
     while let Some(peer) = state.cooldown_order.front().copied() {
         let expired = state
             .cooldowns
@@ -1798,18 +2016,13 @@ impl Drop for RemoteProofAdmissionPermit {
                     self.queue.wake.notify_all();
                     return;
                 };
-                if state.cooldowns.len() >= MAX_REMOTE_PROOF_COOLDOWNS {
-                    // Every unexpired identity remains binding. Exhausting the
-                    // live-session-sized TTL table rejects all remote proof
-                    // admissions for one full cooldown instead of silently
-                    // letting any untracked failing session retry. The queue
-                    // automatically reopens; lifecycle shutdown remains a
-                    // separate terminal state.
-                    state.cooldown_saturated_until = Some(cooldown_deadline);
-                } else {
-                    state.cooldowns.insert(self.peer, cooldown_deadline);
-                    state.cooldown_order.push_back(self.peer);
+                if state.cooldowns.len() >= MAX_REMOTE_PROOF_COOLDOWNS
+                    && let Some(oldest) = state.cooldown_order.pop_front()
+                {
+                    state.cooldowns.remove(&oldest);
                 }
+                state.cooldowns.insert(self.peer, cooldown_deadline);
+                state.cooldown_order.push_back(self.peer);
             }
         } else {
             state.closing = true;
@@ -1890,11 +2103,24 @@ pub struct BlockPreverifier {
     queue: Arc<ProofVerificationQueue>,
     remote_admission: Arc<RemoteProofAdmissionQueue>,
     reconstruction_queue: Arc<ProofVerificationQueue>,
+    /// Lane for proofs of blocks a sync session fetched on request. Bounded
+    /// separately so prefetching never competes with, or widens, the single
+    /// slot that unsolicited peer submissions share.
+    fetched_queue: Arc<ProofVerificationQueue>,
+    /// Fetched blocks every sync session of this node currently buffers beyond
+    /// the one it is about to submit (see `p2p::PrefetchSlots`).
+    prefetched_block_slots: Arc<AtomicUsize>,
     backend: Arc<RwLock<ProofVerificationBackend>>,
     backend_generation: Arc<AtomicU64>,
     successful_proofs: Arc<Mutex<SuccessfulProofCache>>,
     #[cfg(test)]
     worker_dispatches: Arc<AtomicU64>,
+    #[cfg(test)]
+    prefetched_blocks: Arc<AtomicU64>,
+    #[cfg(test)]
+    replay_state_blocks: Arc<AtomicU64>,
+    #[cfg(test)]
+    branch_replay_plans: Arc<AtomicU64>,
     #[cfg(test)]
     proof_dispatch_delay: Arc<Mutex<Option<Duration>>>,
 }
@@ -1936,6 +2162,7 @@ impl BlockPreverifier {
             ProofProfile::DevnetV2Reference => ProofVerificationBackend::InProcess,
             ProofProfile::ProductionV3 => ProofVerificationBackend::Unavailable,
             ProofProfile::ProductionV4 => ProofVerificationBackend::InProcess,
+            ProofProfile::ProductionV4Direct => ProofVerificationBackend::InProcess,
         };
         Self::with_limits_and_backend(
             verifier,
@@ -1986,11 +2213,23 @@ impl BlockPreverifier {
                 INVALID_REMOTE_PROOF_COOLDOWN,
             )),
             reconstruction_queue: Arc::new(ProofVerificationQueue::new(1, 2, wait_timeout)),
+            fetched_queue: Arc::new(ProofVerificationQueue::new(
+                fetched_proof_verification_workers(),
+                MAX_QUEUED_FETCHED_PROOF_VERIFICATIONS,
+                FETCHED_PROOF_VERIFICATION_QUEUE_TIMEOUT,
+            )),
+            prefetched_block_slots: Arc::new(AtomicUsize::new(0)),
             backend: Arc::new(RwLock::new(backend)),
             backend_generation: Arc::new(AtomicU64::new(0)),
             successful_proofs: Arc::new(Mutex::new(SuccessfulProofCache::default())),
             #[cfg(test)]
             worker_dispatches: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            prefetched_blocks: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            replay_state_blocks: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            branch_replay_plans: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             proof_dispatch_delay: Arc::new(Mutex::new(None)),
         }
@@ -2102,12 +2341,16 @@ impl BlockPreverifier {
         #[cfg(test)]
         self.worker_dispatches.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
-        if let Some(delay) = *self
-            .proof_dispatch_delay
-            .lock()
-            .map_err(|_| NodeError::ProofVerificationQueuePoisoned)?
         {
-            std::thread::sleep(delay);
+            // Copy the delay out so concurrent dispatches do not serialize on
+            // this test-only lock while sleeping.
+            let delay = *self
+                .proof_dispatch_delay
+                .lock()
+                .map_err(|_| NodeError::ProofVerificationQueuePoisoned)?;
+            if let Some(delay) = delay {
+                std::thread::sleep(delay);
+            }
         }
         let backend = self
             .backend
@@ -2128,6 +2371,43 @@ impl BlockPreverifier {
                 None => worker.verify_block(block).map_err(NodeError::from),
             },
         }
+    }
+
+    /// Verifies the proof of a block a sync session fetched on request, through
+    /// the bounded fetched-block lane, into the successful-proof cache. The
+    /// ordered submission that follows finds the cached result and skips the
+    /// scarce verifier; on any failure here it simply verifies the block
+    /// itself and applies the usual accounting, so errors are not reported.
+    /// Shared counter of fetched blocks buffered node-wide by sync sessions.
+    pub(crate) fn prefetched_block_slots(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.prefetched_block_slots)
+    }
+
+    pub(crate) fn prewarm_fetched_proof(&self, block: &Block) -> Result<(), NodeError> {
+        #[cfg(test)]
+        self.prefetched_blocks.fetch_add(1, Ordering::Relaxed);
+        let cache_key = canonical_block_cache_digest(block)?;
+        if self.cached_preverification(cache_key)?.is_some() {
+            return Ok(());
+        }
+        let _permit = self.fetched_queue.acquire()?;
+        self.preverify_replay_cached(block).map(|_| ())
+    }
+
+    /// Reuses only successful process-local proof evidence while reconstructing
+    /// authenticated ancestors. Cache misses still execute the configured
+    /// verifier; neither a durable locator nor a startup snapshot grants proof
+    /// authority. The bounded cache may evict old history, which must be verified
+    /// again rather than treated as a trusted checkpoint.
+    fn preverify_replay_cached(&self, block: &Block) -> Result<PreverifiedBlockProof, NodeError> {
+        let cache_key = canonical_block_cache_digest(block)?;
+        if let Some(preverified) = self.cached_preverification(cache_key)? {
+            return Ok(preverified);
+        }
+        let generation = self.backend_generation.load(Ordering::Acquire);
+        let preverified = self.preverify_unqueued(block, None)?;
+        self.remember_preverification(cache_key, generation, preverified.clone())?;
+        Ok(preverified)
     }
 
     #[cfg(test)]
@@ -2244,6 +2524,7 @@ impl BlockPreverifier {
         self.remote_admission.close();
         self.queue.close();
         self.reconstruction_queue.close();
+        self.fetched_queue.close();
         let worker = match self.backend.write() {
             Ok(mut backend) => {
                 match std::mem::replace(&mut *backend, ProofVerificationBackend::Stopped) {
@@ -2307,6 +2588,9 @@ pub struct NodeStatus {
     pub proof_verification_normal_admission: ProofAdmissionClassTelemetry,
     pub proof_verification_priority_admission: ProofAdmissionClassTelemetry,
     pub proof_verification_remote_admission: ProofAdmissionClassTelemetry,
+    /// The single lane that replays branch state for a block whose parent is
+    /// not the active tip.
+    pub proof_verification_reconstruction_admission: ProofAdmissionClassTelemetry,
     /// Hard bound across active plus waiting remote proof sessions.
     pub proof_verification_remote_admission_capacity: usize,
     /// Independent deadline for one admitted remote session waiting its turn.
@@ -2322,6 +2606,16 @@ pub struct NodeStatus {
     pub storage_healthy: bool,
     pub startup_snapshot_used: bool,
     pub public_peer_mode: bool,
+    /// Newest active blocks kept with full proofs, when pruning is enabled.
+    pub prune_keep_blocks: Option<u64>,
+    /// Height of the newest block stored without its proof.
+    pub pruned_height: Option<u64>,
+    /// Whether every record present at startup has been verified, either by
+    /// the startup scan or by the background history scrub after a fast start.
+    pub history_scrub_complete: bool,
+    pub history_scrub_verified_records: u64,
+    /// The release work rule, for a network that has one.
+    pub work_rule: Option<work_gate::WorkRuleStatus>,
     pub peers: Vec<PeerObservation>,
 }
 
@@ -2353,6 +2647,9 @@ pub struct PeerObservation {
     pub active_connections: usize,
     pub remote_height: Option<u64>,
     pub remote_tip: Option<String>,
+    /// The tip this peer advertises builds on a block this node knows is
+    /// invalid; its height is not a sign that this node is behind.
+    pub on_invalid_chain: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -2372,6 +2669,16 @@ struct PeerObservationRecord {
     active_connections: usize,
     remote_height: Option<u64>,
     remote_tip: Option<[u8; 32]>,
+    /// An advertised tip that was found to build on a known-invalid block.
+    invalid_tip: Option<[u8; 32]>,
+    sync_cursor: Option<[u8; 32]>,
+    relay_cursor: Option<[u8; 32]>,
+}
+
+impl PeerObservationRecord {
+    fn on_invalid_chain(&self) -> bool {
+        self.invalid_tip.is_some() && self.invalid_tip == self.remote_tip
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3269,6 +3576,10 @@ pub struct WalletBalances {
     pub spendable_atoms: String,
     pub immature_atoms: String,
     pub pending_atoms: String,
+    /// Coins in blocks above the validated height, which cannot be spent
+    /// until this node has re-executed those blocks' work. The wallet's own
+    /// change is not counted here.
+    pub verifying_atoms: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -3303,6 +3614,15 @@ pub struct WalletSnapshot {
     pub spendable_utxo_count: usize,
     pub immature_utxo_count: usize,
     pub reserved_utxo_count: usize,
+    pub verifying_utxo_count: usize,
+    /// Every active block up to this height has had its work re-executed;
+    /// `None` on a network without that rule.
+    pub validated_height: Option<u64>,
+    /// Coins in active blocks up to this height are spendable; only on a
+    /// desktop wallet catching up, where it can be above the validated
+    /// height.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_height: Option<u64>,
     pub mempool: WalletMempoolStatus,
     pub history_limit: usize,
     pub history: Vec<WalletHistoryEntry>,
@@ -3321,6 +3641,8 @@ pub struct WalletSendRequest {
 pub struct WalletConsolidateRequest {
     pub fee: String,
     pub max_inputs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fee_basis_points: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -3425,6 +3747,26 @@ impl DataDirLock {
         }
         Ok(Self { _file: file })
     }
+}
+
+/// A second, read-only handle to the block log for a reader thread. It leaves
+/// the retained append handle's sharing rules untouched: the reader grants read
+/// and write sharing itself and asks for no write access, so the node keeps its
+/// exclusive write access and can be reopened after this handle closes.
+fn open_block_log_reader(path: &Path) -> Result<File, NodeError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    options
+        .open(path)
+        .map_err(|source| io_error("open block log for reading", path, source))
 }
 
 fn open_block_log(path: &Path) -> Result<File, NodeError> {
@@ -3550,6 +3892,47 @@ fn verify_retained_block_log_path(file: &File, path: &Path) -> Result<(), NodeEr
     Ok(())
 }
 
+/// A clone of the retained block log for reading without the node lock. The
+/// node counts these so pruning never replaces the log under a reader.
+pub(crate) struct LogReadHandle {
+    file: File,
+    // Declared after `file` so the handle closes before the count drops.
+    _reader: Arc<()>,
+}
+
+impl std::ops::Deref for LogReadHandle {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+
+impl Node {
+    pub(crate) fn clone_log_for_read(&self) -> io::Result<LogReadHandle> {
+        Ok(LogReadHandle {
+            file: self.log.try_clone()?,
+            _reader: Arc::clone(&self.log_readers),
+        })
+    }
+
+    pub(crate) fn log_readers_outstanding(&self) -> bool {
+        Arc::strong_count(&self.log_readers) > 1
+    }
+
+    /// Value of every unspent output. Fees are burned, so this is every coin
+    /// minted so far minus burned fees: the current total supply.
+    pub fn total_supply_atoms(&self) -> u64 {
+        let total: u128 = self
+            .state
+            .utxos()
+            .iter()
+            .map(|(_, output)| u128::from(output.value))
+            .sum();
+        u64::try_from(total).unwrap_or(u64::MAX)
+    }
+}
+
 fn next_node_instance_id() -> Result<u64, NodeError> {
     NEXT_NODE_INSTANCE_ID
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
@@ -3601,6 +3984,35 @@ pub(crate) struct ExchangeCustodyLegacySweepSummary {
     pub legacy_output_count: usize,
 }
 
+/// Where an active-chain transaction lookup last left off for one txid. A
+/// mark is trusted only while its block is still active at that height.
+#[derive(Clone, Copy, Debug)]
+enum TransactionScanMark {
+    Found { height: usize, block_id: [u8; 32] },
+    AbsentThrough { height: usize, block_id: [u8; 32] },
+}
+
+const MAX_TRANSACTION_SCAN_MARKS: usize = 4096;
+
+/// The lookup result for a transaction at active-chain position `height`.
+fn active_transaction_result(
+    active_chain: &[[u8; 32]],
+    height: usize,
+) -> Result<TransactionLookupResult, NodeError> {
+    let confirmations = u64::try_from(active_chain.len() - height).map_err(|_| {
+        NodeError::CorruptLog("active transaction depth does not fit u64".to_owned())
+    })?;
+    Ok(TransactionLookupResult {
+        confirmations,
+        location: TransactionLocation {
+            height: u64::try_from(height).map_err(|_| {
+                NodeError::CorruptLog("active transaction height does not fit u64".to_owned())
+            })?,
+            block_id: active_chain[height],
+        },
+    })
+}
+
 pub struct Node {
     /// Process-local identity used to bind off-lock admissions to this exact
     /// live node value, even if the value inside a shared mutex is replaced.
@@ -3617,12 +4029,37 @@ pub struct Node {
     block_preverifier: BlockPreverifier,
     state: ChainState,
     index: BlockIndex,
+    branch_checkpoints: BranchCheckpointCache,
     explorer_outputs: explorer_address_index::AddressOutputIndex,
     explorer_history_cache: Option<explorer::ExplorerHistoryCache>,
+    /// Confirmed wallet history, scanned once and then extended with only the
+    /// blocks appended since the previous wallet snapshot.
+    wallet_history_cache: Option<wallet_history::WalletHistoryCache>,
+    /// Whole-chain wallet history scan running off the node lock, if any.
+    wallet_history_scan: Option<wallet_history::WalletHistoryScan>,
+    /// Serialize peer disk reads without monopolizing the shared node lock.
+    peer_block_read_lane: Arc<Mutex<()>>,
+    /// The outputs of the active blocks above the validated height, last read
+    /// for a coin the history cache could not place.
+    unchecked_outputs: Mutex<wallet_history::UncheckedOutputsMemo>,
+    #[cfg(test)]
+    wallet_history_inline_scan_bytes: u64,
+    /// Per-txid progress of active-chain transaction lookups, so repeated
+    /// lookups read only blocks added since the last verified scan point.
+    transaction_scan_marks: HashMap<[u8; 32], TransactionScanMark>,
+    /// Blocks read by active-chain transaction lookups, so tests can assert
+    /// that floors, hints and scan marks bound the scan.
+    #[cfg(test)]
+    transaction_lookup_blocks_read: u64,
     /// Monotonically changes after every successful block commit. External
     /// proof admissions bind to this value so branch snapshots cannot be
     /// committed after chain state or fork choice changes.
     chain_revision: u64,
+    /// Records in the retained block log; the ordinal of the next append.
+    /// Unlike `chain_revision` it shrinks when pruning drops side branches.
+    record_count: u64,
+    /// Opt-in proof pruning: full blocks kept below the tip, if enabled.
+    prune_keep_blocks: Option<u64>,
     mempool: BTreeMap<[u8; 32], MempoolEntry>,
     mempool_bytes: usize,
     /// Active exchange-withdrawal reservations, bound to the exact unsigned
@@ -3638,6 +4075,14 @@ pub struct Node {
     exchange_custody_v3_wallet_state: ExchangeCustodyV3WalletState,
     exchange_rpc_active: bool,
     log: File,
+    /// One reference per [`LogReadHandle`] outstanding; pruning replaces the
+    /// log only when none are.
+    log_readers: Arc<()>,
+    /// Incremented whenever the block log file is replaced (a prune swap), so
+    /// work planned against the old file restarts.
+    log_epoch: u64,
+    /// Background verification of the history a fast start did not re-read.
+    history_scrub: history_scrub::Progress,
     /// Digest of the exact last complete block-log record. V2 appends bind to
     /// this value; it advances only after the durable record commits in memory.
     last_record_digest: [u8; 32],
@@ -3650,10 +4095,32 @@ pub struct Node {
     rejected_proof_order: VecDeque<[u8; 32]>,
     rejected_body_digests: HashSet<[u8; 32]>,
     rejected_body_order: VecDeque<[u8; 32]>,
+    /// Of the remembered rejected block ids, those refused because their
+    /// work did not match, and whether two engines agreed. One engine's
+    /// verdict does not mark the peers that serve the block (see
+    /// [`Node::marks_peer_on_invalid_chain`]). Every key is in
+    /// `rejected_proof_ids` and leaves this map when it leaves that set.
+    work_rejections: HashMap<[u8; 32], work_gate::WorkRejectionKind>,
+    /// The release work rule and its engines, if this network has one.
+    work_gate: Option<work_gate::WorkGate>,
+    /// Where the background check reports the peer of a noted block that
+    /// two independent engines found does not match (see
+    /// [`work_gate::WorkBlame`]).
+    work_blame: Vec<std::sync::Weak<dyn work_gate::WorkBlame>>,
+    /// The authenticated model bank the CPU work engine reads (ProductionV4).
+    #[cfg_attr(not(feature = "production-v4"), allow(dead_code))]
+    work_bank: Option<work_gate::WorkBank>,
     public_peer_mode: bool,
     peer_observations: BTreeMap<PeerObservationKey, PeerObservationRecord>,
+    /// Times a peer's advertised tip was newly found to build on a block this
+    /// node knows is invalid.
+    invalid_chain_peer_events: u64,
     #[cfg(test)]
     commit_race_barrier: Option<Arc<CommitRaceBarrier>>,
+    /// Runs once in a shared block admission, with the node unlocked, after
+    /// the work admission and before the commit.
+    #[cfg(test)]
+    after_work_admission: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
     completion_fault_barrier: Option<Arc<CompletionFaultBarrier>>,
     #[cfg(test)]
@@ -3725,13 +4192,135 @@ struct BlockIndex {
     /// index zero.
     active_chain: Vec<[u8; 32]>,
     active_work: U512,
+    /// Chain state at the newest pruned block, when the log is pruned. State
+    /// reconstruction starts here; blocks below it carry no proof.
+    anchor: Option<Arc<PruneAnchor>>,
+}
+
+/// The newest pruned block and the chain state after it.
+struct PruneAnchor {
+    block_id: [u8; 32],
+    height: u64,
+    state: ChainState,
+}
+
+impl std::fmt::Debug for PruneAnchor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PruneAnchor")
+            .field("block_id", &hex::encode(self.block_id))
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
 struct BranchStateCheckpoint {
+    context: BranchStateContext,
     block_id: [u8; 32],
     state: Box<ChainState>,
     path: Vec<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BranchStateContext {
+    node_instance_id: u64,
+    network_id: [u8; 32],
+    fingerprint: [u8; 32],
+    verifier_generation: u64,
+}
+
+#[derive(Debug)]
+struct CachedBranchCheckpoint {
+    checkpoint: BranchStateCheckpoint,
+    anchor: BlockRecordLocator,
+    charge: usize,
+}
+
+#[derive(Debug, Default)]
+struct BranchCheckpointCache {
+    entries: VecDeque<CachedBranchCheckpoint>,
+    charged_bytes: usize,
+}
+
+impl BranchCheckpointCache {
+    fn remove(&mut self, position: usize) -> CachedBranchCheckpoint {
+        let removed = self
+            .entries
+            .remove(position)
+            .expect("checked checkpoint index");
+        self.charged_bytes -= removed.charge;
+        removed
+    }
+
+    /// The entry to drop when room is needed. States of blocks that are not
+    /// on the active chain go first, oldest first: each serves only its own
+    /// branch. Active-chain states follow, lowest first, except that the
+    /// highest one below the tip goes last. A block competing with the tip
+    /// starts from that state; without it the node rebuilds the state by
+    /// replaying the chain from its first retained block.
+    fn victim(&self, active_chain: &[[u8; 32]]) -> usize {
+        let height = |entry: &CachedBranchCheckpoint| {
+            usize::try_from(entry.anchor.height).unwrap_or(usize::MAX)
+        };
+        if let Some(position) = self
+            .entries
+            .iter()
+            .position(|entry| active_chain.get(height(entry)) != Some(&entry.checkpoint.block_id))
+        {
+            return position;
+        }
+        let tip_height = active_chain.len().saturating_sub(1);
+        let below_tip = (0..self.entries.len())
+            .filter(|&position| height(&self.entries[position]) < tip_height)
+            .max_by_key(|&position| height(&self.entries[position]));
+        (0..self.entries.len())
+            .filter(|&position| Some(position) != below_tip)
+            .min_by_key(|&position| height(&self.entries[position]))
+            .or(below_tip)
+            .unwrap_or(0)
+    }
+
+    fn insert(
+        &mut self,
+        checkpoint: BranchStateCheckpoint,
+        anchor: BlockRecordLocator,
+        active_chain: &[[u8; 32]],
+    ) {
+        let Some(charge) = checkpoint_charge(&checkpoint.state, checkpoint.path.capacity()) else {
+            return;
+        };
+        if charge > MAX_BRANCH_STATE_CHECKPOINT_BYTES {
+            return;
+        }
+        if let Some(position) = self
+            .entries
+            .iter()
+            .position(|entry| entry.checkpoint.block_id == checkpoint.block_id)
+        {
+            self.remove(position);
+        }
+        while self.entries.len() >= MAX_BRANCH_STATE_CHECKPOINTS
+            || self.charged_bytes > MAX_BRANCH_STATE_CHECKPOINT_BYTES - charge
+        {
+            self.remove(self.victim(active_chain));
+        }
+        self.charged_bytes += charge;
+        self.entries.push_back(CachedBranchCheckpoint {
+            checkpoint,
+            anchor,
+            charge,
+        });
+    }
+}
+
+fn checkpoint_charge(state: &ChainState, path_capacity: usize) -> Option<usize> {
+    state
+        .estimated_unique_heap_payload_bytes()
+        .ok()?
+        .checked_add(std::mem::size_of::<CachedBranchCheckpoint>())?
+        .checked_add(path_capacity.checked_mul(std::mem::size_of::<[u8; 32]>())?)?
+        .checked_add(128)
 }
 
 #[derive(Debug)]
@@ -3758,6 +4347,7 @@ impl BlockIndex {
             transactions: explorer_index::TransactionIndex::default(),
             addresses: explorer_address_index::AddressHistoryIndex::default(),
             active_chain: vec![genesis],
+            anchor: None,
             active_work: U512::zero(),
         }
     }
@@ -3774,6 +4364,44 @@ impl BlockIndex {
                 .get(&block_id)
                 .map(|entry| entry.cumulative_work)
         }
+    }
+
+    /// Where state reconstruction toward `tip` starts: virtual genesis, or the
+    /// prune anchor when the log is pruned. Returns the base height, its state
+    /// (`None` for genesis) and the active path from genesis to the base.
+    #[allow(clippy::type_complexity)]
+    fn reconstruction_base(
+        &self,
+        tip: [u8; 32],
+    ) -> Result<(u64, Option<Box<ChainState>>, Vec<[u8; 32]>), NodeError> {
+        let Some(anchor) = &self.anchor else {
+            return Ok((0, None, vec![self.genesis]));
+        };
+        let reaches_anchor = self
+            .blocks
+            .get(&tip)
+            .is_some_and(|entry| entry.height() >= anchor.height)
+            && self.ancestor_at_height(tip, anchor.height)? == anchor.block_id;
+        if !reaches_anchor {
+            return Err(NodeError::BelowPrunePoint(tip));
+        }
+        let mut path = vec![self.genesis];
+        path.extend(self.path_to(anchor.block_id)?);
+        Ok((anchor.height, Some(Box::new(anchor.state.clone())), path))
+    }
+
+    /// True when `block_id` is a pruned record other than the anchor, so no
+    /// new block may build on it.
+    fn is_below_prune_point(&self, block_id: [u8; 32]) -> bool {
+        let Some(anchor) = &self.anchor else {
+            return false;
+        };
+        if block_id == self.genesis {
+            return true;
+        }
+        self.blocks.get(&block_id).is_some_and(|entry| {
+            entry.locator.version == BlockRecordVersion::Pruned && block_id != anchor.block_id
+        })
     }
 
     fn path_to(&self, tip: [u8; 32]) -> Result<Vec<[u8; 32]>, NodeError> {
@@ -3805,6 +4433,20 @@ impl BlockIndex {
 
         let position = usize::try_from(self.blocks.get(&block_id)?.height()).ok()?;
         (self.active_chain.get(position).copied() == Some(block_id)).then_some(position)
+    }
+
+    /// Position of the newest block in `block_id`'s ancestry that is on the
+    /// active chain: its own position while it is active, otherwise the fork
+    /// point below it, where the chain it was on and the active chain still
+    /// agree. `None` for an identifier the index does not hold.
+    fn active_ancestor_position(&self, block_id: [u8; 32]) -> Option<usize> {
+        let mut cursor = block_id;
+        loop {
+            if let Some(position) = self.active_position(cursor) {
+                return Some(position);
+            }
+            cursor = self.blocks.get(&cursor)?.parent();
+        }
     }
 
     fn ancestor_at_height(&self, tip: [u8; 32], target_height: u64) -> Result<[u8; 32], NodeError> {
@@ -3871,6 +4513,9 @@ impl BlockIndex {
         require_v2: bool,
     ) -> Result<BranchStatePlan, NodeError> {
         if parent == self.genesis {
+            if self.anchor.is_some() {
+                return Err(NodeError::BelowPrunePoint(parent));
+            }
             if checkpoint.is_some() {
                 return Err(NodeError::StaleBlockAdmission);
             }
@@ -3903,15 +4548,18 @@ impl BlockIndex {
                     && self.blocks.get(&checkpoint.block_id).is_some_and(|entry| {
                         self.ancestor_at_height(parent, entry.height())
                             .is_ok_and(|ancestor| ancestor == checkpoint.block_id)
+                    })
+                    && self.anchor.as_ref().is_none_or(|anchor| {
+                        self.blocks[&checkpoint.block_id].height() >= anchor.height
                     });
                 if usable {
                     let height = self.blocks[&checkpoint.block_id].height();
                     (height, Some(checkpoint.state), checkpoint.path)
                 } else {
-                    (0, None, vec![self.genesis])
+                    self.reconstruction_base(parent)?
                 }
             }
-            None => (0, None, vec![self.genesis]),
+            None => self.reconstruction_base(parent)?,
         };
         let end_height = parent_height
             .min(base_height.saturating_add(MAX_EXTERNAL_RECONSTRUCTION_BLOCKS_PER_SLICE as u64));
@@ -3931,7 +4579,9 @@ impl BlockIndex {
                 ));
             }
             let block =
-                read_indexed_block(log, log_path, &indexed, block_id, network_id, require_v2)?;
+                read_indexed_block(log, log_path, &indexed, block_id, network_id, require_v2)?
+                    .into_full()
+                    .ok_or(NodeError::BlockProofPruned(block_id))?;
             replay.push(BranchReplayBlock { indexed, block });
         }
         Ok(BranchStatePlan {
@@ -3963,10 +4613,26 @@ struct PreparedBlock {
     activation_chain: Option<Vec<[u8; 32]>>,
     candidate: ValidatedCandidate,
     transaction_ids: Vec<[u8; 32]>,
-    address_entries: Vec<([u8; 32], explorer_address_index::AddressLocation)>,
+    address_entries: Vec<explorer_address_index::AddressEntry>,
 }
 
 impl PreparedBlock {
+    fn into_parent_checkpoint(self, context: BranchStateContext) -> Option<BranchStateCheckpoint> {
+        let ValidatedCandidate::Branch { state, .. } = self.candidate else {
+            return None;
+        };
+        let mut path = self.activation_chain?;
+        if path.pop() != Some(self.block_id) || state.tip() != self.parent {
+            return None;
+        }
+        Some(BranchStateCheckpoint {
+            context,
+            block_id: self.parent,
+            state,
+            path,
+        })
+    }
+
     fn validated_block(&self) -> &ValidatedBlock {
         match &self.candidate {
             ValidatedCandidate::Active(validated)
@@ -4001,6 +4667,7 @@ enum AdmissionStateSnapshot {
 /// mutex. Completing this value never touches live node state.
 pub(crate) struct ExternalBlockAdmissionWork {
     node_instance_id: u64,
+    checkpoint_context: BranchStateContext,
     revision: u64,
     block_id: [u8; 32],
     parent: [u8; 32],
@@ -4018,6 +4685,7 @@ pub(crate) struct ExternalBlockAdmissionWork {
 /// node mutex. The external worker capability is still required separately.
 #[derive(Debug)]
 pub(crate) struct ExternalBlockAdmission {
+    checkpoint_context: BranchStateContext,
     revision: u64,
     block_id: [u8; 32],
     parent: [u8; 32],
@@ -4029,6 +4697,90 @@ pub(crate) struct ExternalBlockAdmission {
 enum ExternalBlockAdmissionProgress {
     Ready(ExternalBlockAdmission),
     Checkpoint { checkpoint: BranchStateCheckpoint },
+}
+
+impl ExternalBlockAdmissionProgress {
+    fn into_checkpoint(self) -> Option<BranchStateCheckpoint> {
+        match self {
+            Self::Checkpoint { checkpoint } => Some(checkpoint),
+            Self::Ready(admission) => {
+                let state = admission.branch_state?;
+                let mut path = admission.activation_chain?;
+                if path.pop() != Some(admission.block_id) || state.tip() != admission.parent {
+                    return None;
+                }
+                Some(BranchStateCheckpoint {
+                    context: admission.checkpoint_context,
+                    block_id: admission.parent,
+                    state,
+                    path,
+                })
+            }
+        }
+    }
+}
+
+/// A canceled request may preserve completed ancestor state, never its right
+/// to commit a candidate. Cleanup is best-effort and never waits for Node.
+struct PendingExternalAdmission {
+    shared: Arc<Mutex<Node>>,
+    progress: Option<ExternalBlockAdmissionProgress>,
+}
+
+/// Covers the interval after a cache checkout but before a replay slice can
+/// complete, including reconstruction-queue failure and request cancellation.
+struct PendingExternalWork {
+    shared: Arc<Mutex<Node>>,
+    work: Option<ExternalBlockAdmissionWork>,
+}
+
+impl Drop for PendingExternalWork {
+    fn drop(&mut self) {
+        let Some(work) = self.work.take() else {
+            return;
+        };
+        let AdmissionStateSnapshot::Branch(plan) = work.state_snapshot else {
+            return;
+        };
+        let Some(state) = plan.base else {
+            return;
+        };
+        let checkpoint = BranchStateCheckpoint {
+            context: work.checkpoint_context,
+            block_id: state.tip(),
+            state,
+            path: plan.path,
+        };
+        return_branch_checkpoint(&self.shared, checkpoint);
+    }
+}
+
+/// Cleanup never blocks indefinitely on Node (the dropping thread may itself
+/// hold it), but a busy lock is retried briefly instead of discarding the
+/// completed replay progress on the first contended attempt.
+fn return_branch_checkpoint(shared: &Arc<Mutex<Node>>, checkpoint: BranchStateCheckpoint) {
+    let deadline = Instant::now() + BRANCH_CHECKPOINT_RETURN_WAIT;
+    loop {
+        match shared.try_lock() {
+            Ok(mut node) => {
+                node.remember_branch_checkpoint(checkpoint);
+                return;
+            }
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+impl Drop for PendingExternalAdmission {
+    fn drop(&mut self) {
+        let Some(checkpoint) = self.progress.take().and_then(|p| p.into_checkpoint()) else {
+            return;
+        };
+        return_branch_checkpoint(&self.shared, checkpoint);
+    }
 }
 
 #[cfg(test)]
@@ -4080,6 +4832,7 @@ impl ExternalBlockAdmissionWork {
                     let block_id = state.tip();
                     return Ok(ExternalBlockAdmissionProgress::Checkpoint {
                         checkpoint: BranchStateCheckpoint {
+                            context: self.checkpoint_context,
                             block_id,
                             state: Box::new(state),
                             path,
@@ -4116,6 +4869,7 @@ impl ExternalBlockAdmissionWork {
         });
         Ok(ExternalBlockAdmissionProgress::Ready(
             ExternalBlockAdmission {
+                checkpoint_context: self.checkpoint_context,
                 revision: self.revision,
                 block_id: self.block_id,
                 parent: self.parent,
@@ -4125,6 +4879,75 @@ impl ExternalBlockAdmissionWork {
             },
         ))
     }
+}
+
+/// Proof checks of replayed fork blocks are independent of each other, so a
+/// slice's uncached proofs are verified concurrently into the successful-proof
+/// cache before the ordered replay. The ordered replay still obtains every
+/// proof through `preverify_replay_cached` and handles all failures itself;
+/// errors here are deliberately ignored.
+/// Workers for the fetched-block proof lane: all but one core, at most
+/// `MAX_PARALLEL_FETCHED_PROOF_VERIFICATIONS`, never fewer than one.
+fn fetched_proof_verification_workers() -> usize {
+    thread::available_parallelism()
+        .map_or(1, usize::from)
+        .saturating_sub(1)
+        .clamp(1, MAX_PARALLEL_FETCHED_PROOF_VERIFICATIONS)
+}
+
+/// Verifies the proofs of blocks one sync session fetched, concurrently, into
+/// the successful-proof cache before they are submitted in order. Bounded by
+/// the node-wide fetched-block lane; failures are left to the ordered
+/// submission, which verifies and accounts for the block itself.
+pub(crate) fn prewarm_fetched_proofs(block_preverifier: &BlockPreverifier, blocks: &[Block]) {
+    if blocks.len() < 2 {
+        return;
+    }
+    let workers = fetched_proof_verification_workers().min(blocks.len());
+    if workers < 2 {
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(block) = blocks.get(index) else {
+                        break;
+                    };
+                    let _ = block_preverifier.prewarm_fetched_proof(block);
+                }
+            });
+        }
+    });
+}
+
+fn prewarm_replay_proofs(block_preverifier: &BlockPreverifier, replay: &[BranchReplayBlock]) {
+    if replay.len() < 2 {
+        return;
+    }
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_PARALLEL_REPLAY_PROOF_VERIFICATIONS)
+        .min(replay.len());
+    if workers < 2 {
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(entry) = replay.get(index) else {
+                        break;
+                    };
+                    let _ = block_preverifier.preverify_replay_cached(&entry.block);
+                }
+            });
+        }
+    });
 }
 
 fn complete_branch_state_plan(
@@ -4138,6 +4961,7 @@ fn complete_branch_state_plan(
         None => ChainState::new(params, verifier.clone())?,
     };
     let mut path = plan.path;
+    prewarm_replay_proofs(block_preverifier, &plan.replay);
     for replay in plan.replay {
         let entry = replay.indexed;
         let block = replay.block;
@@ -4157,14 +4981,15 @@ fn complete_branch_state_plan(
         let context = BlockValidationContext {
             now_unix_seconds: entry.accepted_at(),
         };
-        // This reconstruction path exists only for externally admitted
-        // ProductionV3 side branches. Never recover proof authority from the
-        // index: freshly preverify the exact locator-backed block each time.
-        let preverified = match block_preverifier.preverify_unqueued(&block, None) {
+        // Never recover proof authority from the index. Reuse only an exact
+        // successful process-local capability, or verify the locator-backed
+        // block on a cache miss. Retaining successful evidence lets a later
+        // request make progress after an earlier replay loses its checkpoint.
+        let preverified = match block_preverifier.preverify_replay_cached(&block) {
             Ok(preverified) => preverified,
             Err(NodeError::ProofVerifierWorker(VerifierWorkerError::ProofRejected(error))) => {
                 return Err(NodeError::CorruptLog(format!(
-                    "indexed production block proof is rejected during fresh fork replay: {error}"
+                    "indexed production block proof is rejected during fork replay: {error}"
                 )));
             }
             Err(error) => return Err(error),
@@ -4173,7 +4998,7 @@ fn complete_branch_state_plan(
             .validate_block_preverified(&block, context, &preverified)
             .map_err(|error| {
                 NodeError::CorruptLog(format!(
-                    "captured production fork block fails freshly preverified replay: {error}"
+                    "captured production fork block fails preverified replay: {error}"
                 ))
             })?;
         state.commit_validated(validated).map_err(|error| {
@@ -4181,6 +5006,10 @@ fn complete_branch_state_plan(
                 "captured production fork block cannot commit during replay: {error}"
             ))
         })?;
+        #[cfg(test)]
+        block_preverifier
+            .replay_state_blocks
+            .fetch_add(1, Ordering::Relaxed);
         let successor_header = state.successor_header_preflight().map_err(|error| {
             NodeError::CorruptLog(format!(
                 "captured production fork successor state is invalid: {error}"
@@ -4228,7 +5057,35 @@ fn network_params_and_verifier_with_launch(
     production_v4_artifacts: Option<&ProductionV4VerifierArtifacts>,
     launch: Option<&mainnet_runtime::AuthenticatedMainnetRuntime>,
 ) -> Result<(NetworkParams, ConsensusPowVerifier), NodeError> {
+    network_params_verifier_and_work_bank_with_launch(
+        profile,
+        production_v3_record,
+        production_v4_artifacts,
+        launch,
+    )
+    .map(|(params, verifier, _)| (params, verifier))
+}
+
+/// Also returns, for ProductionV4, the model bank file and what the
+/// verifier's single authenticated pass over it captured, for the work
+/// engines.
+fn network_params_verifier_and_work_bank_with_launch(
+    profile: NetworkProfile,
+    production_v3_record: Option<&ProductionV3VerifierRecord>,
+    production_v4_artifacts: Option<&ProductionV4VerifierArtifacts>,
+    launch: Option<&mainnet_runtime::AuthenticatedMainnetRuntime>,
+) -> Result<
+    (
+        NetworkParams,
+        ConsensusPowVerifier,
+        Option<work_gate::WorkBank>,
+    ),
+    NodeError,
+> {
     mainnet_runtime::require_authenticated_profile(profile, launch)?;
+    // Only a ProductionV4 build reads a model bank.
+    #[cfg_attr(not(feature = "production-v4"), allow(unused_mut))]
+    let mut work_bank = None;
     let verifier = match profile.proof {
         ProofProfile::DevnetV2Reference => {
             if production_v3_record.is_some() || production_v4_artifacts.is_some() {
@@ -4271,7 +5128,7 @@ fn network_params_and_verifier_with_launch(
                 return Err(NodeError::ProductionV3Unavailable);
             }
         }
-        ProofProfile::ProductionV4 => {
+        ProofProfile::ProductionV4 | ProofProfile::ProductionV4Direct => {
             if production_v3_record.is_some() {
                 return Err(NodeError::ProductionV3ArtifactsUnexpected);
             }
@@ -4307,12 +5164,27 @@ fn network_params_and_verifier_with_launch(
 
                 let mut bank_reader =
                     open_production_v4_pinned_reader(&artifacts.bank, pins.bank, "model bank")?;
-                let verifier = ConsensusPowVerifier::v4_candidate_for_network(
-                    profile.network_id,
-                    record,
-                    BufReader::with_capacity(64 * 1024 * 1024, &mut bank_reader),
-                )?;
+                let (verifier, identity) =
+                    ConsensusPowVerifier::v4_candidate_for_network_with_layer_roots(
+                        profile.network_id,
+                        record,
+                        BufReader::with_capacity(64 * 1024 * 1024, &mut bank_reader),
+                    )?;
+                // The same open file, so the work engines read the bytes
+                // this pass authenticated, whatever happens to the path.
+                let bank_file = bank_reader.inner.try_clone().map_err(|source| {
+                    io_error(
+                        "keep the ProductionV4 model bank open",
+                        &artifacts.bank,
+                        source,
+                    )
+                })?;
                 bank_reader.verify_pin(pins.bank, "model bank")?;
+                work_bank = Some(work_gate::WorkBank {
+                    file: bank_file,
+                    path: artifacts.bank.clone(),
+                    identity,
+                });
                 verifier
             }
             #[cfg(not(feature = "production-v4"))]
@@ -4323,7 +5195,7 @@ fn network_params_and_verifier_with_launch(
         }
     };
     let params = network_params_from_pow_with_launch(profile, verifier.parameters(), launch)?;
-    Ok((params, verifier))
+    Ok((params, verifier, work_bank))
 }
 
 #[cfg(feature = "production-v4")]
@@ -4509,7 +5381,7 @@ pub(crate) fn thin_miner_network_params() -> Result<NetworkParams, NodeError> {
     match COMPILED_NETWORK_PROFILE.proof {
         ProofProfile::DevnetV2Reference => network_params_for_profile(COMPILED_NETWORK_PROFILE),
         ProofProfile::ProductionV3 => Err(NodeError::ProductionV3Unavailable),
-        ProofProfile::ProductionV4 => {
+        ProofProfile::ProductionV4 | ProofProfile::ProductionV4Direct => {
             #[cfg(feature = "production-v4")]
             {
                 network_params_from_pow(
@@ -4540,16 +5412,22 @@ pub fn default_miner_destination() -> [u8; 32] {
         .into()
 }
 
+/// Prefix of checksummed addresses on the network this binary was built for:
+/// `cmfd` on mainnet, `tcmfd` on every test network.
+pub fn address_hrp() -> &'static str {
+    address::hrp_for_network(COMPILED_NETWORK_PROFILE.short_name())
+}
+
+/// Reads a key destination given as a checksummed address of this network or
+/// as 64 hex digits in either case, and checks that it is an x-only key.
+fn parse_key_destination(value: &str) -> Option<[u8; 32]> {
+    address::decode_any_case_hex(address_hrp(), value)
+        .ok()
+        .map(|(key, _)| key)
+}
+
 pub fn parse_miner_destination(value: &str) -> Result<[u8; 32], NodeError> {
-    if value.len() != 64 {
-        return Err(NodeError::InvalidMinerDestination);
-    }
-    let bytes = hex::decode(value).map_err(|_| NodeError::InvalidMinerDestination)?;
-    let destination: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| NodeError::InvalidMinerDestination)?;
-    VerifyingKey::from_bytes(&destination).map_err(|_| NodeError::InvalidMinerDestination)?;
-    Ok(destination)
+    parse_key_destination(value).ok_or(NodeError::InvalidMinerDestination)
 }
 
 pub fn unix_time_seconds() -> Result<u64, NodeError> {
@@ -4557,6 +5435,11 @@ pub fn unix_time_seconds() -> Result<u64, NodeError> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| NodeError::InvalidSystemTime)?
         .as_secs())
+}
+
+/// Milliseconds since `started_at`, for the startup phase log lines.
+fn startup_elapsed_ms(started_at: std::time::Instant) -> u64 {
+    u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Builds the deterministic RCNet-1 block-one qualification template entirely
@@ -4706,13 +5589,19 @@ fn build_template_from_state(
     now_unix_seconds: u64,
     transactions: Vec<Transaction>,
 ) -> Result<BlockTemplate, NodeError> {
-    VerifyingKey::from_bytes(&miner_destination).map_err(|_| NodeError::InvalidMinerDestination)?;
+    VerifyingKey::from_slice(&miner_destination).map_err(|_| NodeError::InvalidMinerDestination)?;
     let earliest = state
         .median_time_past()
         .checked_add(1)
         .ok_or(NodeError::TemplateTimeUnavailable)?;
+    let local_future_offset =
+        if cmfd_consensus::mainnet_network::is_mainnet_network(params.network_id) {
+            params.max_future_offset_secs.min(3 * 60)
+        } else {
+            params.max_future_offset_secs
+        };
     let latest = now_unix_seconds
-        .checked_add(params.max_future_offset_secs)
+        .checked_add(local_future_offset)
         .ok_or(NodeError::TemplateTimeUnavailable)?;
     let timestamp = now_unix_seconds.max(earliest);
     if timestamp > latest {
@@ -4743,6 +5632,51 @@ fn build_template_from_state(
         transactions,
         total_fees_burned: validation.total_burned_fees,
     })
+}
+
+/// A canonical transaction that moved coins from a sponsor key into the pool
+/// wallet: an input witnessed by `sponsor`, no input witnessed by the wallet
+/// key, and `amount_atoms` across its outputs locked to the wallet key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SponsorTransfer {
+    pub txid: [u8; 32],
+    pub height: u64,
+    pub amount_atoms: u64,
+}
+
+/// Where an active-chain transaction can be: `height` on the active chain and
+/// the block identifier there, so a stored location is verified against the
+/// chain in one lookup instead of a block scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransactionLocation {
+    pub height: u64,
+    pub block_id: [u8; 32],
+}
+
+/// Bounds for one transaction lookup: the transaction was created at
+/// `floor_height`, so no block below it is read on its behalf, and `hint` is
+/// where the caller last saw it (verified first; a stale hint falls back to
+/// the bounded scan).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransactionLookup {
+    pub floor_height: u64,
+    pub hint: Option<TransactionLocation>,
+}
+
+/// A transaction found on the active chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransactionLookupResult {
+    pub confirmations: u64,
+    pub location: TransactionLocation,
+}
+
+/// The outcome of [`Node::active_transaction_lookups`]: every transaction
+/// found, and the active tip the scan ran against so a caller can record an
+/// absent transaction as "absent through this tip" and bound its next lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactionLookupOutcome {
+    pub found: HashMap<[u8; 32], TransactionLookupResult>,
+    pub scanned_tip: TransactionLocation,
 }
 
 impl Node {
@@ -5025,12 +5959,31 @@ impl Node {
         exchange_withdrawal_security: Option<&ExchangeWithdrawalSecurityConfig>,
         launch: Option<&mainnet_runtime::AuthenticatedMainnetRuntime>,
     ) -> Result<Self, NodeError> {
-        let (params, verifier) = network_params_and_verifier_with_launch(
+        let started_at = std::time::Instant::now();
+        let (params, verifier, work_bank) = network_params_verifier_and_work_bank_with_launch(
             profile,
             production_v3_record,
             production_v4_artifacts,
             launch,
         )?;
+        tracing::info!(
+            elapsed_ms = startup_elapsed_ms(started_at),
+            "startup: proof inputs authenticated"
+        );
+        // A compiled work checkpoint that does not match its digest refuses
+        // the open here rather than panicking when the rule is first built.
+        if profile.proof.is_forgematrix_v4() {
+            cmfd_consensus::forgematrix_v4_work_rule_checked(params.network_id).map_err(
+                |error| {
+                    tracing::error!(
+                        target: "work_rule",
+                        %error,
+                        "the compiled work checkpoint is inconsistent; refusing to open"
+                    );
+                    NodeError::ProductionV4ArtifactIdentityMismatch("work checkpoint")
+                },
+            )?;
+        }
         let block_preverifier = BlockPreverifier::new(verifier.clone(), profile.proof);
         let external_replay = verifier_worker.is_some();
         if let Some(config) = verifier_worker {
@@ -5040,6 +5993,10 @@ impl Node {
         }
         let data_dir = data_dir.as_ref().to_path_buf();
         let lock = DataDirLock::acquire(&data_dir)?;
+        tracing::info!(
+            elapsed_ms = startup_elapsed_ms(started_at),
+            "startup: data directory locked"
+        );
         let exchange_withdrawal_security = exchange_withdrawal_security
             .map(|config| exchange_withdrawal::LoadedWithdrawalSecurity::load(config, &data_dir))
             .transpose()
@@ -5066,15 +6023,36 @@ impl Node {
             &log_path,
             wallet_passphrase,
         )?;
+        tracing::info!(
+            elapsed_ms = startup_elapsed_ms(started_at),
+            "startup: wallet key loaded"
+        );
 
+        startup_progress::report(startup_progress::Phase::LoadingSnapshot, 0, None);
         let restored =
             startup_snapshot::load_startup_snapshot(&data_dir, &log, &log_path, params, &verifier)?;
-        let (state, index, replay, startup_snapshot_used) = match restored {
-            Some(restored) => (restored.state, restored.index, restored.replay, true),
+        let (state, index, replay, startup_snapshot_used, history_verified) = match restored {
+            Some(mut restored) => {
+                attach_prune_anchor(&data_dir, &mut restored.index, params, &verifier)?;
+                let verified = restored.history_verified;
+                (
+                    restored.state,
+                    restored.index,
+                    restored.replay,
+                    true,
+                    verified,
+                )
+            }
             None => {
+                let replay_started_at = std::time::Instant::now();
+                tracing::info!(
+                    log_bytes = log.metadata().map_or(0, |metadata| metadata.len()),
+                    "startup: no startup snapshot matches the block log; replaying all of it, which checks every stored proof again"
+                );
                 let mut state = ChainState::new(params, verifier.clone())?;
                 let mut index = BlockIndex::new(params.genesis_hash);
                 let replay = replay_log(
+                    &data_dir,
                     &log,
                     &log_path,
                     &mut state,
@@ -5083,7 +6061,13 @@ impl Node {
                     params,
                     external_replay.then_some(&block_preverifier),
                 )?;
-                (state, index, replay, false)
+                tracing::info!(
+                    records = replay.record_count,
+                    log_bytes = replay.log_length,
+                    seconds = replay_started_at.elapsed().as_secs_f64(),
+                    "startup: block log replayed"
+                );
+                (state, index, replay, false, true)
             }
         };
         if metadata != MetadataState::Current {
@@ -5123,9 +6107,21 @@ impl Node {
             block_preverifier,
             state,
             index,
+            branch_checkpoints: BranchCheckpointCache::default(),
             explorer_outputs,
             explorer_history_cache: None,
+            wallet_history_cache: None,
+            wallet_history_scan: None,
+            peer_block_read_lane: Arc::new(Mutex::new(())),
+            unchecked_outputs: Mutex::new(wallet_history::UncheckedOutputsMemo::default()),
+            #[cfg(test)]
+            wallet_history_inline_scan_bytes: wallet_history::INLINE_SCAN_BYTES,
+            transaction_scan_marks: HashMap::new(),
+            #[cfg(test)]
+            transaction_lookup_blocks_read: 0,
             chain_revision,
+            record_count: replay.record_count,
+            prune_keep_blocks: None,
             mempool: BTreeMap::new(),
             mempool_bytes: 0,
             exchange_withdrawal_reservations: HashMap::new(),
@@ -5133,6 +6129,13 @@ impl Node {
             exchange_custody_v3_wallet_state,
             exchange_rpc_active: false,
             log,
+            log_readers: Arc::new(()),
+            log_epoch: 0,
+            history_scrub: if history_verified || replay.record_count == 0 {
+                history_scrub::Progress::verified(replay.record_count)
+            } else {
+                history_scrub::Progress::default()
+            },
             last_record_digest: replay.last_record_digest,
             block_log_length: replay.log_length,
             storage_faulted: false,
@@ -5141,10 +6144,20 @@ impl Node {
             rejected_proof_order: VecDeque::new(),
             rejected_body_digests: HashSet::new(),
             rejected_body_order: VecDeque::new(),
+            work_rejections: HashMap::new(),
+            work_gate: work_gate::WorkGate::compiled(
+                profile.proof.is_forgematrix_v4(),
+                params.network_id,
+            ),
+            work_blame: Vec::new(),
+            work_bank,
             public_peer_mode: false,
             peer_observations: BTreeMap::new(),
+            invalid_chain_peer_events: 0,
             #[cfg(test)]
             commit_race_barrier: None,
+            #[cfg(test)]
+            after_work_admission: None,
             #[cfg(test)]
             completion_fault_barrier: None,
             #[cfg(test)]
@@ -5169,6 +6182,16 @@ impl Node {
         if !startup_snapshot_used {
             let _ = node.persist_startup_snapshot();
         }
+        // Keep the next start fast; the cache covers every current record.
+        let _ = node.persist_index_cache();
+        node.remember_active_branch_checkpoint(true);
+        tracing::info!(
+            elapsed_ms = startup_elapsed_ms(started_at),
+            records = node.record_count,
+            startup_snapshot_used,
+            history_verified,
+            "startup: node open"
+        );
         Ok(node)
     }
 
@@ -5179,10 +6202,17 @@ impl Node {
     /// Writes a two-slot, locally authenticated startup snapshot.
     ///
     /// The canonical state and every retained fork locator are bound to the
-    /// exact log extent. Restart authenticates the complete retained record
-    /// chain before using this cache; an ineligible cache falls back to replay.
+    /// exact log extent. Restart authenticates the terminal record and the
+    /// records the index cache does not cover, and the background history
+    /// scrub re-checks the rest; an ineligible cache falls back to replay.
     pub fn persist_startup_snapshot(&self) -> Result<(), NodeError> {
         startup_snapshot::persist_startup_snapshot(self)
+    }
+
+    /// Saves the transaction and address location indexes bound to the
+    /// newest record, so the next start reads only newer records.
+    pub fn persist_index_cache(&self) -> Result<(), NodeError> {
+        startup_snapshot::persist_index_cache(self)
     }
 
     fn latch_authenticated_storage_failure<T>(
@@ -5258,8 +6288,12 @@ impl Node {
     /// Permanently closes proof admission and terminates the current external
     /// verifier generation. Service owners call this before joining RPC/P2P
     /// threads so queued requests cannot restart a worker during shutdown.
+    /// It also closes the work lane, which ends a running block work check.
     pub fn shutdown_proof_verifier(&self) {
         self.block_preverifier.shutdown();
+        if let Some(gate) = self.work_gate.as_ref() {
+            gate.close_lane();
+        }
     }
 
     /// Enables hash-pinned, killable proof verification for Devnet testing.
@@ -5274,10 +6308,96 @@ impl Node {
             return Err(match self.profile.proof {
                 ProofProfile::ProductionV3 => NodeError::ProductionV3Unavailable,
                 ProofProfile::ProductionV4 => NodeError::ProductionV4Unavailable,
+                ProofProfile::ProductionV4Direct => NodeError::ProductionV4Unavailable,
                 ProofProfile::DevnetV2Reference => unreachable!(),
             });
         }
         install_external_proof_verifier(self.profile, &self.block_preverifier, config)
+    }
+
+    /// Block identifier of the active chain at `height`, if that height exists.
+    pub(crate) fn active_block_id_at(&self, height: u64) -> Option<[u8; 32]> {
+        usize::try_from(height)
+            .ok()
+            .and_then(|height| self.index.active_chain.get(height).copied())
+    }
+
+    /// Sponsor transfers into the pool wallet in canonical blocks at heights
+    /// `from_height..=to_height`, clamped to the active chain, in chain order.
+    /// A transaction qualifies when a key input is witnessed by `sponsor`, no
+    /// key input is witnessed by the wallet key (so the pool's own payouts and
+    /// change never count), and it has outputs locked to the wallet key that
+    /// are spendable at the block's own height; the transfer amount is the
+    /// sum of those outputs. Each block is read once.
+    pub(crate) fn sponsor_transfers_to_wallet(
+        &mut self,
+        sponsor: [u8; 32],
+        from_height: u64,
+        to_height: u64,
+    ) -> Result<Vec<SponsorTransfer>, NodeError> {
+        let wallet = self.wallet_destination();
+        let result = (|| {
+            let mut transfers = Vec::new();
+            // Height zero is the virtual genesis anchor and has no block.
+            let Some(tip) = self.index.active_chain.len().checked_sub(1) else {
+                return Ok(transfers);
+            };
+            let Ok(from) = usize::try_from(from_height.max(1)) else {
+                return Ok(transfers);
+            };
+            let to = usize::try_from(to_height).unwrap_or(usize::MAX).min(tip);
+            for height in from..=to {
+                let block_id = self.index.active_chain[height];
+                let indexed = self.index.blocks.get(&block_id).cloned().ok_or_else(|| {
+                    NodeError::CorruptLog(
+                        "sponsor transfer lookup refers to an absent block".to_owned(),
+                    )
+                })?;
+                let block = read_indexed_block(
+                    &self.log,
+                    &self.data_dir.join(BLOCK_LOG_FILE),
+                    &indexed,
+                    block_id,
+                    self.params.network_id,
+                    matches!(self.profile.proof, ProofProfile::ProductionV3),
+                )?;
+                for transaction in &block.transactions {
+                    let (mut sponsor_signed, mut wallet_signed) = (false, false);
+                    for input in &transaction.inputs {
+                        if let InputWitness::Key { public_key, .. } = &input.witness {
+                            sponsor_signed |= *public_key == sponsor;
+                            wallet_signed |= *public_key == wallet;
+                        }
+                    }
+                    if !sponsor_signed || wallet_signed {
+                        continue;
+                    }
+                    // A time-locked output is not a mature wallet asset yet,
+                    // so it never funds the reserve.
+                    let amount_atoms = transaction
+                        .outputs
+                        .iter()
+                        .filter(|output| {
+                            output.lock == OutputLock::Key(wallet)
+                                && output.spendable_height <= height as u64
+                        })
+                        .try_fold(0_u64, |sum, output| sum.checked_add(output.value))
+                        .ok_or_else(|| {
+                            NodeError::CorruptLog("sponsor transfer amount overflow".to_owned())
+                        })?;
+                    if amount_atoms == 0 {
+                        continue;
+                    }
+                    transfers.push(SponsorTransfer {
+                        txid: transaction.txid(),
+                        height: height as u64,
+                        amount_atoms,
+                    });
+                }
+            }
+            Ok(transfers)
+        })();
+        self.latch_authenticated_storage_failure(result)
     }
 
     pub fn wallet_destination(&self) -> [u8; 32] {
@@ -5413,6 +6533,11 @@ impl Node {
         let proof_queue_telemetry = self.block_preverifier.queue.telemetry()?;
         let proof_verification_remote_admission =
             self.block_preverifier.remote_admission.telemetry()?;
+        let proof_verification_reconstruction_admission = self
+            .block_preverifier
+            .reconstruction_queue
+            .telemetry()?
+            .normal;
         let (
             proof_verification_mode,
             proof_verification_timeout_ms,
@@ -5450,6 +6575,7 @@ impl Node {
             proof_verification_normal_admission: proof_queue_telemetry.normal,
             proof_verification_priority_admission: proof_queue_telemetry.priority,
             proof_verification_remote_admission,
+            proof_verification_reconstruction_admission,
             proof_verification_remote_admission_capacity: self
                 .block_preverifier
                 .remote_admission
@@ -5474,6 +6600,11 @@ impl Node {
             storage_healthy: !self.storage_faulted,
             startup_snapshot_used: self.startup_snapshot_used,
             public_peer_mode: self.public_peer_mode,
+            prune_keep_blocks: self.prune_keep_blocks,
+            pruned_height: self.prune_height(),
+            history_scrub_complete: self.history_scrub.complete,
+            history_scrub_verified_records: self.history_scrub.verified_records,
+            work_rule: self.work_rule_status(),
             peers: self.peer_observations(),
         })
     }
@@ -5508,6 +6639,54 @@ impl Node {
         record.successful_sessions = record.successful_sessions.saturating_add(1);
         record.remote_height = Some(remote_height);
         record.remote_tip = Some(remote_tip);
+    }
+
+    /// Notes that the tip a peer advertised builds on a block this node knows
+    /// is invalid, until the peer advertises another tip.
+    pub(crate) fn record_peer_on_invalid_chain(
+        &mut self,
+        direction: PeerDirection,
+        address: String,
+        remote_height: u64,
+        remote_tip: [u8; 32],
+        now: u64,
+    ) {
+        let Some(record) = self.peer_observation_mut(direction, address, now) else {
+            return;
+        };
+        record.last_seen = now;
+        record.remote_height = Some(remote_height);
+        record.remote_tip = Some(remote_tip);
+        let newly = record.invalid_tip != Some(remote_tip);
+        record.invalid_tip = Some(remote_tip);
+        if newly {
+            self.invalid_chain_peer_events = self.invalid_chain_peer_events.saturating_add(1);
+        }
+    }
+
+    /// Times a peer's advertised tip was newly found to build on a block this
+    /// node knows is invalid.
+    pub fn invalid_chain_peer_events(&self) -> u64 {
+        self.invalid_chain_peer_events
+    }
+
+    /// Peers whose advertised tip builds on a block this node knows is
+    /// invalid.
+    pub fn peers_on_invalid_chain(&self) -> usize {
+        self.peer_observations
+            .values()
+            .filter(|record| record.on_invalid_chain())
+            .count()
+    }
+
+    /// Forgets the peers whose last session failed and that have no open
+    /// connection, and returns how many. A forgotten peer is listed again on
+    /// its next session.
+    pub fn clear_failed_peers(&mut self) -> usize {
+        let before = self.peer_observations.len();
+        self.peer_observations
+            .retain(|_, record| record.active_connections > 0 || record.last_attempt_succeeded);
+        before - self.peer_observations.len()
     }
 
     pub(crate) fn record_peer_ended(
@@ -5564,6 +6743,9 @@ impl Node {
                     active_connections: 0,
                     remote_height: None,
                     remote_tip: None,
+                    invalid_tip: None,
+                    sync_cursor: None,
+                    relay_cursor: None,
                 }),
         )
     }
@@ -5590,6 +6772,7 @@ impl Node {
                 active_connections: record.active_connections,
                 remote_height: record.remote_height,
                 remote_tip: record.remote_tip.map(hex::encode),
+                on_invalid_chain: record.on_invalid_chain(),
             })
             .collect();
         peers.sort_by(|left, right| {
@@ -5618,12 +6801,31 @@ impl Node {
 
     fn wallet_snapshot_unlatched(&mut self) -> Result<WalletSnapshot, NodeError> {
         let destination = self.wallet_destination();
+        let accepted_height = self.state.next_height().saturating_sub(1);
+        let validated_height = self.work_validated_height();
+        let available_height = self.wallet_available_height();
+        // The history scan also records where each wallet coin was created,
+        // which the balances below need, so it runs first.
+        let mut history = self.pending_wallet_history(destination)?;
+        let mut confirmed = self.confirmed_wallet_history(
+            destination,
+            accepted_height,
+            available_height,
+            MAX_WALLET_HISTORY.saturating_sub(history.len()),
+        )?;
+        confirmed.reverse();
+        history.extend(confirmed);
+        history.truncate(MAX_WALLET_HISTORY);
+
         let reserved = self.wallet_reserved_inputs();
+        let verifying_coin = self.wallet_coin_check();
         let mut spendable = 0_u64;
         let mut immature = 0_u64;
+        let mut verifying = 0_u64;
         let mut spendable_utxo_count = 0_usize;
         let mut immature_utxo_count = 0_usize;
         let mut reserved_utxo_count = 0_usize;
+        let mut verifying_utxo_count = 0_usize;
         for (outpoint, output) in self.state.utxos().iter() {
             if output.lock != OutputLock::Key(destination) {
                 continue;
@@ -5633,6 +6835,9 @@ impl Node {
                 immature_utxo_count += 1;
             } else if reserved.contains(outpoint) {
                 reserved_utxo_count += 1;
+            } else if verifying_coin(outpoint, destination) {
+                verifying = checked_wallet_add(verifying, output.value)?;
+                verifying_utxo_count += 1;
             } else {
                 spendable = checked_wallet_add(spendable, output.value)?;
                 spendable_utxo_count += 1;
@@ -5648,17 +6853,6 @@ impl Node {
             }
         }
 
-        let accepted_height = self.state.next_height().saturating_sub(1);
-        let mut history = self.pending_wallet_history(destination)?;
-        let mut confirmed = self.confirmed_wallet_history(
-            destination,
-            accepted_height,
-            MAX_WALLET_HISTORY.saturating_sub(history.len()),
-        )?;
-        confirmed.reverse();
-        history.extend(confirmed);
-        history.truncate(MAX_WALLET_HISTORY);
-
         Ok(WalletSnapshot {
             network: self.profile.name,
             devnet_only: self.profile.is_devnet(),
@@ -5671,10 +6865,14 @@ impl Node {
                 spendable_atoms: spendable.to_string(),
                 immature_atoms: immature.to_string(),
                 pending_atoms: pending.to_string(),
+                verifying_atoms: verifying.to_string(),
             },
             spendable_utxo_count,
             immature_utxo_count,
             reserved_utxo_count,
+            verifying_utxo_count,
+            validated_height,
+            available_height: available_height.filter(|_| self.wallet_catch_up().is_some()),
             mempool: WalletMempoolStatus {
                 transactions: self.mempool.len(),
                 bytes: self.mempool_bytes,
@@ -5809,14 +7007,14 @@ impl Node {
         change_destination: [u8; 32],
         additional_reserved: &HashSet<OutPoint>,
     ) -> Result<WalletPaymentPlan, NodeError> {
-        VerifyingKey::from_bytes(&recipient).map_err(|_| NodeError::InvalidWalletRecipient)?;
+        VerifyingKey::from_slice(&recipient).map_err(|_| NodeError::InvalidWalletRecipient)?;
         validate_wallet_minimum_fee(self.params.network_id, fee_burned)?;
         if amount == 0 {
             return Err(NodeError::WalletZeroAmount);
         }
         let mut destinations = HashSet::with_capacity(input_destinations.len());
         for destination in input_destinations {
-            VerifyingKey::from_bytes(destination)
+            VerifyingKey::from_slice(destination)
                 .map_err(|_| NodeError::InvalidWalletPaymentPlan("custody input key is invalid"))?;
             if !destinations.insert(*destination) {
                 return Err(NodeError::InvalidWalletPaymentPlan(
@@ -5824,7 +7022,7 @@ impl Node {
                 ));
             }
         }
-        VerifyingKey::from_bytes(&change_destination)
+        VerifyingKey::from_slice(&change_destination)
             .map_err(|_| NodeError::InvalidWalletPaymentPlan("custody change key is invalid"))?;
         if !destinations.contains(&change_destination) {
             return Err(NodeError::InvalidWalletPaymentPlan(
@@ -5836,8 +7034,10 @@ impl Node {
             .ok_or(NodeError::WalletAmountOverflow)?;
         let mut reserved = self.wallet_reserved_inputs();
         reserved.extend(additional_reserved);
+        let verifying_coin = self.wallet_coin_check();
         let mut candidates = Vec::new();
         let mut immature = 0_u64;
+        let mut verifying = 0_u64;
         for (outpoint, output) in self.state.utxos().iter() {
             let OutputLock::Key(public_key) = output.lock else {
                 continue;
@@ -5847,7 +7047,11 @@ impl Node {
             }
             if self.state.next_height() < output.spendable_height {
                 immature = checked_wallet_add(immature, output.value)?;
-            } else if !reserved.contains(outpoint) {
+            } else if reserved.contains(outpoint) {
+                continue;
+            } else if verifying_coin(outpoint, public_key) {
+                verifying = checked_wallet_add(verifying, output.value)?;
+            } else {
                 candidates.push((*outpoint, output.value));
             }
         }
@@ -5862,7 +7066,14 @@ impl Node {
                     required,
                 });
             }
-            let available_with_immature = checked_wallet_add(available, immature)?;
+            let available_with_verifying = checked_wallet_add(available, verifying)?;
+            if available_with_verifying >= required {
+                return Err(NodeError::WalletFundsVerifying {
+                    verifying,
+                    required,
+                });
+            }
+            let available_with_immature = checked_wallet_add(available_with_verifying, immature)?;
             if available_with_immature >= required {
                 return Err(NodeError::WalletFundsImmature { immature, required });
             }
@@ -6035,9 +7246,9 @@ impl Node {
         input_destinations: &HashSet<[u8; 32]>,
         change_destination: [u8; 32],
     ) -> Result<(), NodeError> {
-        VerifyingKey::from_bytes(&plan.recipient)
+        VerifyingKey::from_slice(&plan.recipient)
             .map_err(|_| NodeError::InvalidWalletPaymentPlan("recipient key is invalid"))?;
-        VerifyingKey::from_bytes(&change_destination)
+        VerifyingKey::from_slice(&change_destination)
             .map_err(|_| NodeError::InvalidWalletPaymentPlan("change key is invalid"))?;
         if input_destinations.is_empty() || !input_destinations.contains(&change_destination) {
             return Err(NodeError::InvalidWalletPaymentPlan(
@@ -6196,13 +7407,26 @@ impl Node {
             return Err(NodeError::InvalidConsolidationMaxInputs);
         }
         let fee = parse_cmfd_atoms(&request.fee)?;
-        self.consolidate_dev_wallet(fee, request.max_inputs)
+        self.consolidate_dev_wallet_with_fee_cap(
+            fee,
+            request.max_inputs,
+            request.max_fee_basis_points,
+        )
     }
 
     pub fn consolidate_dev_wallet(
         &mut self,
         fee_burned: u64,
         max_inputs: usize,
+    ) -> Result<WalletConsolidateResponse, NodeError> {
+        self.consolidate_dev_wallet_with_fee_cap(fee_burned, max_inputs, None)
+    }
+
+    fn consolidate_dev_wallet_with_fee_cap(
+        &mut self,
+        fee_burned: u64,
+        max_inputs: usize,
+        max_fee_basis_points: Option<u16>,
     ) -> Result<WalletConsolidateResponse, NodeError> {
         validate_wallet_minimum_fee(self.params.network_id, fee_burned)?;
         if self.exchange_custody_v3_wallet_state.locks_native_wallet() {
@@ -6213,17 +7437,20 @@ impl Node {
         }
         let destination = self.wallet_destination();
         let reserved = self.wallet_reserved_inputs();
-        let mut candidates: Vec<_> = self
-            .state
-            .utxos()
-            .iter()
-            .filter(|(outpoint, output)| {
-                output.lock == OutputLock::Key(destination)
-                    && self.state.next_height() >= output.spendable_height
-                    && !reserved.contains(outpoint)
-            })
-            .map(|(outpoint, output)| (*outpoint, output.value))
-            .collect();
+        let mut candidates: Vec<_> = {
+            let verifying_coin = self.wallet_coin_check();
+            self.state
+                .utxos()
+                .iter()
+                .filter(|(outpoint, output)| {
+                    output.lock == OutputLock::Key(destination)
+                        && self.state.next_height() >= output.spendable_height
+                        && !reserved.contains(outpoint)
+                        && !verifying_coin(outpoint, destination)
+                })
+                .map(|(outpoint, output)| (*outpoint, output.value))
+                .collect()
+        };
         candidates.sort_unstable_by(|left, right| {
             left.1
                 .cmp(&right.1)
@@ -6237,6 +7464,18 @@ impl Node {
         let input_atoms = selected
             .iter()
             .try_fold(0_u64, |total, (_, value)| checked_wallet_add(total, *value))?;
+        if let Some(max_basis_points) = max_fee_basis_points
+            && (max_basis_points == 0
+                || max_basis_points > 10_000
+                || u128::from(fee_burned) * 10_000
+                    > u128::from(input_atoms) * u128::from(max_basis_points))
+        {
+            return Err(NodeError::WalletConsolidationFeeCap {
+                fee: fee_burned,
+                input: input_atoms,
+                max_basis_points,
+            });
+        }
         let output_atoms = input_atoms
             .checked_sub(fee_burned)
             .filter(|value| *value > 0)
@@ -6347,8 +7586,219 @@ impl Node {
         Ok(history)
     }
 
+    /// Confirmed history for `destination`, newest last. The scan over the
+    /// active chain is cached and extended with only the blocks appended since
+    /// the previous snapshot; a reorg at the tip is undone block by block. When
+    /// the unscanned records exceed `wallet_history::INLINE_SCAN_BYTES` (first
+    /// snapshot after start, or a long catch-up), the scan runs on a background
+    /// thread and the snapshot reports what is already cached until it
+    /// completes, so a wallet refresh never holds the node lock for a
+    /// whole-chain read.
     fn confirmed_wallet_history(
         &mut self,
+        destination: [u8; 32],
+        accepted_height: u64,
+        validated_height: Option<u64>,
+        history_limit: usize,
+    ) -> Result<Vec<WalletHistoryEntry>, NodeError> {
+        if let Some(scan) = self.wallet_history_scan.take() {
+            if scan.is_finished() {
+                self.wallet_history_cache = Some(scan.finish()?);
+            } else {
+                self.wallet_history_scan = Some(scan);
+            }
+        }
+        let mut cache = self
+            .wallet_history_cache
+            .take()
+            .filter(|cache| cache.destination() == destination)
+            .and_then(|mut cache| cache.rewind_to(&self.index.active_chain).then_some(cache))
+            .unwrap_or_else(|| {
+                wallet_history::WalletHistoryCache::new(destination, self.index.genesis)
+            });
+        let targets = self.wallet_history_scan_targets(cache.scanned_position() + 1)?;
+        let log_path = self.data_dir.join(BLOCK_LOG_FILE);
+        let require_v2 = matches!(self.profile.proof, ProofProfile::ProductionV3);
+        let next_height = self.state.next_height();
+        let pending_bytes: u64 = targets
+            .iter()
+            .map(|(_, _, indexed)| indexed.locator.length)
+            .sum();
+        if pending_bytes > self.wallet_history_inline_scan_bytes() {
+            if self.wallet_history_scan.is_none() {
+                let log = open_block_log_reader(&log_path)?;
+                self.wallet_history_scan = Some(wallet_history::WalletHistoryScan::start(
+                    cache.clone(),
+                    log,
+                    log_path,
+                    self.params.network_id,
+                    require_v2,
+                    targets,
+                )?);
+            }
+            let history = cache.history(
+                accepted_height,
+                next_height,
+                validated_height,
+                history_limit,
+            );
+            self.wallet_history_cache = Some(cache);
+            return Ok(history);
+        }
+        wallet_history::scan(
+            &mut cache,
+            &self.log,
+            &log_path,
+            self.params.network_id,
+            require_v2,
+            &targets,
+            None,
+        )?;
+        let history = cache.history(
+            accepted_height,
+            next_height,
+            validated_height,
+            history_limit,
+        );
+        self.wallet_history_cache = Some(cache);
+        Ok(history)
+    }
+
+    /// Decides which unspent wallet coins still wait for this node to
+    /// re-execute the work of the block that holds them: the closure takes a
+    /// coin and the key it is locked to. A coin in an active block above the
+    /// available height (the validated height, unless a desktop wallet
+    /// catching up has re-executed enough blocks above the ones it admitted
+    /// without an engine run) waits, unless it is the wallet's own change or
+    /// consolidation output. Nothing waits on a network without the work
+    /// rule, or once every active block is checked.
+    ///
+    /// The wallet history cache says where each wallet coin was created. For
+    /// a coin it cannot place (no snapshot has scanned it, as on a pool or
+    /// headless node), the active blocks above the validated height are read
+    /// once per tip and validated height, within the same byte budget as an
+    /// inline history scan; a coin none of them created was created at or
+    /// below the validated height. Beyond that budget such a coin waits.
+    fn wallet_coin_check(&self) -> impl Fn(&OutPoint, [u8; 32]) -> bool + '_ {
+        let accepted_height = self.state.next_height().saturating_sub(1);
+        let validated = self
+            .wallet_available_height()
+            .filter(|validated| *validated < accepted_height);
+        let cache = self
+            .wallet_history_cache
+            .as_ref()
+            .filter(|cache| cache.follows(&self.index.active_chain));
+        let unchecked = std::cell::OnceCell::new();
+        move |outpoint, owner| {
+            let Some(validated) = validated else {
+                return false;
+            };
+            let origin = match cache
+                .filter(|cache| cache.destination() == owner)
+                .and_then(|cache| cache.wallet_output_origin(outpoint))
+            {
+                Some(origin) => origin,
+                None => match unchecked.get_or_init(|| self.unchecked_wallet_outputs(validated)) {
+                    Some(outputs) => match outputs.origin(outpoint, owner) {
+                        Some(origin) => origin,
+                        None => return false,
+                    },
+                    None => return true,
+                },
+            };
+            origin.height > validated && !origin.own_change
+        }
+    }
+
+    /// The outputs of the active blocks above `validated`, the validated
+    /// height, or `None` when they exceed the inline read budget or cannot
+    /// be read. A read is reused while the tip stays and the validated height
+    /// only rises; a failed read is not tried again for the same tip and
+    /// validated height.
+    fn unchecked_wallet_outputs(
+        &self,
+        validated: u64,
+    ) -> Option<Arc<wallet_history::UncheckedOutputs>> {
+        let tip = self.state.tip();
+        let mut memo = self
+            .unchecked_outputs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(outputs) = memo
+            .read
+            .as_ref()
+            .filter(|outputs| outputs.covers(tip, validated))
+        {
+            return Some(Arc::clone(outputs));
+        }
+        if memo.failed == Some((tip, validated)) {
+            return None;
+        }
+        let from = usize::try_from(validated).ok()?.checked_add(1)?;
+        let mut bytes = 0_u64;
+        for block_id in self.index.active_chain.get(from..).unwrap_or_default() {
+            bytes = bytes.saturating_add(self.index.blocks.get(block_id)?.locator.length);
+            if bytes > self.wallet_history_inline_scan_bytes() {
+                return None;
+            }
+        }
+        let read = self.wallet_history_scan_targets(from).and_then(|targets| {
+            wallet_history::UncheckedOutputs::read(
+                &self.log,
+                &self.data_dir.join(BLOCK_LOG_FILE),
+                self.params.network_id,
+                matches!(self.profile.proof, ProofProfile::ProductionV3),
+                tip,
+                validated,
+                &targets,
+            )
+        });
+        match read {
+            Ok(outputs) => {
+                let outputs = Arc::new(outputs);
+                memo.read = Some(Arc::clone(&outputs));
+                Some(outputs)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not read the blocks above the validated height for wallet coins");
+                memo.failed = Some((tip, validated));
+                None
+            }
+        }
+    }
+
+    fn wallet_history_inline_scan_bytes(&self) -> u64 {
+        #[cfg(test)]
+        {
+            self.wallet_history_inline_scan_bytes
+        }
+        #[cfg(not(test))]
+        {
+            wallet_history::INLINE_SCAN_BYTES
+        }
+    }
+
+    /// Active blocks from `from` to the tip, with their authenticated locators.
+    fn wallet_history_scan_targets(
+        &self,
+        from: usize,
+    ) -> Result<Vec<wallet_history::ScanTarget>, NodeError> {
+        let mut targets = Vec::with_capacity(self.index.active_chain.len().saturating_sub(from));
+        for position in from..self.index.active_chain.len() {
+            let block_id = self.index.active_chain[position];
+            let indexed = self.index.blocks.get(&block_id).cloned().ok_or_else(|| {
+                NodeError::CorruptLog("active wallet history refers to an absent block".to_owned())
+            })?;
+            targets.push((position, block_id, indexed));
+        }
+        Ok(targets)
+    }
+
+    /// The pre-cache implementation: a complete scan of the active chain on
+    /// every call. Kept as the reference the cached history is checked against.
+    #[cfg(test)]
+    fn reference_confirmed_wallet_history(
+        &self,
         destination: [u8; 32],
         accepted_height: u64,
         history_limit: usize,
@@ -6496,7 +7946,11 @@ impl Node {
     pub fn peer_hello(&self) -> peer::PeerHello {
         peer::PeerHello {
             network_id: self.params.network_id,
-            consensus_fingerprint: self.fingerprint,
+            consensus_fingerprint: peer::scheduled_peer_fingerprint(
+                self.params.network_id,
+                self.fingerprint,
+                self.state.next_height().saturating_sub(1),
+            ),
             node_nonce: peer::process_node_nonce(),
             tip: self.state.tip(),
             height: self.state.next_height().saturating_sub(1),
@@ -6530,20 +7984,104 @@ impl Node {
         self.index.active_chain.get(position).copied()
     }
 
+    /// Height of the newest block in `block_id`'s ancestry that is on the
+    /// active chain: the block's own height while it is active, otherwise the
+    /// fork point below it. A bound recorded against the chain `block_id` was
+    /// on stays valid up to that height, since the two chains agree there.
+    /// `None` for an identifier the node no longer holds.
+    pub(crate) fn active_ancestor_height(&self, block_id: [u8; 32]) -> Option<u64> {
+        let position = self.index.active_ancestor_position(block_id)?;
+        u64::try_from(position).ok()
+    }
+
     pub(crate) fn mempool_contains_transaction(&self, txid: [u8; 32]) -> bool {
         self.mempool.contains_key(&txid)
     }
 
-    pub(crate) fn active_transaction_confirmations_for(
+    /// Confirmations of active-chain transactions, each bounded by its own
+    /// floor and hint, never reading a block below a request's floor for that
+    /// request. See [`TransactionLookup`].
+    ///
+    /// A hint whose block identifier still sits at its height on the active
+    /// chain is trusted without reading anything, since a block's content is
+    /// fixed by its identifier. Otherwise the in-process scan marks apply: a
+    /// still-active `Found` mark answers the request and an `AbsentThrough`
+    /// mark raises its bound above the mark, or above the fork point below it
+    /// once its block has left the active chain. The remaining
+    /// requests share one scan from the tip down to the lowest bound still
+    /// pending; each block is read once, a request leaves the scan as soon as
+    /// the position falls below its bound (it is then absent), and the scan
+    /// stops when nothing is pending. Marks are updated as before: `Found`
+    /// where a transaction was seen, `AbsentThrough` the scanned tip
+    /// otherwise. Confirmations are `chain_len - height` for the active-chain
+    /// position `height`; height 0 is the virtual genesis anchor.
+    pub(crate) fn active_transaction_lookups(
         &mut self,
-        txids: &HashSet<[u8; 32]>,
-    ) -> Result<HashMap<[u8; 32], u64>, NodeError> {
+        requests: &HashMap<[u8; 32], TransactionLookup>,
+    ) -> Result<TransactionLookupOutcome, NodeError> {
         let result = (|| {
-            let mut confirmations = HashMap::new();
-            if txids.is_empty() {
-                return Ok(confirmations);
+            let chain_len = self.index.active_chain.len();
+            let tip_height = chain_len - 1;
+            let scanned_tip =
+                active_transaction_result(&self.index.active_chain, tip_height)?.location;
+            let mut found = HashMap::new();
+            // Requests the scan still has to answer, each with the lowest
+            // position it may occupy: its floor, raised above its absent
+            // mark. Position 0 is the virtual genesis and holds no
+            // transactions.
+            let mut pending = HashMap::new();
+            let mut lowest = chain_len;
+            for (txid, request) in requests {
+                if let Some(hint) = request.hint {
+                    let active = usize::try_from(hint.height).ok().filter(|height| {
+                        self.index.active_chain.get(*height) == Some(&hint.block_id)
+                    });
+                    if let Some(height) = active {
+                        found.insert(
+                            *txid,
+                            active_transaction_result(&self.index.active_chain, height)?,
+                        );
+                        continue;
+                    }
+                }
+                let mut bound = usize::try_from(request.floor_height)
+                    .unwrap_or(usize::MAX)
+                    .max(1);
+                match self.transaction_scan_marks.get(txid).copied() {
+                    Some(TransactionScanMark::Found { height, block_id })
+                        if self.index.active_chain.get(height) == Some(&block_id) =>
+                    {
+                        found.insert(
+                            *txid,
+                            active_transaction_result(&self.index.active_chain, height)?,
+                        );
+                        continue;
+                    }
+                    Some(TransactionScanMark::AbsentThrough { height, block_id })
+                        if self.index.active_chain.get(height) == Some(&block_id) =>
+                    {
+                        bound = bound.max(height + 1);
+                    }
+                    // A mark whose block left the active chain still bounds
+                    // the scan above the fork point below it: the scan that
+                    // wrote the mark covered the blocks the two chains share.
+                    Some(TransactionScanMark::AbsentThrough { block_id, .. }) => {
+                        if let Some(agreed) = self.index.active_ancestor_position(block_id) {
+                            bound = bound.max(agreed + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                pending.insert(*txid, bound);
+                lowest = lowest.min(bound);
             }
-            for position in (1..self.index.active_chain.len()).rev() {
+            let scanned: Vec<[u8; 32]> = pending.keys().copied().collect();
+            let mut positions = HashMap::new();
+            for position in (lowest..chain_len).rev() {
+                pending.retain(|_, bound| *bound <= position);
+                if pending.is_empty() {
+                    break;
+                }
                 let block_id = self.index.active_chain[position];
                 let indexed = self.index.blocks.get(&block_id).cloned().ok_or_else(|| {
                     NodeError::CorruptLog(
@@ -6558,25 +8096,81 @@ impl Node {
                     self.params.network_id,
                     matches!(self.profile.proof, ProofProfile::ProductionV3),
                 )?;
-                let depth =
-                    u64::try_from(self.index.active_chain.len() - position).map_err(|_| {
-                        NodeError::CorruptLog(
-                            "active transaction depth does not fit u64".to_owned(),
-                        )
-                    })?;
+                #[cfg(test)]
+                {
+                    self.transaction_lookup_blocks_read += 1;
+                }
                 for transaction in &block.transactions {
                     let txid = transaction.txid();
-                    if txids.contains(&txid) {
-                        confirmations.insert(txid, depth);
+                    if pending.remove(&txid).is_some() {
+                        positions.insert(txid, position);
                     }
                 }
-                if confirmations.len() == txids.len() {
-                    break;
-                }
             }
-            Ok(confirmations)
+            if !scanned.is_empty() && self.transaction_scan_marks.len() > MAX_TRANSACTION_SCAN_MARKS
+            {
+                self.transaction_scan_marks.clear();
+            }
+            for txid in scanned {
+                let mark = match positions.get(&txid) {
+                    Some(&height) => {
+                        let result = active_transaction_result(&self.index.active_chain, height)?;
+                        found.insert(txid, result);
+                        TransactionScanMark::Found {
+                            height,
+                            block_id: result.location.block_id,
+                        }
+                    }
+                    None => TransactionScanMark::AbsentThrough {
+                        height: tip_height,
+                        block_id: scanned_tip.block_id,
+                    },
+                };
+                self.transaction_scan_marks.insert(txid, mark);
+            }
+            Ok(TransactionLookupOutcome { found, scanned_tip })
         })();
         self.latch_authenticated_storage_failure(result)
+    }
+
+    /// Confirmations of active-chain transactions with no floor and no hint:
+    /// [`Self::active_transaction_lookups`] bounded by the scan marks alone.
+    /// They count only blocks up to the exchange served height
+    /// ([`Self::exchange_served_cap`]), so a transaction in a block above it
+    /// is found with no confirmations.
+    pub(crate) fn active_transaction_confirmations_for(
+        &mut self,
+        txids: &HashSet<[u8; 32]>,
+    ) -> Result<HashMap<[u8; 32], u64>, NodeError> {
+        let unserved = self
+            .state
+            .next_height()
+            .saturating_sub(1)
+            .saturating_sub(self.exchange_served_cap());
+        let requests = txids
+            .iter()
+            .map(|txid| {
+                (
+                    *txid,
+                    TransactionLookup {
+                        floor_height: 0,
+                        hint: None,
+                    },
+                )
+            })
+            .collect();
+        Ok(self
+            .active_transaction_lookups(&requests)?
+            .found
+            .into_iter()
+            .map(|(txid, result)| (txid, result.confirmations.saturating_sub(unserved)))
+            .collect())
+    }
+
+    /// Blocks read by active-chain transaction lookups since the node opened.
+    #[cfg(test)]
+    pub(crate) fn transaction_lookup_blocks_read(&self) -> u64 {
+        self.transaction_lookup_blocks_read
     }
 
     /// Reads and authenticates the exact canonical frame for a validated block.
@@ -6586,6 +8180,9 @@ impl Node {
         let Some(indexed) = self.index.blocks.get(&block_id).cloned() else {
             return Ok(None);
         };
+        if indexed.locator.version == BlockRecordVersion::Pruned {
+            return Err(NodeError::BlockProofPruned(block_id));
+        }
         let result = (|| {
             if indexed.block_id() != block_id {
                 return Err(NodeError::CorruptLog(
@@ -6603,6 +8200,120 @@ impl Node {
             Ok(Some(record.block_bytes))
         })();
         self.latch_authenticated_storage_failure(result)
+    }
+
+    /// Include this peer's last locally validated block before the active
+    /// locator. A sparse locator can skip the shared fork point, so continuation
+    /// must also advance through already-known active blocks. This bounded
+    /// runtime-only hint never selects a winning chain.
+    pub(crate) fn peer_sync_locator(
+        &self,
+        address: &str,
+        max: usize,
+    ) -> (Vec<[u8; 32]>, Option<[u8; 32]>) {
+        let key = PeerObservationKey {
+            direction: PeerDirection::Outbound,
+            address: address.to_owned(),
+        };
+        let cursor = self
+            .peer_observations
+            .get(&key)
+            .and_then(|record| record.sync_cursor);
+        if let Some(block_id) =
+            cursor.filter(|id| max > 1 && *id != self.index.genesis && self.index.contains(*id))
+        {
+            let mut locator = self.block_locator(max - 1);
+            locator.retain(|id| *id != block_id);
+            locator.insert(0, block_id);
+            (locator, cursor)
+        } else {
+            (self.block_locator(max), cursor)
+        }
+    }
+
+    /// Only durable, consensus-validated blocks may become continuation hints.
+    /// Compare-and-set prevents an older concurrent session rewinding progress.
+    pub(crate) fn advance_peer_sync_cursor(
+        &mut self,
+        address: &str,
+        expected: Option<[u8; 32]>,
+        block_id: [u8; 32],
+    ) -> bool {
+        if !self.index.contains(block_id) {
+            return false;
+        }
+        let key = PeerObservationKey {
+            direction: PeerDirection::Outbound,
+            address: address.to_owned(),
+        };
+        let Some(record) = self.peer_observations.get_mut(&key) else {
+            return false;
+        };
+        if record.sync_cursor != expected {
+            return false;
+        }
+        record.sync_cursor = Some(block_id);
+        true
+    }
+
+    /// Resume acknowledged pushes independently of this peer's pull cursor.
+    /// Peer acknowledgements are scheduling hints, never consensus evidence.
+    pub(crate) fn peer_relay_inventory(
+        &self,
+        address: &str,
+        peer_tip: [u8; 32],
+        max: usize,
+    ) -> (Vec<[u8; 32]>, Option<[u8; 32]>) {
+        let key = PeerObservationKey {
+            direction: PeerDirection::Outbound,
+            address: address.to_owned(),
+        };
+        let cursor = self
+            .peer_observations
+            .get(&key)
+            .and_then(|record| record.relay_cursor);
+        let effective_tip = cursor
+            .filter(|id| {
+                self.index
+                    .active_position(*id)
+                    .is_some_and(|cursor_position| {
+                        self.index
+                            .active_position(peer_tip)
+                            .is_none_or(|peer_position| peer_position < cursor_position)
+                    })
+            })
+            .unwrap_or(peer_tip);
+        let mut inventory = self.relay_inventory_after(effective_tip, max);
+        // The receiver may have restored older data after its acknowledgement.
+        // Do not let an exhausted remembered cursor hide its current branch.
+        if inventory.is_empty() && effective_tip != peer_tip {
+            inventory = self.relay_inventory_after(peer_tip, max);
+        }
+        self.limit_wallet_relay_inventory(&mut inventory);
+        (inventory, cursor)
+    }
+
+    pub(crate) fn set_peer_relay_cursor(
+        &mut self,
+        address: &str,
+        expected: Option<[u8; 32]>,
+        next: Option<[u8; 32]>,
+    ) -> bool {
+        if next.is_some_and(|id| !self.index.contains(id)) {
+            return false;
+        }
+        let key = PeerObservationKey {
+            direction: PeerDirection::Outbound,
+            address: address.to_owned(),
+        };
+        let Some(record) = self.peer_observations.get_mut(&key) else {
+            return false;
+        };
+        if record.relay_cursor != expected {
+            return false;
+        }
+        record.relay_cursor = next;
+        true
     }
 
     /// Builds a bounded, newest-first active-chain locator. For every nonzero
@@ -6638,6 +8349,18 @@ impl Node {
         stop: [u8; 32],
         max: usize,
     ) -> Vec<[u8; 32]> {
+        self.servable_inventory(self.header_inventory_after(locator, stop, max))
+    }
+
+    /// Canonical identifiers for corroboration, including proof-pruned blocks.
+    /// This does not promise that their block bodies can be downloaded here.
+    /// Ordinary download inventories retain the servability check above.
+    pub fn header_inventory_after(
+        &self,
+        locator: &[[u8; 32]],
+        stop: [u8; 32],
+        max: usize,
+    ) -> Vec<[u8; 32]> {
         if max == 0 {
             return Vec::new();
         }
@@ -6656,6 +8379,16 @@ impl Node {
             }
         }
         inventory
+    }
+
+    /// Pruned blocks form the oldest part of the active chain. An inventory
+    /// that would start inside it is withheld, since this node cannot serve
+    /// those blocks.
+    fn servable_inventory(&self, inventory: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
+        match inventory.first() {
+            Some(first) if self.block_is_pruned(*first) => Vec::new(),
+            _ => inventory,
+        }
     }
 
     /// Returns active-chain identifiers after the active-chain ancestor of a
@@ -6681,13 +8414,15 @@ impl Node {
         let Some(position) = active_position else {
             return Vec::new();
         };
-        self.index
-            .active_chain
-            .iter()
-            .skip(position + 1)
-            .take(max)
-            .copied()
-            .collect()
+        self.servable_inventory(
+            self.index
+                .active_chain
+                .iter()
+                .skip(position + 1)
+                .take(max)
+                .copied()
+                .collect(),
+        )
     }
 
     pub fn build_template(
@@ -6758,9 +8493,10 @@ impl Node {
 
     fn submit_transaction_inner(
         &mut self,
-        transaction: Transaction,
+        mut transaction: Transaction,
         allow_exchange_withdrawal_reservations: bool,
     ) -> Result<MempoolEntry, NodeError> {
+        rebase_channel_close(&mut transaction, self.state.next_height());
         if self.exchange_custody_v3_wallet_state.locks_native_wallet()
             && !allow_exchange_withdrawal_reservations
         {
@@ -6799,8 +8535,29 @@ impl Node {
         if next_bytes > MAX_MEMPOOL_BYTES {
             return Err(NodeError::MempoolByteLimit);
         }
-
+        // A close that conflicts with the mempool or spends no output on the
+        // active chain is refused for that, below, not for the budget.
         let spent = mempool_spent_inputs(&self.mempool);
+        if is_channel_close(&transaction)
+            && transaction.inputs.iter().all(|input| {
+                !spent.contains(&input.previous)
+                    && self.state.utxos().get(&input.previous).is_some()
+            })
+        {
+            let (closes, close_bytes) = self
+                .mempool
+                .values()
+                .filter(|entry| is_channel_close(&entry.transaction))
+                .fold((0_usize, 0_usize), |(count, bytes), entry| {
+                    (count + 1, bytes.saturating_add(entry.encoded_bytes))
+                });
+            if closes >= MAX_MEMPOOL_CLOSES
+                || close_bytes.saturating_add(canonical.len()) > MAX_MEMPOOL_CLOSE_BYTES
+            {
+                return Err(NodeError::MempoolCloseLimit);
+            }
+        }
+
         let fee_burned =
             validate_mempool_transaction(&self.state, &transaction, canonical.len(), &spent)?;
 
@@ -6906,7 +8663,31 @@ impl Node {
             // ProductionV3 callers must use `submit_shared_block`.
             return Err(NodeError::ProductionV3Unavailable);
         }
-        self.submit_block_with_preverification(block, accepted_at, None, None, None, None)
+        self.submit_block_with_preverification(block, accepted_at, None, None, None, None, None)
+    }
+
+    /// [`preflight_external_block_admission`](Self::preflight_external_block_admission),
+    /// remembering a block whose work this node already found not to match,
+    /// so that sync does not download it again. A remembered refusal this
+    /// node's engines no longer stand behind (see
+    /// [`stale_work_rejection`](Self::stale_work_rejection)) is forgotten
+    /// first, so the block is checked again.
+    fn preflight_external_block_admission_remembered(
+        &mut self,
+        block: &Block,
+        accepted_at: u64,
+        sender: Option<work_gate::BlockSender>,
+    ) -> Result<(), NodeError> {
+        let block_id = block.block_id();
+        if self.stale_work_rejection(&block_id) {
+            self.forget_rejected_proof(block_id);
+        }
+        let result =
+            self.preflight_external_block_admission_from(block, accepted_at, sender, false);
+        if let Err(error) = &result {
+            self.remember_work_mismatch(block, error);
+        }
+        result
     }
 
     /// Rejects cheap duplicate, ancestry, and successor-header failures before
@@ -6919,19 +8700,44 @@ impl Node {
         block: &Block,
         accepted_at: u64,
     ) -> Result<(), NodeError> {
+        self.preflight_external_block_admission_from(block, accepted_at, None, false)
+    }
+
+    /// [`preflight_external_block_admission`](Self::preflight_external_block_admission)
+    /// for a block that may have come from `sender`, a peer; see
+    /// [`work_rule_preflight`](Self::work_rule_preflight) for `any_depth`.
+    fn preflight_external_block_admission_from(
+        &self,
+        block: &Block,
+        accepted_at: u64,
+        sender: Option<work_gate::BlockSender>,
+        any_depth: bool,
+    ) -> Result<(), NodeError> {
         let block_id = block.block_id();
         if self.index.contains(block_id) {
             return Err(NodeError::DuplicateBlock(block_id));
         }
-        if self.rejected_proof_ids.contains(&block_id) {
-            return Err(NodeError::CachedInvalidBlock(block_id));
+        if self.rejected_proof_ids.contains(&block_id) && !self.stale_work_rejection(&block_id) {
+            // One engine's remembered mismatch is refused as that, so its
+            // re-send costs the sender nothing either.
+            return Err(if self.unconfirmed_work_rejection(&block_id) {
+                NodeError::WorkMismatchUnconfirmed(block_id)
+            } else {
+                NodeError::CachedInvalidBlock(block_id)
+            });
         }
-        if !matches!(self.profile.proof, ProofProfile::ProductionV3) {
-            return Ok(());
+        if !matches!(
+            self.profile.proof,
+            ProofProfile::ProductionV3
+                | ProofProfile::ProductionV4
+                | ProofProfile::ProductionV4Direct
+        ) {
+            return self.work_rule_preflight(block, sender, any_depth);
         }
         if self.storage_faulted {
             return Err(NodeError::StorageFaulted);
         }
+        self.work_rule_lineage(block)?;
         validate_block_resources(block)?;
         let body_digest = canonical_block_cache_digest(block)?;
         if self.rejected_body_digests.contains(&body_digest) {
@@ -6942,6 +8748,9 @@ impl Node {
         self.index
             .work_at(parent)
             .ok_or(NodeError::UnknownParent(parent))?;
+        if self.index.is_below_prune_point(parent) {
+            return Err(NodeError::BelowPrunePoint(parent));
+        }
         let validation_context = BlockValidationContext {
             now_unix_seconds: accepted_at,
         };
@@ -6970,7 +8779,7 @@ impl Node {
         // the independently derived block target never consumes queue or
         // external-worker capacity.
         self.verifier.preflight(&block.challenge, &block.proof)?;
-        Ok(())
+        self.work_rule_preflight(block, sender, any_depth)
     }
 
     pub(crate) fn begin_external_block_admission(
@@ -6979,6 +8788,185 @@ impl Node {
         accepted_at: u64,
     ) -> Result<Option<ExternalBlockAdmissionWork>, NodeError> {
         self.begin_external_block_admission_from_checkpoint(block, accepted_at, None)
+    }
+
+    fn branch_state_context(&self) -> BranchStateContext {
+        BranchStateContext {
+            node_instance_id: self.instance_id,
+            network_id: self.params.network_id,
+            fingerprint: self.fingerprint,
+            verifier_generation: self
+                .block_preverifier
+                .backend_generation
+                .load(Ordering::Acquire),
+        }
+    }
+
+    fn checkpoint_matches_index(&self, checkpoint: &BranchStateCheckpoint) -> bool {
+        if self.storage_faulted
+            || checkpoint.context != self.branch_state_context()
+            || checkpoint.state.params() != &self.params
+            || checkpoint.state.tip() != checkpoint.block_id
+        {
+            return false;
+        }
+        let Some(entry) = self.index.blocks.get(&checkpoint.block_id) else {
+            return false;
+        };
+        let Ok(height) = usize::try_from(entry.height()) else {
+            return false;
+        };
+        if height.checked_add(1) != Some(checkpoint.path.len())
+            || checkpoint.path.first() != Some(&self.index.genesis)
+            || checkpoint.path.last() != Some(&checkpoint.block_id)
+            || checkpoint.state.successor_header_preflight().ok() != Some(entry.successor_header)
+        {
+            return false;
+        }
+        // The move-only path was built by local validated replay (or copied
+        // from the active index), never deserialized from a remote cache.
+        // Do not rescan the entire prefix under the Node mutex on every use.
+        checkpoint.path.get(height.saturating_sub(1)) == Some(&entry.parent())
+    }
+
+    fn remember_branch_checkpoint(&mut self, checkpoint: BranchStateCheckpoint) {
+        if !matches!(
+            self.profile.proof,
+            ProofProfile::ProductionV3
+                | ProofProfile::ProductionV4
+                | ProofProfile::ProductionV4Direct
+        ) || self.block_preverifier.ensure_reconstruction_open().is_err()
+            || !self.checkpoint_matches_index(&checkpoint)
+        {
+            return;
+        }
+        let anchor = self.index.blocks[&checkpoint.block_id].locator;
+        self.branch_checkpoints
+            .insert(checkpoint, anchor, &self.index.active_chain);
+    }
+
+    /// Seed a recent verified active state for shallow forks. Clone only at a
+    /// fixed cadence and only below the checked cache budget; cache checkout is
+    /// move-only. This is state reuse, not a new proof capability or disk trust.
+    fn remember_active_branch_checkpoint(&mut self, force: bool) {
+        let height = self.state.next_height().saturating_sub(1);
+        if self.storage_faulted
+            || height == 0
+            || !matches!(
+                self.profile.proof,
+                ProofProfile::ProductionV3
+                    | ProofProfile::ProductionV4
+                    | ProofProfile::ProductionV4Direct
+            )
+            || (!force && !height.is_multiple_of(ACTIVE_BRANCH_CHECKPOINT_INTERVAL))
+            || self.block_preverifier.ensure_reconstruction_open().is_err()
+        {
+            return;
+        }
+        let Some(charge) = checkpoint_charge(&self.state, self.index.active_chain.len()) else {
+            return;
+        };
+        if charge > MAX_BRANCH_STATE_CHECKPOINT_BYTES {
+            return;
+        }
+        while !self.branch_checkpoints.entries.is_empty()
+            && (self.branch_checkpoints.entries.len() >= MAX_BRANCH_STATE_CHECKPOINTS
+                || self.branch_checkpoints.charged_bytes
+                    > MAX_BRANCH_STATE_CHECKPOINT_BYTES - charge)
+        {
+            let position = self.branch_checkpoints.victim(&self.index.active_chain);
+            self.branch_checkpoints.remove(position);
+        }
+        let checkpoint = BranchStateCheckpoint {
+            context: self.branch_state_context(),
+            block_id: self.state.tip(),
+            state: Box::new(self.state.clone()),
+            path: self.index.active_chain.clone(),
+        };
+        self.remember_branch_checkpoint(checkpoint);
+    }
+
+    fn take_branch_checkpoint(
+        &mut self,
+        parent: [u8; 32],
+    ) -> Result<Option<BranchStateCheckpoint>, NodeError> {
+        self.block_preverifier.ensure_reconstruction_open()?;
+        let mut best = None;
+        for position in (0..self.branch_checkpoints.entries.len()).rev() {
+            let entry = &self.branch_checkpoints.entries[position];
+            if !self.checkpoint_matches_index(&entry.checkpoint)
+                || self
+                    .index
+                    .blocks
+                    .get(&entry.checkpoint.block_id)
+                    .map(|b| b.locator)
+                    != Some(entry.anchor)
+            {
+                self.branch_checkpoints.remove(position);
+            }
+        }
+        for (position, entry) in self.branch_checkpoints.entries.iter().enumerate() {
+            let height = entry.anchor.height;
+            if self.index.ancestor_at_height(parent, height).ok() == Some(entry.checkpoint.block_id)
+                && best.is_none_or(|(_, best_height)| height > best_height)
+            {
+                best = Some((position, height));
+            }
+        }
+        let Some((position, _)) = best else {
+            return Ok(None);
+        };
+        // An active-chain anchor stays cached and the replay uses a copy. Its
+        // return after a cancelled attempt is best-effort and can be lost; a
+        // lost anchor turned a one-block reorganization after a restart into
+        // a replay from genesis.
+        let entry = &self.branch_checkpoints.entries[position];
+        let anchor_is_active = usize::try_from(entry.anchor.height)
+            .ok()
+            .and_then(|height| self.index.active_chain.get(height))
+            == Some(&entry.checkpoint.block_id);
+        let cached = if anchor_is_active {
+            CachedBranchCheckpoint {
+                checkpoint: BranchStateCheckpoint {
+                    context: entry.checkpoint.context,
+                    block_id: entry.checkpoint.block_id,
+                    state: entry.checkpoint.state.clone(),
+                    path: entry.checkpoint.path.clone(),
+                },
+                anchor: entry.anchor,
+                charge: entry.charge,
+            }
+        } else {
+            self.branch_checkpoints.remove(position)
+        };
+        let log_path = self.data_dir.join(BLOCK_LOG_FILE);
+        let authenticated = (|| {
+            verify_retained_block_log_path(&self.log, &log_path)?;
+            if self
+                .log
+                .metadata()
+                .map_err(|e| io_error("inspect checkpoint log", &log_path, e))?
+                .len()
+                != self.block_log_length
+            {
+                return Err(NodeError::CorruptLog(
+                    "checkpoint log extent changed".to_owned(),
+                ));
+            }
+            // Authenticate the anchor; all newly replayed suffix records retain
+            // their normal checks. Previously validated prefix state is reused
+            // just as on active extension, not re-read from untrusted snapshots.
+            read_located_record(
+                &self.log,
+                &log_path,
+                &cached.anchor,
+                self.params.network_id,
+                true,
+            )?;
+            Ok(())
+        })();
+        self.latch_authenticated_storage_failure(authenticated)?;
+        Ok(Some(cached.checkpoint))
     }
 
     fn continue_external_block_admission(
@@ -6998,7 +8986,12 @@ impl Node {
         checkpoint: Option<BranchStateCheckpoint>,
     ) -> Result<Option<ExternalBlockAdmissionWork>, NodeError> {
         self.preflight_external_block_admission(block, accepted_at)?;
-        if !matches!(self.profile.proof, ProofProfile::ProductionV3) {
+        if !matches!(
+            self.profile.proof,
+            ProofProfile::ProductionV3
+                | ProofProfile::ProductionV4
+                | ProofProfile::ProductionV4Direct
+        ) {
             if checkpoint.is_some() {
                 return Err(NodeError::ProofVerifierProfileMismatch);
             }
@@ -7006,13 +8999,28 @@ impl Node {
         }
         let block_id = block.block_id();
         let parent = block.challenge.previous_block;
+        let checkpoint_context = self.branch_state_context();
+        if checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| !self.checkpoint_matches_index(checkpoint))
+        {
+            return Err(NodeError::StaleBlockAdmission);
+        }
         let state_snapshot = if parent == self.state.tip() {
             if checkpoint.is_some() {
                 return Err(NodeError::StaleBlockAdmission);
             }
             AdmissionStateSnapshot::Active
         } else {
+            let checkpoint = match checkpoint {
+                Some(checkpoint) => Some(checkpoint),
+                None => self.take_branch_checkpoint(parent)?,
+            };
             let log_path = self.data_dir.join(BLOCK_LOG_FILE);
+            #[cfg(test)]
+            self.block_preverifier
+                .branch_replay_plans
+                .fetch_add(1, Ordering::Relaxed);
             let plan = self.index.branch_state_plan(
                 parent,
                 checkpoint,
@@ -7025,6 +9033,7 @@ impl Node {
         };
         Ok(Some(ExternalBlockAdmissionWork {
             node_instance_id: self.instance_id,
+            checkpoint_context,
             revision: self.chain_revision,
             block_id,
             parent,
@@ -7038,12 +9047,39 @@ impl Node {
         }))
     }
 
+    /// Remembers `block_id` as refused. A desktop wallet catching up also
+    /// drops a grant still waiting for that block, so a later arrival is
+    /// checked.
     fn remember_rejected_proof(&mut self, block_id: [u8; 32]) {
+        if let Some(catch_up) = self.wallet_catch_up() {
+            catch_up.take_grant(&block_id);
+        }
+        let work_rejections = &mut self.work_rejections;
         remember_bounded_digest(
             &mut self.rejected_proof_ids,
             &mut self.rejected_proof_order,
             block_id,
+            |expired| {
+                work_rejections.remove(&expired);
+            },
         );
+    }
+
+    /// Forgets a remembered rejected block id, so the block is checked again
+    /// on its next arrival.
+    fn forget_rejected_proof(&mut self, block_id: [u8; 32]) {
+        if self.rejected_proof_ids.remove(&block_id) {
+            self.rejected_proof_order.retain(|id| *id != block_id);
+        }
+        self.work_rejections.remove(&block_id);
+    }
+
+    /// Remembers a block refused because its work did not match, and how
+    /// that was decided: a re-send is refused at once, and sync does not
+    /// download it again. A block already remembered keeps its place.
+    fn remember_work_rejection(&mut self, block_id: [u8; 32], kind: work_gate::WorkRejectionKind) {
+        self.remember_rejected_proof(block_id);
+        self.work_rejections.insert(block_id, kind);
     }
 
     fn remember_rejected_body(&mut self, body_digest: [u8; 32]) {
@@ -7051,6 +9087,7 @@ impl Node {
             &mut self.rejected_body_digests,
             &mut self.rejected_body_order,
             body_digest,
+            |_| {},
         );
     }
 
@@ -7078,6 +9115,7 @@ impl Node {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -7097,6 +9135,7 @@ impl Node {
             Some(&preverified),
             None,
             None,
+            None,
             request,
         )
     }
@@ -7113,10 +9152,16 @@ impl Node {
         preverified: PreverifiedBlockProof,
         admission: ExternalBlockAdmission,
     ) -> Result<u64, NodeError> {
-        if !matches!(self.profile.proof, ProofProfile::ProductionV3) {
+        if !matches!(
+            self.profile.proof,
+            ProofProfile::ProductionV3
+                | ProofProfile::ProductionV4
+                | ProofProfile::ProductionV4Direct
+        ) {
             return Err(NodeError::ProofVerifierProfileMismatch);
         }
-        if admission.revision != self.chain_revision
+        if admission.checkpoint_context != self.branch_state_context()
+            || admission.revision != self.chain_revision
             || admission.block_id != block.block_id()
             || admission.parent != block.challenge.previous_block
             || admission.accepted_at != accepted_at
@@ -7129,6 +9174,7 @@ impl Node {
             Some(&preverified),
             admission.branch_state,
             admission.activation_chain,
+            Some(admission.checkpoint_context),
             None,
         )
     }
@@ -7141,10 +9187,16 @@ impl Node {
         admission: ExternalBlockAdmission,
         request: Option<&RemoteProofRequest>,
     ) -> Result<u64, NodeError> {
-        if !matches!(self.profile.proof, ProofProfile::ProductionV3) {
+        if !matches!(
+            self.profile.proof,
+            ProofProfile::ProductionV3
+                | ProofProfile::ProductionV4
+                | ProofProfile::ProductionV4Direct
+        ) {
             return Err(NodeError::ProofVerifierProfileMismatch);
         }
-        if admission.revision != self.chain_revision
+        if admission.checkpoint_context != self.branch_state_context()
+            || admission.revision != self.chain_revision
             || admission.block_id != block.block_id()
             || admission.parent != block.challenge.previous_block
             || admission.accepted_at != accepted_at
@@ -7157,10 +9209,12 @@ impl Node {
             Some(&preverified),
             admission.branch_state,
             admission.activation_chain,
+            Some(admission.checkpoint_context),
             request,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit_block_with_preverification(
         &mut self,
         block: Block,
@@ -7168,12 +9222,28 @@ impl Node {
         preverified: Option<&PreverifiedBlockProof>,
         branch_state: Option<Box<ChainState>>,
         activation_chain: Option<Vec<[u8; 32]>>,
+        checkpoint_context: Option<BranchStateContext>,
         request: Option<&RemoteProofRequest>,
     ) -> Result<u64, NodeError> {
-        ensure_remote_request_live(request)?;
+        if let Err(error) = ensure_remote_request_live(request) {
+            if let (Some(state), Some(mut path), Some(context)) =
+                (branch_state, activation_chain, checkpoint_context)
+                && path.pop() == Some(block.block_id())
+                && state.tip() == block.challenge.previous_block
+            {
+                self.remember_branch_checkpoint(BranchStateCheckpoint {
+                    context,
+                    block_id: state.tip(),
+                    state,
+                    path,
+                });
+            }
+            return Err(error);
+        }
         if self.storage_faulted {
             return Err(NodeError::StorageFaulted);
         }
+        let granted = self.require_work_verdict(&block)?;
         let previous_tip = self.state.tip();
         let confirmed_txids: HashSet<_> =
             block.transactions.iter().map(Transaction::txid).collect();
@@ -7205,7 +9275,7 @@ impl Node {
                 "validated block cannot encode its reversible state delta: {error}"
             ))
         })?;
-        let record = encode_record_v2(
+        let record = encode_record_v3(
             accepted_at,
             &canonical,
             &delta,
@@ -7241,10 +9311,10 @@ impl Node {
             .checked_add(record_length)
             .ok_or_else(|| NodeError::CorruptLog("block log length overflowed".to_owned()))?;
         let locator = BlockRecordLocator {
-            ordinal: self.chain_revision,
+            ordinal: self.record_count,
             offset: self.block_log_length,
             length: record_length,
-            version: BlockRecordVersion::V2,
+            version: BlockRecordVersion::V3,
             complete_digest: record_digest,
             accepted_at: prepared.accepted_at,
             block_id: prepared.block_id,
@@ -7256,14 +9326,25 @@ impl Node {
         // form the request-lifetime linearization point. A cancellation that
         // wins first can never append. Once the recheck succeeds, every later
         // failure is a storage fault rather than an ordinary retryable result.
-        let mut commit_guard = request
+        let commit_guard_result = request
             .map(|request| {
                 request.begin_commit_after_check(|| {
                     #[cfg(test)]
                     self.pause_commit_race(CommitPausePoint::AfterDeadlineCheck);
                 })
             })
-            .transpose()?;
+            .transpose();
+        let mut commit_guard = match commit_guard_result {
+            Ok(guard) => guard,
+            Err(error) => {
+                if let Some(context) = checkpoint_context
+                    && let Some(checkpoint) = prepared.into_parent_checkpoint(context)
+                {
+                    self.remember_branch_checkpoint(checkpoint);
+                }
+                return Err(error);
+            }
+        };
         #[cfg(test)]
         self.pause_commit_race(CommitPausePoint::AfterTransition);
         if let Err(source) = self.log.write_all(&record) {
@@ -7310,9 +9391,14 @@ impl Node {
             }
             return Err(error);
         }
+        let committed_height = locator.height;
         match commit_prepared(&mut self.state, &mut self.index, prepared, locator) {
             Ok(outcome) => {
+                if granted && let Some(catch_up) = self.wallet_catch_up() {
+                    catch_up.raise_top_granted(committed_height);
+                }
                 self.chain_revision = next_revision;
+                self.record_count = self.record_count.saturating_add(1);
                 self.last_record_digest = record_digest;
                 self.block_log_length = final_length;
                 let canonical_tip_changed = self.state.tip() != previous_tip;
@@ -7330,12 +9416,34 @@ impl Node {
                 if let Some(guard) = commit_guard.take() {
                     guard.finish(RemoteProofRequestState::Completed);
                 }
+                if let Some(context) = checkpoint_context
+                    && let Some((state, path)) = outcome.retained_state
+                {
+                    self.remember_branch_checkpoint(BranchStateCheckpoint {
+                        context,
+                        block_id: state.tip(),
+                        state,
+                        path,
+                    });
+                }
+                if canonical_tip_changed {
+                    self.remember_active_branch_checkpoint(
+                        block.challenge.previous_block != previous_tip,
+                    );
+                    self.save_prune_candidate(false);
+                }
                 // Keep the authenticated fast-start state current while the
                 // node is running, including after nonwinning side-branch
                 // appends that change the retained log but not the active tip.
                 // A snapshot failure is non-authoritative: startup safely
                 // falls back to replaying the block log.
                 let _ = self.persist_startup_snapshot();
+                if self
+                    .record_count
+                    .is_multiple_of(startup_snapshot::INDEX_CACHE_INTERVAL)
+                {
+                    let _ = self.persist_index_cache();
+                }
                 Ok(outcome.fees)
             }
             Err(error) => {
@@ -7350,48 +9458,122 @@ impl Node {
         }
     }
 
+    /// Keeps the mempool transactions that are still valid for the next
+    /// block after the chain moved. Each is checked on its own, and those
+    /// left are then checked once as one block set: they formed one before,
+    /// less what the block confirmed or spent, so that normally passes. Only
+    /// if it does not is each checked again with those kept before it, which
+    /// costs a check of the whole prefix per transaction.
     fn revalidate_mempool(&mut self, confirmed_txids: &HashSet<[u8; 32]>) {
         let old_pool = std::mem::take(&mut self.mempool);
-        let mut retained = BTreeMap::new();
-        let mut retained_transactions = Vec::new();
-        let mut retained_spends = HashSet::new();
-        let mut retained_bytes = 0_usize;
+        let mut candidates = Vec::new();
+        let mut candidate_spends = HashSet::new();
 
-        for (txid, entry) in old_pool {
+        for (txid, mut entry) in old_pool {
             if confirmed_txids.contains(&txid) {
                 continue;
             }
+            if rebase_channel_close(&mut entry.transaction, self.state.next_height()) {
+                let Ok(canonical) = encode_transaction(&entry.transaction) else {
+                    continue;
+                };
+                entry.txid = entry.transaction.txid();
+                entry.encoded_bytes = canonical.len();
+            }
+            #[cfg(test)]
+            count_revalidated_transactions(1);
             let Ok(fee_burned) = validate_mempool_transaction(
                 &self.state,
                 &entry.transaction,
                 entry.encoded_bytes,
-                &retained_spends,
+                &candidate_spends,
             ) else {
                 continue;
             };
-            retained_transactions.push(entry.transaction.clone());
-            if self
-                .state
-                .validate_transactions_for_next_block(&retained_transactions)
-                .is_err()
-            {
-                retained_transactions.pop();
-                continue;
-            }
-            retained_spends.extend(entry.transaction.inputs.iter().map(|input| input.previous));
-            retained_bytes += entry.encoded_bytes;
-            retained.insert(
-                txid,
-                MempoolEntry {
-                    fee_burned,
-                    ..entry
-                },
-            );
+            candidate_spends.extend(entry.transaction.inputs.iter().map(|input| input.previous));
+            candidates.push(MempoolEntry {
+                fee_burned,
+                ..entry
+            });
         }
 
-        self.mempool = retained;
-        self.mempool_bytes = retained_bytes;
+        let transactions = candidates
+            .iter()
+            .map(|entry| entry.transaction.clone())
+            .collect::<Vec<_>>();
+        #[cfg(test)]
+        count_revalidated_transactions(transactions.len());
+        let kept = if self
+            .state
+            .validate_transactions_for_next_block(&transactions)
+            .is_ok()
+        {
+            candidates
+        } else {
+            let mut kept = Vec::new();
+            let mut kept_transactions = Vec::new();
+            for entry in candidates {
+                kept_transactions.push(entry.transaction.clone());
+                #[cfg(test)]
+                count_revalidated_transactions(kept_transactions.len());
+                if self
+                    .state
+                    .validate_transactions_for_next_block(&kept_transactions)
+                    .is_err()
+                {
+                    kept_transactions.pop();
+                    continue;
+                }
+                kept.push(entry);
+            }
+            kept
+        };
+
+        self.mempool_bytes = kept.iter().map(|entry| entry.encoded_bytes).sum();
+        self.mempool = kept.into_iter().map(|entry| (entry.txid, entry)).collect();
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Transactions that block-set checks in [`Node::revalidate_mempool`]
+    /// covered on this thread, each counted once per check it was in.
+    static REVALIDATED_TRANSACTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_revalidated_transactions(count: usize) {
+    REVALIDATED_TRANSACTIONS.with(|counted| counted.set(counted.get() + count));
+}
+
+/// Moves an inference channel close to `height`. Consensus accepts a close
+/// only with every output spendable at the height that mines it, and the
+/// witness does not commit to that height. Pools take mempool transactions
+/// only when the tip changes, so a close held at one height would miss every
+/// template; carried forward, it waits for a block like any other
+/// transaction. Returns whether anything changed.
+fn rebase_channel_close(transaction: &mut Transaction, height: u64) -> bool {
+    if !is_channel_close(transaction) {
+        return false;
+    }
+    let mut changed = false;
+    for output in &mut transaction.outputs {
+        changed |= output.spendable_height != height;
+        output.spendable_height = height;
+    }
+    changed
+}
+
+/// Whether `transaction` closes an inference channel: one input, spent by
+/// a settlement or a refund.
+fn is_channel_close(transaction: &Transaction) -> bool {
+    matches!(
+        transaction.inputs.as_slice(),
+        [input] if matches!(
+            input.witness,
+            InputWitness::InferenceSettlement { .. } | InputWitness::InferenceRefund { .. }
+        )
+    )
 }
 
 fn mempool_spent_inputs(mempool: &BTreeMap<[u8; 32], MempoolEntry>) -> HashSet<OutPoint> {
@@ -7545,14 +9727,34 @@ pub fn submit_shared_block(
         block,
         accepted_at,
         SharedBlockPolicy::AnyBranch,
+        BlockOrigin::InProcess,
         None,
         None,
     )
 }
 
-/// P2P submission route with a connection-lifetime cancellation signal. A
-/// disconnected session is removed from both verifier queues before it can be
-/// granted scarce worker capacity.
+/// [`submit_shared_block`] for a block posted to the RPC; `loopback` for a
+/// connection from this machine.
+pub(crate) fn submit_shared_rpc_block(
+    shared: &Arc<Mutex<Node>>,
+    block: Block,
+    accepted_at: u64,
+    loopback: bool,
+) -> Result<u64, NodeError> {
+    submit_shared_block_with_policy(
+        shared,
+        block,
+        accepted_at,
+        SharedBlockPolicy::AnyBranch,
+        BlockOrigin::Rpc { loopback },
+        None,
+        None,
+    )
+}
+
+/// [`submit_shared_peer_block_from`] for a block from an anonymous peer that
+/// did not send it itself.
+#[cfg(test)]
 pub(crate) fn submit_shared_peer_block_cancellable(
     shared: &Arc<Mutex<Node>>,
     block: Block,
@@ -7560,11 +9762,29 @@ pub(crate) fn submit_shared_peer_block_cancellable(
     peer: RemoteProofPeerId,
     request: RemoteProofRequest,
 ) -> Result<u64, NodeError> {
+    submit_shared_peer_block_from(shared, block, accepted_at, peer, request, false, None)
+}
+
+/// P2P submission route with a connection-lifetime cancellation signal. A
+/// disconnected session is removed from both verifier queues before it can be
+/// granted scarce worker capacity. `sender` is the peer that sent the block,
+/// or that a sync session fetched it from; the peer may be `trusted` (see
+/// [`BlockOrigin::Peer`]).
+pub(crate) fn submit_shared_peer_block_from(
+    shared: &Arc<Mutex<Node>>,
+    block: Block,
+    accepted_at: u64,
+    peer: RemoteProofPeerId,
+    request: RemoteProofRequest,
+    trusted: bool,
+    sender: Option<work_gate::BlockSender>,
+) -> Result<u64, NodeError> {
     submit_shared_block_with_policy(
         shared,
         block,
         accepted_at,
         SharedBlockPolicy::AnyBranch,
+        BlockOrigin::Peer { trusted, sender },
         Some(peer),
         Some(request),
     )
@@ -7583,6 +9803,7 @@ pub fn submit_shared_tip_block(
         block,
         accepted_at,
         SharedBlockPolicy::ActiveTipOnly,
+        BlockOrigin::InProcess,
         None,
         None,
     )
@@ -7592,6 +9813,49 @@ pub fn submit_shared_tip_block(
 enum SharedBlockPolicy {
     AnyBranch,
     ActiveTipOnly,
+}
+
+/// Where a block submitted for admission came from. Above the release
+/// checkpoint it decides whether the block's work check waits for the work
+/// lane as priority: a local miner's block (from this process or over
+/// loopback) and a block from an operator-configured or bootstrap peer do; a
+/// block from any other peer does not, even one that extends the tip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockOrigin {
+    /// This process. A block that extends the active tip waits as priority.
+    InProcess,
+    /// The RPC. A connection from this machine (`loopback`) waits as
+    /// priority.
+    Rpc { loopback: bool },
+    /// A peer: the one that sent the block, or the one a sync session
+    /// fetched it from (`sender`, if known). An operator-configured or
+    /// bootstrap peer, or one on this machine (`trusted`), waits as priority.
+    Peer {
+        trusted: bool,
+        sender: Option<work_gate::BlockSender>,
+    },
+}
+
+impl BlockOrigin {
+    /// The peer the block came from, if a peer did.
+    fn sender(self) -> Option<work_gate::BlockSender> {
+        match self {
+            Self::Peer { sender, .. } => sender,
+            Self::InProcess | Self::Rpc { .. } => None,
+        }
+    }
+
+    /// The peer address the block counts against under
+    /// [`work_gate::MAX_LONE_REFUSALS_PER_SENDER`]: none for a trusted peer.
+    fn counted_sender(self) -> Option<IpAddr> {
+        match self {
+            Self::Peer {
+                trusted: false,
+                sender,
+            } => sender.map(|sender| sender.address),
+            Self::Peer { .. } | Self::InProcess | Self::Rpc { .. } => None,
+        }
+    }
 }
 
 struct ProofAttemptStart {
@@ -7645,7 +9909,7 @@ fn latch_shared_external_completion_failure(
 
 fn begin_proof_attempt(
     block_preverifier: &BlockPreverifier,
-    production_v3: bool,
+    production_admission: bool,
     remote_peer: Option<RemoteProofPeerId>,
     remote_request: Option<&RemoteProofRequest>,
     block_cache_digest: [u8; 32],
@@ -7653,7 +9917,7 @@ fn begin_proof_attempt(
     // Production remote sessions reserve FIFO admission before consulting the
     // successful-proof cache. A cache hit avoids relation dispatch only; it
     // cannot overtake a peer already waiting for network admission.
-    let remote_permit = if production_v3 {
+    let remote_permit = if production_admission {
         match (remote_peer, remote_request) {
             (Some(peer), Some(request)) => {
                 Some(block_preverifier.reserve_remote_cancellable(peer, request.clone())?)
@@ -7689,36 +9953,45 @@ fn submit_shared_block_with_policy(
     block: Block,
     accepted_at: u64,
     policy: SharedBlockPolicy,
+    origin: BlockOrigin,
     remote_peer: Option<RemoteProofPeerId>,
     remote_request: Option<RemoteProofRequest>,
 ) -> Result<u64, NodeError> {
     let block_id = block.block_id();
     ensure_remote_request_live(remote_request.as_ref())?;
-    let (block_preverifier, production_v3) = {
+    let (block_preverifier, production_admission, work_rule) = {
         let node = lock_shared_node(shared, remote_request.as_ref())?;
         (
             node.block_preverifier(),
-            matches!(node.profile.proof, ProofProfile::ProductionV3),
+            matches!(
+                node.profile.proof,
+                ProofProfile::ProductionV3
+                    | ProofProfile::ProductionV4
+                    | ProofProfile::ProductionV4Direct
+            ),
+            node.work_gate.is_some(),
         )
     };
-    if production_v3 {
+    if production_admission || work_rule {
         // Keep trivial duplicates, cached deterministic rejects, unknown
         // parents, malformed bodies, and impossible headers out of the scarce
         // proof queue. This snapshot is deliberately discarded and repeated
         // authoritatively after the permit is acquired.
-        let node = lock_shared_node(shared, remote_request.as_ref())?;
+        let mut node = lock_shared_node(shared, remote_request.as_ref())?;
         if matches!(policy, SharedBlockPolicy::ActiveTipOnly)
             && block.challenge.previous_block != node.state.tip()
         {
             return Err(NodeError::StaleBlockAdmission);
         }
-        node.preflight_external_block_admission(&block, accepted_at)?;
+        node.preflight_external_block_admission_remembered(&block, accepted_at, origin.sender())?;
+        // Before its proof is checked: a deferred block costs nothing.
+        node.require_lone_refusal_budget(&block, origin.counted_sender())?;
     }
     ensure_remote_request_live(remote_request.as_ref())?;
     let block_cache_digest = canonical_block_cache_digest(&block)?;
     let attempt = begin_proof_attempt(
         &block_preverifier,
-        production_v3,
+        production_admission,
         remote_peer,
         remote_request.as_ref(),
         block_cache_digest,
@@ -7748,20 +10021,32 @@ fn submit_shared_block_with_policy(
         let permit = if let Some(request) = remote_request.as_ref() {
             block_preverifier.reserve_cancellable(request.clone())?
         } else {
-            match policy {
-                SharedBlockPolicy::AnyBranch => block_preverifier.reserve()?,
-                SharedBlockPolicy::ActiveTipOnly => block_preverifier.reserve_priority()?,
+            // Loopback RPC is an operator-owned submission path, including
+            // recovery of a complete downloaded block. It must not be refused
+            // by a full remote/normal queue while reserved local capacity is
+            // idle. This changes scheduling only: every preflight, proof,
+            // work, fork-state and commit check below still runs unchanged.
+            if matches!(policy, SharedBlockPolicy::ActiveTipOnly)
+                || matches!(origin, BlockOrigin::Rpc { loopback: true })
+            {
+                block_preverifier.reserve_priority()?
+            } else {
+                block_preverifier.reserve()?
             }
         };
         {
-            let node = lock_shared_node(shared, remote_request.as_ref())?;
+            let mut node = lock_shared_node(shared, remote_request.as_ref())?;
             if matches!(policy, SharedBlockPolicy::ActiveTipOnly)
                 && block.challenge.previous_block != node.state.tip()
             {
                 return Err(NodeError::StaleBlockAdmission);
             }
-            if production_v3 {
-                node.preflight_external_block_admission(&block, accepted_at)?;
+            if production_admission {
+                node.preflight_external_block_admission_remembered(
+                    &block,
+                    accepted_at,
+                    origin.sender(),
+                )?;
             }
         }
         let result = if remote_permit
@@ -7779,7 +10064,7 @@ fn submit_shared_block_with_policy(
         match finalize_proof_attempt(remote_permit, Some(permit), result) {
             Ok(preverified) => preverified,
             Err(error) => {
-                if production_v3 {
+                if production_admission {
                     let mut node = lock_shared_node(shared, remote_request.as_ref())?;
                     if is_cacheable_proof_rejection(&error) {
                         node.remember_rejected_proof(block_id);
@@ -7794,24 +10079,77 @@ fn submit_shared_block_with_policy(
 
     ensure_remote_request_live(remote_request.as_ref())?;
 
-    let admission_work = {
-        let mut node = lock_shared_node(shared, remote_request.as_ref())?;
+    let work = {
+        let node = lock_shared_node(shared, remote_request.as_ref())?;
         if matches!(policy, SharedBlockPolicy::ActiveTipOnly)
             && block.challenge.previous_block != node.state.tip()
         {
             return Err(NodeError::StaleBlockAdmission);
         }
-        node.begin_external_block_admission(&block, accepted_at)?
+        node.work_admission(
+            &block,
+            matches!(policy, SharedBlockPolicy::ActiveTipOnly),
+            origin,
+        )?
+    };
+    #[cfg(test)]
+    {
+        let hook = lock_shared_node(shared, remote_request.as_ref())?
+            .after_work_admission
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    if let Some(work) = work
+        && let Err(rejection) = work.ensure(remote_request.as_ref())
+    {
+        // A verdict reached after the request's deadline still counts: the
+        // node lock is taken without the deadline, and the mismatch is
+        // returned as it is.
+        if rejection.remember {
+            shared
+                .lock()
+                .map_err(|_| NodeError::SharedNodePoisoned)?
+                .remember_work_mismatch(&block, &rejection.error);
+        }
+        return Err(rejection.error);
+    }
+    ensure_remote_request_live(remote_request.as_ref())?;
+
+    // A block off the active tip replays its branch state in the single
+    // reconstruction lane. Take the lane before checking out that state and
+    // reading its replay blocks under the node mutex: a block that would only
+    // time out in the lane must not hold the mutex its holder needs, and the
+    // holder must start from the progress the previous holder handed back.
+    let mut reconstruction_permit = None;
+    let admission_work = loop {
+        let mut node = lock_shared_node(shared, remote_request.as_ref())?;
+        let off_tip = block.challenge.previous_block != node.state.tip();
+        if matches!(policy, SharedBlockPolicy::ActiveTipOnly) && off_tip {
+            return Err(NodeError::StaleBlockAdmission);
+        }
+        if production_admission && off_tip && reconstruction_permit.is_none() {
+            drop(node);
+            reconstruction_permit = Some(block_preverifier.reserve_reconstruction()?);
+            continue;
+        }
+        break node.begin_external_block_admission(&block, accepted_at)?;
     };
 
     let admission = match admission_work {
-        Some(mut work) => {
-            let _reconstruction_permit = work
-                .requires_reconstruction()
-                .then(|| block_preverifier.reserve_reconstruction())
-                .transpose()?;
+        Some(work) => {
+            // Declared before `pending_work`, so that replay progress is handed
+            // back before the lane is released.
+            let _reconstruction_permit =
+                reconstruction_permit.filter(|_| work.requires_reconstruction());
+            let mut pending_work = PendingExternalWork {
+                shared: Arc::clone(shared),
+                work: Some(work),
+            };
             loop {
                 ensure_remote_request_live(remote_request.as_ref())?;
+                let work = pending_work.work.take().expect("pending replay work");
                 let work_node_instance_id = work.node_instance_id;
                 let work_revision = work.revision;
                 let progress = match catch_unwind(AssertUnwindSafe(|| work.complete(&block))) {
@@ -7829,10 +10167,14 @@ fn submit_shared_block_with_policy(
                     }
                     Err(_) => return Err(NodeError::ProofVerifierPanicked),
                 };
+                let mut pending = PendingExternalAdmission {
+                    shared: Arc::clone(shared),
+                    progress: Some(progress),
+                };
                 ensure_remote_request_live(remote_request.as_ref())?;
-                match progress {
-                    ExternalBlockAdmissionProgress::Ready(admission) => break Some(admission),
-                    ExternalBlockAdmissionProgress::Checkpoint { checkpoint } => {
+                match pending.progress.as_ref().expect("pending admission") {
+                    ExternalBlockAdmissionProgress::Ready(_) => break Some(pending),
+                    ExternalBlockAdmissionProgress::Checkpoint { .. } => {
                         block_preverifier.ensure_reconstruction_open()?;
                         let mut node = lock_shared_node(shared, remote_request.as_ref())?;
                         if matches!(policy, SharedBlockPolicy::ActiveTipOnly)
@@ -7840,11 +10182,16 @@ fn submit_shared_block_with_policy(
                         {
                             return Err(NodeError::StaleBlockAdmission);
                         }
-                        work = node.continue_external_block_admission(
+                        let Some(ExternalBlockAdmissionProgress::Checkpoint { checkpoint }) =
+                            pending.progress.take()
+                        else {
+                            unreachable!("checked pending checkpoint");
+                        };
+                        pending_work.work = Some(node.continue_external_block_admission(
                             &block,
                             accepted_at,
                             checkpoint,
-                        )?;
+                        )?);
                     }
                 }
             }
@@ -7861,7 +10208,12 @@ fn submit_shared_block_with_policy(
     }
     let externally_admitted = admission.is_some();
     let result = match admission {
-        Some(mut admission) => {
+        Some(mut pending) => {
+            let Some(ExternalBlockAdmissionProgress::Ready(mut admission)) =
+                pending.progress.take()
+            else {
+                unreachable!("checked ready admission");
+            };
             if admission.branch_state.is_some() {
                 node.preflight_external_block_admission(&block, accepted_at)?;
                 admission.revision = node.chain_revision;
@@ -7902,17 +10254,22 @@ fn canonical_block_cache_digest(block: &Block) -> Result<[u8; 32], NodeError> {
     Ok(*hasher.finalize().as_bytes())
 }
 
+/// Remembers `digest`, dropping the oldest entries past
+/// [`MAX_REJECTED_BLOCK_IDS`] and passing each one to `expired`. A digest
+/// already held keeps its place.
 fn remember_bounded_digest(
     entries: &mut HashSet<[u8; 32]>,
     order: &mut VecDeque<[u8; 32]>,
     digest: [u8; 32],
+    mut expired: impl FnMut([u8; 32]),
 ) {
     if entries.insert(digest) {
         order.push_back(digest);
     }
     while order.len() > MAX_REJECTED_BLOCK_IDS {
-        if let Some(expired) = order.pop_front() {
-            entries.remove(&expired);
+        if let Some(oldest) = order.pop_front() {
+            entries.remove(&oldest);
+            expired(oldest);
         }
     }
 }
@@ -7939,12 +10296,19 @@ fn is_cacheable_proof_rejection(error: &NodeError) -> bool {
     )
 }
 
+/// Whether a remote block's outcome counts against its sender: a failed
+/// proof, or work that two independent engines agree does not match. A
+/// mismatch only one engine found ([`NodeError::WorkMismatchUnconfirmed`])
+/// does not.
 fn is_remote_peer_proof_failure(error: &NodeError) -> bool {
     matches!(
         error,
         NodeError::ProofVerifierWorker(worker_error)
             if worker_error.is_dispatched_proof_failure()
-    ) || matches!(error, NodeError::Pow(_))
+    ) || matches!(
+        error,
+        NodeError::Pow(_) | NodeError::WorkRecomputationMismatch(_)
+    )
 }
 
 fn finalize_proof_attempt<T>(
@@ -7982,6 +10346,7 @@ fn signed_wallet_delta(credits: u64, debits: u64) -> String {
     }
 }
 
+#[cfg(test)]
 fn retain_newest_wallet_history(
     history: &mut VecDeque<WalletHistoryEntry>,
     limit: usize,
@@ -8079,9 +10444,18 @@ fn prepare_block(
         return Err(NodeError::StaleBlockAdmission);
     }
     if !active_candidate
-        && cumulative_work > index.active_work
         && requires_external_preverification(&params)
         && activation_chain.is_none()
+        && late_branch::decide_branch(
+            index,
+            late_branch::BranchCandidate {
+                parent,
+                height: block.challenge.height,
+                accepted_at,
+                cumulative_work,
+            },
+        )?
+        .activates
     {
         return Err(NodeError::ProductionV3Unavailable);
     }
@@ -8109,7 +10483,10 @@ fn rebuild_state_to(
     tip: [u8; 32],
     external_preverifier: Option<&BlockPreverifier>,
 ) -> Result<ChainState, NodeError> {
-    let mut state = ChainState::new(params, verifier.clone())?;
+    let mut state = match index.reconstruction_base(tip)? {
+        (_, Some(base), _) => *base,
+        (_, None, _) => ChainState::new(params, verifier.clone())?,
+    };
     replay_indexed_state_to(
         block_log,
         block_log_path,
@@ -8131,12 +10508,18 @@ fn replay_indexed_state_to(
     tip: [u8; 32],
     external_preverifier: Option<&BlockPreverifier>,
 ) -> Result<(), NodeError> {
-    if state.tip() != index.genesis {
-        return Err(NodeError::CorruptLog(
-            "indexed replay must begin at virtual genesis".to_owned(),
-        ));
-    }
-    for block_id in index.path_to(tip)? {
+    let path = index.path_to(tip)?;
+    let start = if state.tip() == index.genesis {
+        0
+    } else {
+        path.iter()
+            .position(|block_id| *block_id == state.tip())
+            .map(|position| position + 1)
+            .ok_or_else(|| {
+                NodeError::CorruptLog("indexed replay base is not on the replayed path".to_owned())
+            })?
+    };
+    for block_id in path.into_iter().skip(start) {
         let entry = index.blocks.get(&block_id).ok_or_else(|| {
             NodeError::CorruptLog("fork path refers to an absent block".to_owned())
         })?;
@@ -8147,7 +10530,9 @@ fn replay_indexed_state_to(
             block_id,
             params.network_id,
             requires_external_preverification(&params),
-        )?;
+        )?
+        .into_full()
+        .ok_or(NodeError::BlockProofPruned(block_id))?;
         if block.block_id() != block_id
             || block.challenge.previous_block != entry.parent()
             || block.challenge.height != entry.height()
@@ -8201,6 +10586,7 @@ fn replay_indexed_state_to(
 
 struct CommitOutcome {
     fees: u64,
+    retained_state: Option<(Box<ChainState>, Vec<[u8; 32]>)>,
 }
 
 fn commit_prepared(
@@ -8209,7 +10595,7 @@ fn commit_prepared(
     mut prepared: PreparedBlock,
     locator: BlockRecordLocator,
 ) -> Result<CommitOutcome, NodeError> {
-    if locator.version != BlockRecordVersion::V2
+    if locator.version == BlockRecordVersion::LegacyV1
         || locator.block_id != prepared.block_id
         || locator.parent != prepared.parent
         || locator.height != prepared.height
@@ -8220,13 +10606,35 @@ fn commit_prepared(
             "prepared block metadata does not match its durable record locator".to_owned(),
         ));
     }
-    let activates = prepared.cumulative_work > index.active_work;
-    if matches!(prepared.candidate, ValidatedCandidate::Active(_)) && !activates {
-        return Err(NodeError::CorruptLog(
-            "active extension did not increase cumulative work".to_owned(),
-        ));
-    }
     let was_active = matches!(prepared.candidate, ValidatedCandidate::Active(_));
+    let activates = if was_active {
+        if prepared.cumulative_work <= index.active_work {
+            return Err(NodeError::CorruptLog(
+                "active extension did not increase cumulative work".to_owned(),
+            ));
+        }
+        true
+    } else {
+        let decision = late_branch::decide_branch(
+            index,
+            late_branch::BranchCandidate {
+                parent: prepared.parent,
+                height: prepared.height,
+                accepted_at: prepared.accepted_at,
+                cumulative_work: prepared.cumulative_work,
+            },
+        )?;
+        if !decision.activates && decision.extra_blocks != 0 {
+            tracing::info!(
+                block = %hex::encode(prepared.block_id),
+                height = prepared.height,
+                lateness_seconds = decision.lateness_seconds,
+                extra_blocks = decision.extra_blocks,
+                "a late branch holds more work but not the extra work its lateness requires; the active chain stays"
+            );
+        }
+        decision.activates
+    };
     let mut externally_prepared_chain = prepared.activation_chain.take();
     let next_active_chain = if activates && !was_active {
         if let Some(chain) = externally_prepared_chain.take() {
@@ -8242,6 +10650,7 @@ fn commit_prepared(
         None
     };
 
+    let mut retained_state = None;
     let (fees, successor_header) = match prepared.candidate {
         ValidatedCandidate::Active(validated) => {
             let fees = active_state.commit_validated(validated)?;
@@ -8255,7 +10664,10 @@ fn commit_prepared(
             let fees = state.commit_validated(validated)?;
             let successor_header = state.successor_header_preflight()?;
             if activates {
-                *active_state = *state;
+                let old_state = std::mem::replace(active_state, *state);
+                retained_state = Some((Box::new(old_state), index.active_chain.clone()));
+            } else if let Some(path) = externally_prepared_chain.take() {
+                retained_state = Some((state, path));
             }
             (fees, successor_header)
         }
@@ -8276,7 +10688,9 @@ fn commit_prepared(
     index
         .transactions
         .insert_block(prepared.block_id, prepared.transaction_ids);
-    index.addresses.insert_entries(prepared.address_entries);
+    index
+        .addresses
+        .insert_block_entries(prepared.address_entries);
     if activates {
         if was_active {
             index.active_chain.push(prepared.block_id);
@@ -8306,7 +10720,10 @@ fn commit_prepared(
         }
         index.active_work = prepared.cumulative_work;
     }
-    Ok(CommitOutcome { fees })
+    Ok(CommitOutcome {
+        fees,
+        retained_state,
+    })
 }
 
 #[derive(Debug)]
@@ -8322,9 +10739,36 @@ struct RpcRequestHead {
     target: String,
     content_type: Option<String>,
     authorization: Option<Zeroizing<String>>,
+    browser: RpcBrowserHeaders,
     expect_continue: bool,
     body_length: usize,
     body_prefix: Vec<u8>,
+}
+
+/// Browser-controlled headers that decide whether a local-only route may run.
+/// Repeats are recorded rather than rejected so every other route parses
+/// exactly as before; a local-only route refuses them as ambiguous.
+#[derive(Debug, Default)]
+struct RpcBrowserHeaders {
+    host: Option<String>,
+    origin: Option<String>,
+    sec_fetch_site: Option<String>,
+    repeated: bool,
+}
+
+impl RpcBrowserHeaders {
+    fn record(&mut self, name: &str, value: &str) {
+        let slot = if name.eq_ignore_ascii_case("host") {
+            &mut self.host
+        } else if name.eq_ignore_ascii_case("origin") {
+            &mut self.origin
+        } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+            &mut self.sec_fetch_site
+        } else {
+            return;
+        };
+        self.repeated |= slot.replace(value.to_owned()).is_some();
+    }
 }
 
 struct DeadlineReader<'a> {
@@ -8623,19 +11067,115 @@ fn handle_rpc_connection_shared(
         .map_err(|_| NodeError::SharedNodePoisoned)?
         .params
         .network_id;
-    let request = match read_rpc_request(&mut deadline_reader, network_id) {
+    let head = match read_checked_rpc_request_head(&mut deadline_reader, network_id) {
+        Ok(head) => head,
+        Err(error) => {
+            return write_rpc_response(stream, RpcResponse::node_error(error));
+        }
+    };
+    // A local-only route is refused on its head: its body, up to the block
+    // size, is never read.
+    if let Some(refusal) = local_only_rpc_refusal(&head.target, &head.browser) {
+        return write_rpc_response(stream, refusal);
+    }
+    let request = match read_rpc_request_body(&mut deadline_reader, head) {
         Ok(request) => request,
         Err(error) => {
             return write_rpc_response(stream, RpcResponse::node_error(error));
         }
     };
     let response = if request.method == "POST" && request.target == "/v1/block" {
-        route_shared_block_request(request, shared)
+        // A local miner submits over loopback.
+        let loopback = stream
+            .peer_addr()
+            .is_ok_and(|address| address.ip().to_canonical().is_loopback());
+        route_shared_block_request(request, shared, loopback)
     } else {
         let mut node = shared.lock().map_err(|_| NodeError::SharedNodePoisoned)?;
         route_rpc_request(request, &mut node)
     };
     write_rpc_response(stream, response)
+}
+
+/// Routes that read the node wallet or change node state answer only local
+/// clients: wallet reads and spends, development mining to a caller-chosen
+/// destination, and transaction and block submission. The check is by path for
+/// any method, so a future `/v1/wallet/...` route is covered too. The remaining
+/// routes are public chain-data reads, and the explorer reaches its read paths
+/// through a tunnel that forwards its public hostname as Host.
+fn is_local_only_rpc_target(target: &str) -> bool {
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    matches!(
+        path,
+        "/v1/wallet" | "/v1/mine" | "/v1/transaction" | "/v1/block"
+    ) || path.starts_with("/v1/wallet/")
+}
+
+/// Refuses a local-only route unless its Host names this machine and no
+/// browser context points elsewhere. A page that DNS-rebinds its own hostname
+/// to 127.0.0.1 is same-origin to the browser, but still sends that hostname
+/// as Host. `Origin` and `Sec-Fetch-Site` also stop cross-site pages that
+/// address 127.0.0.1 directly.
+fn local_only_rpc_refusal(target: &str, browser: &RpcBrowserHeaders) -> Option<RpcResponse> {
+    if !is_local_only_rpc_target(target) {
+        return None;
+    }
+    let error = if browser.repeated {
+        "local-only RPC route refuses repeated Host, Origin or Sec-Fetch-Site headers"
+    } else if !browser.host.as_deref().is_some_and(is_loopback_authority) {
+        "local-only RPC route requires a loopback Host header (127.0.0.0/8, [::1] or localhost)"
+    } else if browser
+        .origin
+        .as_deref()
+        .is_some_and(|origin| !is_loopback_origin(origin))
+    {
+        "local-only RPC route refuses a non-loopback browser Origin"
+    } else if browser
+        .sec_fetch_site
+        .as_deref()
+        .is_some_and(|site| site.eq_ignore_ascii_case("cross-site"))
+    {
+        "local-only RPC route refuses cross-site browser requests"
+    } else {
+        return None;
+    };
+    Some(RpcResponse::json_error(403, "Forbidden", error))
+}
+
+/// Whether `authority` (`host[:port]`) names this machine: an IPv4 literal in
+/// 127.0.0.0/8, `[::1]` or `localhost` (any case), with any numeric port.
+fn is_loopback_authority(authority: &str) -> bool {
+    let (host, port) = match authority.rfind(':') {
+        // A colon followed by `]` is inside an IPv6 literal, not a port.
+        Some(colon) if !authority[colon..].contains(']') => {
+            (&authority[..colon], Some(&authority[colon + 1..]))
+        }
+        _ => (authority, None),
+    };
+    if port.is_some_and(|port| port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit())) {
+        return false;
+    }
+    if let Some(address) = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+    {
+        return address
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|address| address.is_loopback());
+    }
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<Ipv4Addr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+/// Whether a browser `Origin` is a page served from this machine. Opaque
+/// (`null`) and non-HTTP origins are not.
+fn is_loopback_origin(origin: &str) -> bool {
+    origin.split_once("://").is_some_and(|(scheme, authority)| {
+        (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            && is_loopback_authority(authority)
+    })
 }
 
 fn route_rpc_request(request: RpcRequest, node: &mut Node) -> RpcResponse {
@@ -8704,7 +11244,7 @@ fn route_rpc_request_inner(request: RpcRequest, node: &mut Node) -> RpcResponse 
         }
         ("GET", target) if target.starts_with("/v1/explorer/transaction/") => {
             let query = &target[25..];
-            match node.explorer_transaction(query) {
+            match node.explorer_transaction_detail(query) {
                 Ok(Some(transaction)) => match serde_json::to_value(transaction) {
                     Ok(value) => RpcResponse::json(200, "OK", value),
                     Err(error) => RpcResponse::json_error(500, "Internal Server Error", error),
@@ -8841,6 +11381,7 @@ fn route_rpc_request_inner(request: RpcRequest, node: &mut Node) -> RpcResponse 
                     error @ (NodeError::MempoolUnconfirmedInput(_)
                     | NodeError::MempoolTransactionLimit
                     | NodeError::MempoolByteLimit
+                    | NodeError::MempoolCloseLimit
                     | NodeError::MempoolFeeTooLow { .. }
                     | NodeError::Chain(_)),
                 ) => RpcResponse::json_error(422, "Unprocessable Content", error),
@@ -8891,7 +11432,11 @@ fn route_rpc_request_inner(request: RpcRequest, node: &mut Node) -> RpcResponse 
     }
 }
 
-fn route_shared_block_request(request: RpcRequest, shared: &Arc<Mutex<Node>>) -> RpcResponse {
+fn route_shared_block_request(
+    request: RpcRequest,
+    shared: &Arc<Mutex<Node>>,
+    loopback: bool,
+) -> RpcResponse {
     let network_id = match shared.lock() {
         Ok(node) => node.params.network_id,
         Err(_) => return RpcResponse::node_error(NodeError::SharedNodePoisoned),
@@ -8904,7 +11449,7 @@ fn route_shared_block_request(request: RpcRequest, shared: &Arc<Mutex<Node>>) ->
         Ok(accepted_at) => accepted_at,
         Err(error) => return RpcResponse::node_error(error),
     };
-    let fees_burned = match submit_shared_block(shared, block, accepted_at) {
+    let fees_burned = match submit_shared_rpc_block(shared, block, accepted_at, loopback) {
         Ok(fees_burned) => fees_burned,
         Err(error) => return RpcResponse::node_error(error),
     };
@@ -8971,15 +11516,7 @@ fn has_json_content_type(content_type: Option<&str>) -> bool {
 }
 
 fn parse_wallet_recipient(value: &str) -> Result<[u8; 32], NodeError> {
-    if value.len() != 64 {
-        return Err(NodeError::InvalidWalletRecipient);
-    }
-    let bytes = hex::decode(value).map_err(|_| NodeError::InvalidWalletRecipient)?;
-    let recipient: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| NodeError::InvalidWalletRecipient)?;
-    VerifyingKey::from_bytes(&recipient).map_err(|_| NodeError::InvalidWalletRecipient)?;
-    Ok(recipient)
+    parse_key_destination(value).ok_or(NodeError::InvalidWalletRecipient)
 }
 
 fn parse_cmfd_atoms(value: &str) -> Result<u64, NodeError> {
@@ -9122,14 +11659,29 @@ fn template_json(template: &BlockTemplate, profile: NetworkProfile) -> serde_jso
     })
 }
 
-fn read_rpc_request(reader: &mut impl Read, network_id: [u8; 32]) -> Result<RpcRequest, NodeError> {
+#[cfg(test)]
+fn read_rpc_request(
+    reader: &mut impl Read,
+    network_id: [u8; 32],
+) -> Result<(RpcRequest, RpcBrowserHeaders), NodeError> {
+    let mut head = read_checked_rpc_request_head(reader, network_id)?;
+    let browser = std::mem::take(&mut head.browser);
+    Ok((read_rpc_request_body(reader, head)?, browser))
+}
+
+/// The head of a node RPC request, which may not ask for
+/// `Expect: 100-continue`.
+fn read_checked_rpc_request_head(
+    reader: &mut impl Read,
+    network_id: [u8; 32],
+) -> Result<RpcRequestHead, NodeError> {
     let head = read_rpc_request_head(reader, network_id)?;
     if head.expect_continue {
         return Err(NodeError::InvalidRpcRequest(
             "Expect: 100-continue is not supported".to_owned(),
         ));
     }
-    read_rpc_request_body(reader, head)
+    Ok(head)
 }
 
 fn read_rpc_request_head(
@@ -9178,6 +11730,7 @@ fn read_rpc_request_head(
     let mut content_length = None;
     let mut content_type = None;
     let mut authorization = None;
+    let mut browser = RpcBrowserHeaders::default();
     let mut expect_continue = false;
     let mut expect_seen = false;
     let body_limit = rpc_body_limit(request_parts[0], request_parts[1], network_id);
@@ -9230,6 +11783,8 @@ fn read_rpc_request_head(
             return Err(NodeError::InvalidRpcRequest(
                 "Transfer-Encoding is not supported".to_owned(),
             ));
+        } else {
+            browser.record(name, value);
         }
     }
 
@@ -9256,6 +11811,7 @@ fn read_rpc_request_head(
         target: request_parts[1].to_owned(),
         content_type,
         authorization,
+        browser,
         expect_continue,
         body_length,
         body_prefix,
@@ -9328,13 +11884,13 @@ fn write_rpc_response(stream: &mut impl Write, response: RpcResponse) -> Result<
 
 #[cfg(test)]
 fn insecure_dev_destination(secret_byte: u8) -> [u8; 32] {
-    let signing = SigningKey::from_bytes(&[secret_byte; 32])
+    let signing = SigningKey::from_slice(&[secret_byte; 32])
         .expect("fixed nonzero development signing key must be valid");
     signing.verifying_key().to_bytes().into()
 }
 
 fn insecure_dev_wallet_signing_key() -> SigningKey {
-    SigningKey::from_bytes(&[0x13; 32])
+    SigningKey::from_slice(&[0x13; 32])
         .expect("fixed nonzero development wallet signing key must be valid")
 }
 
@@ -9344,6 +11900,7 @@ enum MetadataState {
     Legacy,
     Current,
     EmptyRc4Upgrade,
+    CompactMainnetUpgrade,
 }
 
 const RC4_FINGERPRINT: [u8; 32] = [
@@ -9412,6 +11969,13 @@ fn load_metadata(
                 return Err(NodeError::InvalidMetadata);
             }
             if bytes[8..40] != fingerprint {
+                #[cfg(feature = "compact-mainnet")]
+                if fingerprint == cmfd_consensus::compact_mainnet_fork::CompactMainnetForkIdentity::pinned().fingerprint()
+                    && bytes[8..40] == cmfd_consensus::compact_mainnet_fork::COMPACT_MAINNET_PREDECESSOR_FINGERPRINT
+                    && flags == METADATA_WALLET_KEY_FLAG
+                {
+                    return Ok(MetadataState::CompactMainnetUpgrade);
+                }
                 if allow_empty_rc4_upgrade
                     && bytes[8..40] == RC4_FINGERPRINT
                     && flags == METADATA_WALLET_KEY_FLAG
@@ -9454,11 +12018,23 @@ fn write_metadata(
     metadata: MetadataState,
 ) -> Result<(), NodeError> {
     let path = data_dir.join(METADATA_FILE);
-    if metadata == MetadataState::EmptyRc4Upgrade {
+    if matches!(
+        metadata,
+        MetadataState::EmptyRc4Upgrade | MetadataState::CompactMainnetUpgrade
+    ) {
         let previous = fs::read(&path)
             .map_err(|source| io_error("read RC4 metadata for upgrade", &path, source))?;
-        let backup = data_dir.join("network.meta.rc4");
-        let temporary = data_dir.join("network.meta.rc5.tmp");
+        let compact = metadata == MetadataState::CompactMainnetUpgrade;
+        let backup = data_dir.join(if compact {
+            "network.meta.pre-compact-67535"
+        } else {
+            "network.meta.rc4"
+        });
+        let temporary = data_dir.join(if compact {
+            "network.meta.compact.tmp"
+        } else {
+            "network.meta.rc5.tmp"
+        });
         let mut upgraded = previous.clone();
         upgraded[8..40].copy_from_slice(&fingerprint);
         for (target, contents) in [(&backup, &previous), (&temporary, &upgraded)] {
@@ -9543,7 +12119,7 @@ fn load_or_create_wallet_key(
                 let mut secret = Zeroizing::new([0_u8; 32]);
                 file.read_exact(secret.as_mut())
                     .map_err(|_| NodeError::InvalidWalletKey)?;
-                let key = SigningKey::from_bytes(secret.as_ref())
+                let key = SigningKey::from_slice(secret.as_ref())
                     .map_err(|_| NodeError::InvalidWalletKey)?;
                 let destination: [u8; 32] = key.verifying_key().to_bytes().into();
                 let legacy = destination == default_miner_destination();
@@ -9560,7 +12136,7 @@ fn load_or_create_wallet_key(
                 wallet_backup::decrypt_wallet_key_bytes(&encrypted, profile.network_id, passphrase)
                     .map_err(wallet_backup_error_to_node)?;
             let key =
-                SigningKey::from_bytes(secret.as_ref()).map_err(|_| NodeError::InvalidWalletKey)?;
+                SigningKey::from_slice(secret.as_ref()).map_err(|_| NodeError::InvalidWalletKey)?;
             let destination: [u8; 32] = key.verifying_key().to_bytes().into();
             let legacy = destination == default_miner_destination();
             Ok((key, legacy))
@@ -9568,7 +12144,9 @@ fn load_or_create_wallet_key(
         Err(source) if source.kind() == io::ErrorKind::NotFound => {
             if matches!(
                 metadata,
-                MetadataState::Current | MetadataState::EmptyRc4Upgrade
+                MetadataState::Current
+                    | MetadataState::EmptyRc4Upgrade
+                    | MetadataState::CompactMainnetUpgrade
             ) {
                 return Err(NodeError::InvalidWalletKey);
             }
@@ -9646,7 +12224,7 @@ fn random_wallet_signing_key() -> Result<SigningKey, NodeError> {
                 io::Error::other(source.to_string()),
             )
         })?;
-        if let Ok(key) = SigningKey::from_bytes(secret.as_ref()) {
+        if let Ok(key) = SigningKey::from_slice(secret.as_ref()) {
             return Ok(key);
         }
     }
@@ -9706,6 +12284,8 @@ fn encode_record_v1(accepted_at: u64, block: &[u8]) -> Result<Vec<u8>, NodeError
     Ok(record)
 }
 
+/// Kept for fixtures: new records are V3, but V2 logs remain readable.
+#[cfg(test)]
 fn encode_record_v2(
     accepted_at: u64,
     block: &[u8],
@@ -9742,6 +12322,82 @@ fn encode_record_v2(
     Ok(record)
 }
 
+fn encode_record_v3(
+    accepted_at: u64,
+    block: &[u8],
+    delta: &[u8],
+    previous_record_digest: [u8; 32],
+    network_id: [u8; 32],
+) -> Result<Vec<u8>, NodeError> {
+    if block.is_empty() || block.len() > max_block_bytes_for_network(network_id) {
+        return Err(NodeError::CorruptLog("block exceeds wire limit".to_owned()));
+    }
+    if delta.len() > MAX_REVERSIBLE_STATE_DELTA_BYTES {
+        return Err(NodeError::CorruptLog(
+            "reversible state delta exceeds wire limit".to_owned(),
+        ));
+    }
+    let mut encoder = flate2::write::DeflateEncoder::new(
+        Vec::with_capacity(block.len() / 2),
+        flate2::Compression::new(BLOCK_LOG_COMPRESSION_LEVEL),
+    );
+    let compressed = encoder
+        .write_all(block)
+        .and_then(|()| encoder.finish())
+        .map_err(|error| NodeError::CorruptLog(format!("block compression failed: {error}")))?;
+    if compressed.len() > max_block_bytes_for_network(network_id) {
+        return Err(NodeError::CorruptLog(
+            "compressed block exceeds wire limit".to_owned(),
+        ));
+    }
+    let block_len = u32::try_from(block.len())
+        .map_err(|_| NodeError::CorruptLog("block length exceeds u32".to_owned()))?;
+    let compressed_len = u32::try_from(compressed.len())
+        .map_err(|_| NodeError::CorruptLog("compressed block length exceeds u32".to_owned()))?;
+    let delta_len = u32::try_from(delta.len()).map_err(|_| {
+        NodeError::CorruptLog("reversible state delta length exceeds u32".to_owned())
+    })?;
+    let capacity = checked_record_len(RECORD_V3_HEADER_BYTES, compressed.len(), delta.len())?;
+    let mut record = Vec::with_capacity(capacity);
+    record.extend_from_slice(&RECORD_MAGIC);
+    record.extend_from_slice(&RECORD_VERSION_V3.to_le_bytes());
+    record.extend_from_slice(&0_u16.to_le_bytes());
+    record.extend_from_slice(&accepted_at.to_le_bytes());
+    record.extend_from_slice(&compressed_len.to_le_bytes());
+    record.extend_from_slice(&delta_len.to_le_bytes());
+    record.extend_from_slice(&previous_record_digest);
+    record.extend_from_slice(&block_len.to_le_bytes());
+    record.extend_from_slice(&compressed);
+    record.extend_from_slice(delta);
+    let checksum = record_checksum_v3(&record);
+    record.extend_from_slice(&checksum);
+    Ok(record)
+}
+
+/// Inflates a V3 record body to exactly `expected_len` bytes.
+fn inflate_block_record(
+    compressed: &[u8],
+    expected_len: usize,
+    record_index: u64,
+) -> Result<Vec<u8>, NodeError> {
+    let mut block = Vec::with_capacity(expected_len);
+    flate2::read::DeflateDecoder::new(compressed)
+        .take(expected_len as u64 + 1)
+        .read_to_end(&mut block)
+        .map_err(|error| {
+            NodeError::CorruptLog(format!(
+                "record {record_index} compressed block is corrupt: {error}"
+            ))
+        })?;
+    if block.len() != expected_len {
+        return Err(NodeError::CorruptLog(format!(
+            "record {record_index} compressed block inflates to {} bytes, not {expected_len}",
+            block.len()
+        )));
+    }
+    Ok(block)
+}
+
 fn checked_record_len(
     header_len: usize,
     block_len: usize,
@@ -9766,6 +12422,85 @@ fn record_checksum_v2(record_without_checksum: &[u8]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+fn record_checksum_v3(record_without_checksum: &[u8]) -> [u8; 32] {
+    let mut hasher = Hasher::new_derive_key(RECORD_V3_CHECKSUM_DOMAIN);
+    hasher.update(record_without_checksum);
+    *hasher.finalize().as_bytes()
+}
+
+fn record_checksum_pruned(record_without_checksum: &[u8]) -> [u8; 32] {
+    let mut hasher = Hasher::new_derive_key(RECORD_PRUNED_CHECKSUM_DOMAIN);
+    hasher.update(record_without_checksum);
+    *hasher.finalize().as_bytes()
+}
+
+/// Encodes a pruned record around an uncompressed pruned body.
+fn encode_record_pruned(
+    accepted_at: u64,
+    body: &[u8],
+    previous_record_digest: [u8; 32],
+) -> Result<Vec<u8>, NodeError> {
+    if body.is_empty() || body.len() > pruning::MAX_PRUNED_BODY_BYTES {
+        return Err(NodeError::CorruptLog(
+            "pruned body exceeds its size limit".to_owned(),
+        ));
+    }
+    let mut encoder = flate2::write::DeflateEncoder::new(
+        Vec::with_capacity(body.len() / 2),
+        flate2::Compression::new(BLOCK_LOG_COMPRESSION_LEVEL),
+    );
+    let compressed = encoder
+        .write_all(body)
+        .and_then(|()| encoder.finish())
+        .map_err(|error| {
+            NodeError::CorruptLog(format!("pruned body compression failed: {error}"))
+        })?;
+    let body_len = u32::try_from(body.len())
+        .map_err(|_| NodeError::CorruptLog("pruned body length exceeds u32".to_owned()))?;
+    let compressed_len = u32::try_from(compressed.len())
+        .map_err(|_| NodeError::CorruptLog("compressed pruned body exceeds u32".to_owned()))?;
+    let capacity = checked_record_len(RECORD_V3_HEADER_BYTES, compressed.len(), 0)?;
+    let mut record = Vec::with_capacity(capacity);
+    record.extend_from_slice(&RECORD_MAGIC);
+    record.extend_from_slice(&RECORD_VERSION_PRUNED.to_le_bytes());
+    record.extend_from_slice(&0_u16.to_le_bytes());
+    record.extend_from_slice(&accepted_at.to_le_bytes());
+    record.extend_from_slice(&compressed_len.to_le_bytes());
+    record.extend_from_slice(&0_u32.to_le_bytes());
+    record.extend_from_slice(&previous_record_digest);
+    record.extend_from_slice(&body_len.to_le_bytes());
+    record.extend_from_slice(&compressed);
+    let checksum = record_checksum_pruned(&record);
+    record.extend_from_slice(&checksum);
+    Ok(record)
+}
+
+/// Rewrites a complete V2, V3 or pruned record to follow a new predecessor
+/// digest. The caller has authenticated `record` at its old position.
+fn rechain_record(record: &[u8], previous_record_digest: [u8; 32]) -> Result<Vec<u8>, NodeError> {
+    if record.len() < RECORD_V2_HEADER_BYTES + RECORD_CHECKSUM_BYTES || record[..4] != RECORD_MAGIC
+    {
+        return Err(NodeError::CorruptLog(
+            "cannot rechain a malformed record".to_owned(),
+        ));
+    }
+    let version = u16::from_le_bytes([record[4], record[5]]);
+    let mut rewritten = record[..record.len() - RECORD_CHECKSUM_BYTES].to_vec();
+    rewritten[24..56].copy_from_slice(&previous_record_digest);
+    let checksum = match version {
+        RECORD_VERSION_V2 => record_checksum_v2(&rewritten),
+        RECORD_VERSION_V3 => record_checksum_v3(&rewritten),
+        RECORD_VERSION_PRUNED => record_checksum_pruned(&rewritten),
+        _ => {
+            return Err(NodeError::CorruptLog(
+                "only V2, V3 and pruned records can be rechained".to_owned(),
+            ));
+        }
+    };
+    rewritten.extend_from_slice(&checksum);
+    Ok(rewritten)
+}
+
 fn complete_record_digest(record: &[u8]) -> [u8; 32] {
     let mut hasher = Hasher::new_derive_key(RECORD_CHAIN_DIGEST_DOMAIN);
     hasher.update(record);
@@ -9782,15 +12517,31 @@ enum ParsedRecordPayload {
 
 struct ParsedLogRecord {
     accepted_at: u64,
+    /// Canonical block encoding, inflated for V3 records.
     block_bytes: Vec<u8>,
     payload: ParsedRecordPayload,
     complete_digest: [u8; 32],
+    version: BlockRecordVersion,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockRecordVersion {
     LegacyV1,
     V2,
+    /// V2 chain semantics with a compressed block body.
+    V3,
+    /// V3 layout with a compressed pruned body; the proof is gone.
+    Pruned,
+}
+
+impl BlockRecordVersion {
+    const fn header_bytes(self) -> usize {
+        match self {
+            Self::LegacyV1 => RECORD_V1_HEADER_BYTES,
+            Self::V2 => RECORD_V2_HEADER_BYTES,
+            Self::V3 | Self::Pruned => RECORD_V3_HEADER_BYTES,
+        }
+    }
 }
 
 struct ScannedReplayLog {
@@ -9798,6 +12549,8 @@ struct ScannedReplayLog {
     children: HashMap<[u8; 32], Vec<usize>>,
     transactions: explorer_index::TransactionIndex,
     addresses: explorer_address_index::AddressHistoryIndex,
+    /// Successor header state stored in each pruned record.
+    pruned_headers: HashMap<[u8; 32], SuccessorHeaderPreflight>,
     last_record_digest: [u8; 32],
     log_length: u64,
 }
@@ -9854,15 +12607,18 @@ fn read_log_record(
     }
 
     let version = u16::from_le_bytes([prefix[4], prefix[5]]);
-    let header_len = match version {
-        RECORD_VERSION_V1 => RECORD_V1_HEADER_BYTES,
-        RECORD_VERSION_V2 => RECORD_V2_HEADER_BYTES,
+    let record_version = match version {
+        RECORD_VERSION_V1 => BlockRecordVersion::LegacyV1,
+        RECORD_VERSION_V2 => BlockRecordVersion::V2,
+        RECORD_VERSION_V3 => BlockRecordVersion::V3,
+        RECORD_VERSION_PRUNED => BlockRecordVersion::Pruned,
         _ => {
             return Err(NodeError::CorruptLog(format!(
                 "record {record_index} has unsupported version {version}"
             )));
         }
     };
+    let header_len = record_version.header_bytes();
     let mut header = Vec::with_capacity(header_len);
     header.extend_from_slice(&prefix);
     header.resize(header_len, 0);
@@ -9883,10 +12639,12 @@ fn read_log_record(
             "record {record_index} block exceeds the wire limit"
         )));
     }
-    let (delta_len, previous_record_digest) = if version == RECORD_VERSION_V2 {
+    let (delta_len, previous_record_digest) = if record_version != BlockRecordVersion::LegacyV1 {
         let delta_len =
             u32::from_le_bytes(header[20..24].try_into().expect("fixed slice")) as usize;
-        if delta_len > MAX_REVERSIBLE_STATE_DELTA_BYTES {
+        if delta_len > MAX_REVERSIBLE_STATE_DELTA_BYTES
+            || (record_version == BlockRecordVersion::Pruned && delta_len != 0)
+        {
             return Err(NodeError::CorruptLog(format!(
                 "record {record_index} reversible state delta exceeds the wire limit"
             )));
@@ -9898,10 +12656,30 @@ fn read_log_record(
     } else {
         (0, None)
     };
+    let inflated_len = if matches!(
+        record_version,
+        BlockRecordVersion::V3 | BlockRecordVersion::Pruned
+    ) {
+        let inflated_len =
+            u32::from_le_bytes(header[56..60].try_into().expect("fixed slice")) as usize;
+        let inflated_limit = if record_version == BlockRecordVersion::Pruned {
+            pruning::MAX_PRUNED_BODY_BYTES
+        } else {
+            max_block_bytes_for_network(network_id)
+        };
+        if inflated_len == 0 || inflated_len > inflated_limit {
+            return Err(NodeError::CorruptLog(format!(
+                "record {record_index} inflated block exceeds the wire limit"
+            )));
+        }
+        Some(inflated_len)
+    } else {
+        None
+    };
     let complete_len = checked_record_len(header_len, block_len, delta_len)?;
 
-    let mut block_bytes = vec![0_u8; block_len];
-    reader.read_exact(&mut block_bytes).map_err(|source| {
+    let mut stored_block = vec![0_u8; block_len];
+    reader.read_exact(&mut stored_block).map_err(|source| {
         log_read_error(
             path,
             source,
@@ -9927,12 +12705,13 @@ fn read_log_record(
 
     let mut complete_record = Vec::with_capacity(complete_len);
     complete_record.extend_from_slice(&header);
-    complete_record.extend_from_slice(&block_bytes);
+    complete_record.extend_from_slice(&stored_block);
     complete_record.extend_from_slice(&delta_bytes);
-    let expected_checksum = match version {
-        RECORD_VERSION_V1 => record_checksum_v1(&complete_record),
-        RECORD_VERSION_V2 => record_checksum_v2(&complete_record),
-        _ => unreachable!("record version was checked above"),
+    let expected_checksum = match record_version {
+        BlockRecordVersion::LegacyV1 => record_checksum_v1(&complete_record),
+        BlockRecordVersion::V2 => record_checksum_v2(&complete_record),
+        BlockRecordVersion::V3 => record_checksum_v3(&complete_record),
+        BlockRecordVersion::Pruned => record_checksum_pruned(&complete_record),
     };
     if checksum != expected_checksum {
         return Err(NodeError::CorruptLog(format!(
@@ -9941,6 +12720,11 @@ fn read_log_record(
     }
     complete_record.extend_from_slice(&checksum);
     let complete_digest = complete_record_digest(&complete_record);
+    // Inflate only after the stored bytes authenticated.
+    let block_bytes = match inflated_len {
+        Some(inflated_len) => inflate_block_record(&stored_block, inflated_len, record_index)?,
+        None => stored_block,
+    };
     let payload = match previous_record_digest {
         Some(previous_record_digest) => ParsedRecordPayload::V2 {
             delta_bytes,
@@ -9953,6 +12737,7 @@ fn read_log_record(
         block_bytes,
         payload,
         complete_digest,
+        version: record_version,
     }))
 }
 
@@ -10020,23 +12805,36 @@ fn positioned_read_exact(file: &File, mut buffer: &mut [u8], mut offset: u64) ->
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Block-log bytes this thread read through `read_located_record`.
+    static LOG_RECORD_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Block-log bytes this thread has read through the authenticated record path.
+#[cfg(test)]
+pub(crate) fn log_record_bytes_read() -> u64 {
+    LOG_RECORD_BYTES_READ.with(std::cell::Cell::get)
+}
+
 fn read_located_record(
     file: &File,
     path: &Path,
     locator: &BlockRecordLocator,
     network_id: [u8; 32],
     require_v2: bool,
-) -> Result<(ParsedLogRecord, Block), NodeError> {
+) -> Result<(ParsedLogRecord, StoredBlock), NodeError> {
     let max_block_bytes = max_block_bytes_for_network(network_id);
+    let header_bytes = locator.version.header_bytes();
     let (minimum_length, maximum_length) = match locator.version {
         BlockRecordVersion::LegacyV1 => (
-            RECORD_V1_HEADER_BYTES + RECORD_CHECKSUM_BYTES,
-            checked_record_len(RECORD_V1_HEADER_BYTES, max_block_bytes, 0)?,
+            header_bytes + RECORD_CHECKSUM_BYTES,
+            checked_record_len(header_bytes, max_block_bytes, 0)?,
         ),
-        BlockRecordVersion::V2 => (
-            RECORD_V2_HEADER_BYTES + RECORD_CHECKSUM_BYTES,
+        BlockRecordVersion::V2 | BlockRecordVersion::V3 | BlockRecordVersion::Pruned => (
+            header_bytes + RECORD_CHECKSUM_BYTES,
             checked_record_len(
-                RECORD_V2_HEADER_BYTES,
+                header_bytes,
                 max_block_bytes,
                 MAX_REVERSIBLE_STATE_DELTA_BYTES,
             )?,
@@ -10088,6 +12886,8 @@ fn read_located_record(
             ),
         )
     })?;
+    #[cfg(test)]
+    LOG_RECORD_BYTES_READ.with(|read| read.set(read.get() + locator.length));
     let mut reader = Cursor::new(bytes.as_slice());
     let record =
         read_log_record(&mut reader, path, locator.ordinal, network_id)?.ok_or_else(|| {
@@ -10108,17 +12908,14 @@ fn read_located_record(
             locator.ordinal
         )));
     }
-    let actual_version = match &record.payload {
-        ParsedRecordPayload::LegacyV1 => BlockRecordVersion::LegacyV1,
-        ParsedRecordPayload::V2 { .. } => BlockRecordVersion::V2,
-    };
+    let actual_version = record.version;
     if actual_version != locator.version {
         return Err(NodeError::CorruptLog(format!(
             "record {} version changed",
             locator.ordinal
         )));
     }
-    if require_v2 && actual_version != BlockRecordVersion::V2 {
+    if require_v2 && actual_version == BlockRecordVersion::LegacyV1 {
         return Err(NodeError::ProductionLegacyBlockLog(locator.ordinal));
     }
     if record.accepted_at != locator.accepted_at {
@@ -10127,24 +12924,7 @@ fn read_located_record(
             locator.ordinal
         )));
     }
-    let block = decode_block(&record.block_bytes, network_id).map_err(|error| {
-        NodeError::CorruptLog(format!(
-            "record {} cannot decode at its authenticated locator: {error}",
-            locator.ordinal
-        ))
-    })?;
-    let canonical = encode_block(&block).map_err(|error| {
-        NodeError::CorruptLog(format!(
-            "record {} cannot re-encode at its authenticated locator: {error}",
-            locator.ordinal
-        ))
-    })?;
-    if canonical != record.block_bytes {
-        return Err(NodeError::CorruptLog(format!(
-            "record {} is not canonical at its authenticated locator",
-            locator.ordinal
-        )));
-    }
+    let block = decode_stored_block(&record, locator.ordinal, network_id)?;
     if block.block_id() != locator.block_id
         || block.challenge.previous_block != locator.parent
         || block.challenge.height != locator.height
@@ -10158,6 +12938,46 @@ fn read_located_record(
     Ok((record, block))
 }
 
+/// Decodes an authenticated record. Full records must re-encode to the exact
+/// stored bytes; pruned records keep their stored block identifier.
+fn decode_stored_block(
+    record: &ParsedLogRecord,
+    record_index: u64,
+    network_id: [u8; 32],
+) -> Result<StoredBlock, NodeError> {
+    if record.version == BlockRecordVersion::Pruned {
+        return pruning::decode_pruned_body(&record.block_bytes, network_id).map_err(|error| {
+            match error {
+                NodeError::CorruptLog(message) => {
+                    NodeError::CorruptLog(format!("record {record_index}: {message}"))
+                }
+                other => other,
+            }
+        });
+    }
+    let block = decode_block(&record.block_bytes, network_id).map_err(|error| {
+        NodeError::CorruptLog(format!("record {record_index} cannot decode: {error}"))
+    })?;
+    let canonical = encode_block(&block).map_err(|error| {
+        NodeError::CorruptLog(format!("record {record_index} cannot re-encode: {error}"))
+    })?;
+    if canonical != record.block_bytes {
+        return Err(NodeError::CorruptLog(format!(
+            "record {record_index} is not canonical"
+        )));
+    }
+    Ok(StoredBlock::from_full(block))
+}
+
+/// Size reported for a stored block: the canonical size of the full block,
+/// including for pruned records.
+fn stored_block_size(record: &ParsedLogRecord, block: &StoredBlock) -> usize {
+    match &block.proof {
+        pruning::StoredProof::Pruned { original_bytes, .. } => *original_bytes,
+        pruning::StoredProof::Full(_) => record.block_bytes.len(),
+    }
+}
+
 fn read_indexed_block(
     file: &File,
     path: &Path,
@@ -10165,7 +12985,7 @@ fn read_indexed_block(
     expected_block_id: [u8; 32],
     network_id: [u8; 32],
     require_v2: bool,
-) -> Result<Block, NodeError> {
+) -> Result<StoredBlock, NodeError> {
     read_indexed_block_with_size(
         file,
         path,
@@ -10186,7 +13006,7 @@ fn read_indexed_block_with_size(
     expected_block_id: [u8; 32],
     network_id: [u8; 32],
     require_v2: bool,
-) -> Result<(Block, usize), NodeError> {
+) -> Result<(StoredBlock, usize), NodeError> {
     if indexed.block_id() != expected_block_id {
         return Err(NodeError::CorruptLog(
             "fork index key does not match its durable record locator".to_owned(),
@@ -10194,10 +13014,13 @@ fn read_indexed_block_with_size(
     }
     let (record, block) =
         read_located_record(file, path, &indexed.locator, network_id, require_v2)?;
-    Ok((block, record.block_bytes.len()))
+    let size = stored_block_size(&record, &block);
+    Ok((block, size))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay_log(
+    data_dir: &Path,
     log: &File,
     path: &Path,
     state: &mut ChainState,
@@ -10209,10 +13032,12 @@ fn replay_log(
     let mut replayed_state = ChainState::new(params, verifier.clone())?;
     let mut replayed_index = BlockIndex::new(params.genesis_hash);
     let replay = replay_log_into(
+        data_dir,
         log,
         path,
         &mut replayed_state,
         &mut replayed_index,
+        verifier,
         params,
         external_preverifier,
     )?;
@@ -10225,11 +13050,14 @@ fn replay_log(
 /// compact validation capability per V2 ancestry edge. This bounds expensive
 /// full-state retention; record-count/index and process RSS caps are enforced
 /// by later node resource policy, not by this traversal alone.
+#[allow(clippy::too_many_arguments)]
 fn replay_log_into(
+    data_dir: &Path,
     log: &File,
     path: &Path,
     state: &mut ChainState,
     index: &mut BlockIndex,
+    verifier: &ConsensusPowVerifier,
     params: NetworkParams,
     external_preverifier: Option<&BlockPreverifier>,
 ) -> Result<ReplayLogState, NodeError> {
@@ -10273,14 +13101,20 @@ fn replay_log_into(
         });
     }
 
+    // A pruned log starts with its pruned prefix; replay begins at the anchor.
+    let root = install_pruned_prefix(data_dir, &scanned, index, state, verifier, params)?;
+    let pruned_records = index.blocks.len();
+    let proof_total = scanned.records.len().saturating_sub(pruned_records) as u64;
+    startup_progress::report(
+        startup_progress::Phase::CheckingProofs,
+        0,
+        Some(proof_total),
+    );
     let mut stack = vec![ReplayDfsFrame {
-        block_id: params.genesis_hash,
+        block_id: root,
         next_child: 0,
         undo: None,
     }];
-    let mut winning_tip = params.genesis_hash;
-    let mut winning_work = U512::zero();
-    let mut winning_record_index = u64::MAX;
     let mut legacy_undo_stack_bytes = 0_usize;
 
     while let Some(frame) = stack.last_mut() {
@@ -10394,7 +13228,7 @@ fn replay_log_into(
                     }
                 }
                 ParsedRecordPayload::V2 { delta_bytes, .. } => {
-                    DecodedReversibleStateDelta::decode_bound(
+                    let authenticated_delta = DecodedReversibleStateDelta::decode_bound(
                         &delta_bytes,
                         &params,
                         record.parent,
@@ -10407,15 +13241,12 @@ fn replay_log_into(
                             record.ordinal
                         ))
                     })?;
-                    let capability =
-                        validated
-                            .reversible_state_delta_capability()
-                            .map_err(|error| {
-                                NodeError::CorruptLog(format!(
-                                    "record {} cannot issue a V2 undo capability: {error}",
-                                    record.ordinal
-                                ))
-                            })?;
+                    let capability = authenticated_delta.capability().map_err(|error| {
+                        NodeError::CorruptLog(format!(
+                            "record {} cannot issue a V2 undo capability: {error}",
+                            record.ordinal
+                        ))
+                    })?;
                     ReplayUndo::V2 {
                         record_position,
                         capability,
@@ -10471,18 +13302,24 @@ fn replay_log_into(
                     record.ordinal
                 )));
             }
-            if cumulative_work > winning_work
-                || (cumulative_work == winning_work && record.ordinal < winning_record_index)
-            {
-                winning_tip = block_id;
-                winning_work = cumulative_work;
-                winning_record_index = record.ordinal;
-            }
             stack.push(ReplayDfsFrame {
                 block_id,
                 next_child: 0,
                 undo: Some(undo),
             });
+            let checked = index.blocks.len().saturating_sub(pruned_records) as u64;
+            startup_progress::report(
+                startup_progress::Phase::CheckingProofs,
+                checked,
+                Some(proof_total),
+            );
+            if checked.is_multiple_of(64) || checked == proof_total {
+                tracing::info!(
+                    checked,
+                    total = proof_total,
+                    "startup proof replay progress"
+                );
+            }
             continue;
         }
 
@@ -10559,25 +13396,29 @@ fn replay_log_into(
         ));
     }
 
-    if state.tip() != params.genesis_hash || index.blocks.len() != scanned.records.len() {
+    if state.tip() != root || index.blocks.len() != scanned.records.len() {
         return Err(NodeError::CorruptLog(
-            "startup DFS did not return to genesis after visiting every record".to_owned(),
+            "startup DFS did not return to its root after visiting every record".to_owned(),
         ));
     }
-    let mut active_chain = Vec::with_capacity(
-        usize::try_from(
-            index
-                .blocks
-                .get(&winning_tip)
-                .map_or(0, |entry| entry.height()),
-        )
-        .unwrap_or(0)
-        .saturating_add(1),
-    );
-    active_chain.push(index.genesis);
-    active_chain.extend(index.path_to(winning_tip)?);
-    index.active_chain = active_chain;
-    index.active_work = winning_work;
+    startup_progress::report(startup_progress::Phase::PreparingBalances, 0, None);
+    // The traversal above visits forks in tree order. The active chain is
+    // chosen by deciding the records again in the order they were appended,
+    // as the running node decided them.
+    late_branch::select_active_chain(
+        index,
+        root,
+        scanned
+            .records
+            .iter()
+            .filter(|record| record.version != BlockRecordVersion::Pruned)
+            .map(|record| record.block_id),
+    )?;
+    let winning_tip = index
+        .active_chain
+        .last()
+        .copied()
+        .unwrap_or(params.genesis_hash);
     replay_indexed_state_to(
         log,
         path,
@@ -10600,6 +13441,120 @@ fn replay_log_into(
     })
 }
 
+/// Indexes the pruned prefix of a scanned log and positions `state` at its
+/// anchor. Returns the block replay starts from: the anchor, or genesis for an
+/// unpruned log.
+fn install_pruned_prefix(
+    data_dir: &Path,
+    scanned: &ScannedReplayLog,
+    index: &mut BlockIndex,
+    state: &mut ChainState,
+    verifier: &ConsensusPowVerifier,
+    params: NetworkParams,
+) -> Result<[u8; 32], NodeError> {
+    let mut last = None;
+    for record in scanned
+        .records
+        .iter()
+        .take_while(|record| record.version == BlockRecordVersion::Pruned)
+    {
+        let parent_work = index.work_at(record.parent).ok_or_else(|| {
+            NodeError::CorruptLog(format!(
+                "pruned record {} parent is absent from the fork index",
+                record.ordinal
+            ))
+        })?;
+        let cumulative_work = add_chain_work(parent_work, record.target).map_err(|error| {
+            NodeError::CorruptLog(format!(
+                "pruned record {} cumulative work is invalid: {error}",
+                record.ordinal
+            ))
+        })?;
+        let successor_header = *scanned
+            .pruned_headers
+            .get(&record.block_id)
+            .ok_or_else(|| {
+                NodeError::CorruptLog(format!(
+                    "pruned record {} lacks its header state",
+                    record.ordinal
+                ))
+            })?;
+        let ancestors = index.ancestor_table(record.parent)?;
+        index.blocks.insert(
+            record.block_id,
+            Arc::new(IndexedBlock {
+                locator: *record,
+                cumulative_work,
+                successor_header,
+                ancestors,
+            }),
+        );
+        last = Some(*record);
+    }
+    let Some(last) = last else {
+        return Ok(params.genesis_hash);
+    };
+    let anchor = load_prune_anchor(data_dir, &last, index, params, verifier)?;
+    *state = anchor.state.clone();
+    index.anchor = Some(Arc::new(anchor));
+    Ok(last.block_id)
+}
+
+/// Loads the anchor saved for the newest pruned record and checks it against
+/// that record's identity and header state.
+fn load_prune_anchor(
+    data_dir: &Path,
+    last_pruned: &BlockRecordLocator,
+    index: &BlockIndex,
+    params: NetworkParams,
+    verifier: &ConsensusPowVerifier,
+) -> Result<PruneAnchor, NodeError> {
+    let path = pruning::anchor_path(data_dir, last_pruned.height);
+    let saved = pruning::read_state_file(&path, params, verifier).map_err(|error| {
+        NodeError::CorruptLog(format!(
+            "the pruned block log needs its anchor state {}: {error}",
+            path.display()
+        ))
+    })?;
+    let expected_header = index
+        .blocks
+        .get(&last_pruned.block_id)
+        .map(|entry| entry.successor_header);
+    if saved.block_id != last_pruned.block_id
+        || saved.height != last_pruned.height
+        || Some(saved.successor) != expected_header
+    {
+        return Err(NodeError::CorruptLog(
+            "prune anchor state does not match the newest pruned record".to_owned(),
+        ));
+    }
+    Ok(PruneAnchor {
+        block_id: saved.block_id,
+        height: saved.height,
+        state: saved.state,
+    })
+}
+
+/// Attaches the anchor to an index restored from a startup snapshot.
+fn attach_prune_anchor(
+    data_dir: &Path,
+    index: &mut BlockIndex,
+    params: NetworkParams,
+    verifier: &ConsensusPowVerifier,
+) -> Result<(), NodeError> {
+    let last = index
+        .blocks
+        .values()
+        .filter(|entry| entry.locator.version == BlockRecordVersion::Pruned)
+        .max_by_key(|entry| entry.height())
+        .map(|entry| entry.locator);
+    if let Some(last) = last {
+        let anchor = load_prune_anchor(data_dir, &last, index, params, verifier)?;
+        index.anchor = Some(Arc::new(anchor));
+    }
+    Ok(())
+}
+
 fn scan_replay_log(
     file: File,
     path: &Path,
@@ -10615,14 +13570,53 @@ fn scan_replay_log(
     let mut transactions = explorer_index::TransactionIndex::default();
     let mut addresses = explorer_address_index::AddressHistoryIndex::default();
     let mut known_blocks = HashSet::from([params.genesis_hash]);
+    let mut pruned_headers = HashMap::new();
+    let mut saw_full_record = false;
+    let mut last_pruned = params.genesis_hash;
+    let mut pruned_height = 0_u64;
+    let started = Instant::now();
+    let scan_bytes = reader
+        .get_ref()
+        .metadata()
+        .ok()
+        .map(|metadata| metadata.len());
+    startup_progress::report(startup_progress::Phase::ScanningHistory, 0, scan_bytes);
+    tracing::info!(
+        bytes = reader
+            .get_ref()
+            .metadata()
+            .map(|metadata| metadata.len())
+            .ok(),
+        "scanning the retained block log"
+    );
     loop {
         let offset = reader
             .stream_position()
             .map_err(|source| io_error("locate block log record", path, source))?;
+        if record_index > 0 && record_index.is_multiple_of(1_000) {
+            startup_progress::report(startup_progress::Phase::ScanningHistory, offset, scan_bytes);
+            tracing::info!(
+                records = record_index,
+                bytes = offset,
+                seconds = started.elapsed().as_secs(),
+                "block log scan progress"
+            );
+        }
         let Some(record) = read_log_record(&mut reader, path, record_index, network_id)? else {
             let log_length = reader
                 .stream_position()
                 .map_err(|source| io_error("locate block log end", path, source))?;
+            tracing::info!(
+                records = record_index,
+                address_entries = addresses.entry_count(),
+                seconds = started.elapsed().as_secs(),
+                "block log scanned"
+            );
+            startup_progress::report(
+                startup_progress::Phase::ScanningHistory,
+                log_length,
+                scan_bytes,
+            );
             return Ok(ScannedReplayLog {
                 records,
                 children,
@@ -10630,6 +13624,7 @@ fn scan_replay_log(
                 addresses,
                 last_record_digest,
                 log_length,
+                pruned_headers,
             });
         };
         let end = reader
@@ -10660,22 +13655,30 @@ fn scan_replay_log(
                 saw_v2 = true;
             }
         }
+        let block = decode_stored_block(&record, record_index, network_id)?;
         let ParsedLogRecord {
             accepted_at,
-            block_bytes,
-            payload,
             complete_digest,
+            version,
+            ..
         } = record;
-        let block = decode_block(&block_bytes, network_id).map_err(|error| {
-            NodeError::CorruptLog(format!("record {record_index} cannot decode: {error}"))
-        })?;
-        let reencoded = encode_block(&block).map_err(|error| {
-            NodeError::CorruptLog(format!("record {record_index} cannot re-encode: {error}"))
-        })?;
-        if reencoded != block_bytes {
-            return Err(NodeError::CorruptLog(format!(
-                "record {record_index} is not canonical"
-            )));
+        if version == BlockRecordVersion::Pruned {
+            if saw_full_record
+                || block.challenge.previous_block != last_pruned
+                || block.challenge.height != pruned_height.saturating_add(1)
+            {
+                return Err(NodeError::CorruptLog(format!(
+                    "record {record_index} breaks the pruned prefix chain"
+                )));
+            }
+            last_pruned = block.block_id();
+            pruned_height = block.challenge.height;
+            let successor = block.pruned_successor(params)?.ok_or_else(|| {
+                NodeError::CorruptLog(format!("record {record_index} lacks pruned header state"))
+            })?;
+            pruned_headers.insert(block.block_id(), successor);
+        } else {
+            saw_full_record = true;
         }
         let block_id = block.block_id();
         let parent = block.challenge.previous_block;
@@ -10689,15 +13692,11 @@ fn scan_replay_log(
                 "record {record_index} duplicates an earlier block"
             )));
         }
-        let version = match payload {
-            ParsedRecordPayload::LegacyV1 => BlockRecordVersion::LegacyV1,
-            ParsedRecordPayload::V2 { .. } => BlockRecordVersion::V2,
-        };
         let position = records.len();
         transactions.insert_block(block_id, block.transactions.iter().map(Transaction::txid));
-        addresses.insert_entries(explorer_address_index::AddressHistoryIndex::block_entries(
-            &block,
-        ));
+        addresses.insert_block_entries(
+            explorer_address_index::AddressHistoryIndex::stored_block_entries(&block),
+        );
         children.entry(parent).or_default().push(position);
         records.push(BlockRecordLocator {
             ordinal: record_index,
@@ -10922,12 +13921,13 @@ mod tests {
             let header_len = match version {
                 RECORD_VERSION_V1 => RECORD_V1_HEADER_BYTES,
                 RECORD_VERSION_V2 => RECORD_V2_HEADER_BYTES,
+                RECORD_VERSION_V3 => RECORD_V3_HEADER_BYTES,
                 _ => panic!("unsupported fixture record version {version}"),
             };
             assert!(bytes.len() - offset >= header_len);
             let block_len =
                 u32::from_le_bytes(bytes[offset + 16..offset + 20].try_into().unwrap()) as usize;
-            let delta_len = if version == RECORD_VERSION_V2 {
+            let delta_len = if version != RECORD_VERSION_V1 {
                 u32::from_le_bytes(bytes[offset + 20..offset + 24].try_into().unwrap()) as usize
             } else {
                 0
@@ -10963,28 +13963,38 @@ mod tests {
         let checksum = match version {
             RECORD_VERSION_V1 => record_checksum_v1(&record[..checksum_start]),
             RECORD_VERSION_V2 => record_checksum_v2(&record[..checksum_start]),
+            RECORD_VERSION_V3 => record_checksum_v3(&record[..checksum_start]),
             _ => panic!("unsupported fixture record version {version}"),
         };
         record[checksum_start..].copy_from_slice(&checksum);
     }
 
-    fn v2_record_parts(record: &[u8]) -> (u64, [u8; 32], &[u8], &[u8]) {
-        assert_eq!(
-            u16::from_le_bytes(record[4..6].try_into().unwrap()),
-            RECORD_VERSION_V2
-        );
+    /// Splits a V2 or V3 record into its fields, inflating a V3 block body.
+    fn v2_record_parts(record: &[u8]) -> (u64, [u8; 32], Vec<u8>, Vec<u8>) {
+        let version = u16::from_le_bytes(record[4..6].try_into().unwrap());
+        assert!(matches!(version, RECORD_VERSION_V2 | RECORD_VERSION_V3));
         let accepted_at = u64::from_le_bytes(record[8..16].try_into().unwrap());
         let block_len = u32::from_le_bytes(record[16..20].try_into().unwrap()) as usize;
         let delta_len = u32::from_le_bytes(record[20..24].try_into().unwrap()) as usize;
         let previous_record_digest = record[24..56].try_into().unwrap();
-        let block_start = RECORD_V2_HEADER_BYTES;
+        let block_start = if version == RECORD_VERSION_V3 {
+            RECORD_V3_HEADER_BYTES
+        } else {
+            RECORD_V2_HEADER_BYTES
+        };
         let delta_start = block_start + block_len;
         let delta_end = delta_start + delta_len;
+        let block_bytes = if version == RECORD_VERSION_V3 {
+            let inflated_len = u32::from_le_bytes(record[56..60].try_into().unwrap()) as usize;
+            inflate_block_record(&record[block_start..delta_start], inflated_len, 0).unwrap()
+        } else {
+            record[block_start..delta_start].to_vec()
+        };
         (
             accepted_at,
             previous_record_digest,
-            &record[block_start..delta_start],
-            &record[delta_start..delta_end],
+            block_bytes,
+            record[delta_start..delta_end].to_vec(),
         )
     }
 
@@ -11004,7 +14014,7 @@ mod tests {
         forged_delta[payload_len..].copy_from_slice(&digest);
         encode_record_v2(
             accepted_at,
-            block_bytes,
+            &block_bytes,
             &forged_delta,
             previous_record_digest,
             DEVNET_NETWORK_ID,
@@ -11075,10 +14085,8 @@ mod tests {
         let active = queue.acquire().unwrap();
         let waiter_queue = Arc::clone(&queue);
         let waiter = thread::spawn(move || waiter_queue.acquire().map(drop));
-        for _ in 0..10_000 {
-            if queue.counts().unwrap() == (1, 1) {
-                break;
-            }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while queue.counts().unwrap() != (1, 1) && Instant::now() < deadline {
             thread::yield_now();
         }
         assert_eq!(queue.counts().unwrap(), (1, 1));
@@ -11221,6 +14229,67 @@ mod tests {
             }
         );
         drop(active);
+    }
+
+    #[test]
+    fn loopback_rpc_block_can_enter_reserved_proof_queue_when_normal_queue_is_full() {
+        let (mut node, path, _) = branch_checkpoint_fixture("loopback-rpc-proof-priority", 0);
+        let now = DEVNET_GENESIS_TIMESTAMP + 60;
+        let block = mined_child(&node, node.state.tip(), now, 0x71);
+        let queue = Arc::new(ProofVerificationQueue::new(1, 1, Duration::from_secs(2)));
+        node.block_preverifier.queue = Arc::clone(&queue);
+        let active = queue.acquire().unwrap();
+        let normal_queue = Arc::clone(&queue);
+        let normal = thread::spawn(move || normal_queue.acquire().map(drop));
+        while queue.telemetry().unwrap().normal.queued != 1 {
+            thread::yield_now();
+        }
+        let shared = Arc::new(Mutex::new(node));
+        let request_node = Arc::clone(&shared);
+        let local = thread::spawn(move || submit_shared_rpc_block(&request_node, block, now, true));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut priority_seen = false;
+        while Instant::now() < deadline && !local.is_finished() {
+            if queue.telemetry().unwrap().priority.queued == 1 {
+                priority_seen = true;
+                break;
+            }
+            thread::yield_now();
+        }
+        drop(active);
+        let local_result = local.join().unwrap();
+        normal.join().unwrap().unwrap();
+        assert!(
+            priority_seen,
+            "loopback recovery was refused by the full remote/normal queue: {local_result:?}"
+        );
+        local_result.unwrap();
+        assert_eq!(queue.counts().unwrap(), (0, 0));
+        drop(shared);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn non_loopback_rpc_block_cannot_use_reserved_proof_capacity() {
+        let (mut node, path, _) = branch_checkpoint_fixture("remote-rpc-no-proof-priority", 0);
+        let now = DEVNET_GENESIS_TIMESTAMP + 60;
+        let block = mined_child(&node, node.state.tip(), now, 0x72);
+        let queue = Arc::new(ProofVerificationQueue::new(1, 1, Duration::from_secs(2)));
+        node.block_preverifier.queue = Arc::clone(&queue);
+        let active = queue.acquire().unwrap();
+        let normal_queue = Arc::clone(&queue);
+        let normal = thread::spawn(move || normal_queue.acquire().map(drop));
+        while queue.telemetry().unwrap().normal.queued != 1 {
+            thread::yield_now();
+        }
+        let shared = Arc::new(Mutex::new(node));
+        let result = submit_shared_rpc_block(&shared, block, now, false);
+        assert!(matches!(result, Err(NodeError::ProofVerificationQueueFull)));
+        assert_eq!(queue.telemetry().unwrap().priority.wait_events, 0);
+        drop(active);
+        normal.join().unwrap().unwrap();
+        drop(shared);
+        clean_test_dir(&path);
     }
 
     #[test]
@@ -11401,6 +14470,28 @@ mod tests {
         assert_eq!(proof_status.normal.active, 0);
         assert_eq!(proof_status.priority.active, 0);
         assert_eq!(proof_status.priority.wait_events, 1);
+    }
+
+    #[test]
+    fn full_remote_cooldown_table_keeps_admitting_new_sessions() {
+        let remote = Arc::new(RemoteProofAdmissionQueue::new(
+            1,
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+        ));
+        for id in 1..=MAX_REMOTE_PROOF_COOLDOWNS as u64 + 1 {
+            let mut permit = remote.acquire(RemoteProofPeerId::new(id).unwrap()).unwrap();
+            permit.mark_proof_failure();
+        }
+        assert_eq!(
+            remote.state.lock().unwrap().cooldowns.len(),
+            MAX_REMOTE_PROOF_COOLDOWNS
+        );
+        assert!(
+            remote
+                .acquire(RemoteProofPeerId::new(MAX_REMOTE_PROOF_COOLDOWNS as u64 + 2).unwrap())
+                .is_ok()
+        );
     }
 
     #[test]
@@ -11622,6 +14713,30 @@ mod tests {
         assert_eq!(state.priority_queued, 0);
         assert!(state.cancelled_normal_tickets.is_empty());
         assert!(state.cancelled_priority_tickets.is_empty());
+    }
+
+    #[test]
+    fn received_remote_block_waits_for_its_own_deadline_not_the_local_queue_timeout() {
+        let queue = Arc::new(ProofVerificationQueue::new(
+            1,
+            8,
+            Duration::from_millis(100),
+        ));
+        let active = queue.acquire().unwrap();
+        let waiting_queue = Arc::clone(&queue);
+        let waiter = thread::spawn(move || {
+            waiting_queue
+                .acquire_cancellable(RemoteProofRequest::new(
+                    Instant::now() + Duration::from_secs(5),
+                ))
+                .map(drop)
+        });
+        thread::sleep(Duration::from_millis(300));
+        drop(active);
+        assert!(waiter.join().unwrap().is_ok());
+        let state = queue.state.lock().unwrap();
+        assert_eq!(state.active, 0);
+        assert_eq!(state.normal_queued, 0);
     }
 
     #[test]
@@ -11932,7 +15047,7 @@ mod tests {
             Err(NodeError::ProofVerificationQueueTimeout)
         ));
         let node = shared.lock().unwrap();
-        assert_eq!(request.state(), RemoteProofRequestState::Cancelled);
+        assert_eq!(request.state(), RemoteProofRequestState::Expired);
         assert_eq!(node.peer_hello().height, 0);
         assert!(!node.contains_block(block_id));
         assert_eq!(node.log.metadata().unwrap().len(), log_len);
@@ -12124,6 +15239,69 @@ mod tests {
             Err(VerifierWorkerError::Closed)
         ));
         assert_eq!(verifier.backend_status().unwrap().0, "stopped");
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn replay_capability_cache_is_exact_generation_bound_and_preserves_body_checks() {
+        let path = test_dir("replay-capability-cache-authority");
+        clean_test_dir(&path);
+        let node = Node::open(&path).unwrap();
+        let now = DEVNET_GENESIS_TIMESTAMP + 60;
+        let block = mined_candidate(&node, now);
+        let verifier = node.block_preverifier.clone();
+        let capability = verifier.preverify_replay_cached(&block).unwrap();
+        assert_eq!(verifier.worker_dispatches.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            verifier.preverify_replay_cached(&block).unwrap(),
+            capability
+        );
+        assert_eq!(verifier.worker_dispatches.load(Ordering::Relaxed), 1);
+
+        let mut changed_proof = block.clone();
+        let BlockProof::V2Reference(proof) = &mut changed_proof.proof else {
+            unreachable!();
+        };
+        proof.work_digest[0] ^= 1;
+        assert!(verifier.preverify_replay_cached(&changed_proof).is_err());
+        assert_eq!(verifier.worker_dispatches.load(Ordering::Relaxed), 2);
+        assert!(
+            verifier
+                .cached_preverification(canonical_block_cache_digest(&changed_proof).unwrap())
+                .unwrap()
+                .is_none()
+        );
+
+        let mut changed_body = block.clone();
+        changed_body.coinbase.outputs[0].value += 1;
+        assert_ne!(
+            canonical_block_cache_digest(&changed_body).unwrap(),
+            canonical_block_cache_digest(&block).unwrap()
+        );
+        assert!(
+            node.state
+                .validate_block_preverified(
+                    &changed_body,
+                    BlockValidationContext {
+                        now_unix_seconds: now
+                    },
+                    &capability,
+                )
+                .is_err(),
+            "a proof capability must never authorize changed transaction/coinbase state"
+        );
+
+        // Even if stale entries remain present, a new backend generation must
+        // really verify again before issuing reusable evidence for that epoch.
+        verifier.backend_generation.fetch_add(1, Ordering::AcqRel);
+        verifier.preverify_replay_cached(&block).unwrap();
+        assert_eq!(verifier.worker_dispatches.load(Ordering::Relaxed), 3);
+        verifier.shutdown();
+        assert!(matches!(
+            verifier.preverify_replay_cached(&block),
+            Err(NodeError::ProofVerifierShuttingDown)
+        ));
         drop(node);
         clean_test_dir(&path);
     }
@@ -12345,6 +15523,859 @@ mod tests {
     }
 
     #[test]
+    fn production_v4_shared_submission_rejects_bad_headers_before_proof_dispatch() {
+        let path = test_dir("production-v4-preflight-order");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let now = DEVNET_GENESIS_TIMESTAMP + 60;
+        let valid = mined_candidate(&node, now);
+        node.profile.proof = ProofProfile::ProductionV4;
+        *node.block_preverifier.backend.write().unwrap() = ProofVerificationBackend::Unavailable;
+        let shared = Arc::new(Mutex::new(node));
+
+        let mut wrong_version = valid.clone();
+        wrong_version.version = u32::MAX;
+        assert!(matches!(
+            submit_shared_block(&shared, wrong_version, now),
+            Err(NodeError::Chain(ChainError::UnsupportedBlockVersion))
+        ));
+
+        let mut wrong_target = valid.clone();
+        wrong_target.challenge.target[0] ^= 1;
+        assert!(matches!(
+            submit_shared_block(&shared, wrong_target, now),
+            Err(NodeError::Chain(ChainError::UnexpectedTarget))
+        ));
+
+        let mut orphan = valid.clone();
+        orphan.challenge.previous_block = [0xA5; 32];
+        assert!(matches!(
+            submit_shared_block(&shared, orphan, now),
+            Err(NodeError::UnknownParent(parent)) if parent == [0xA5; 32]
+        ));
+
+        let mut wrong_root = valid.clone();
+        wrong_root.challenge.transaction_root[0] ^= 1;
+        assert!(matches!(
+            submit_shared_block(&shared, wrong_root, now),
+            Err(NodeError::Chain(ChainError::MerkleRoot))
+        ));
+
+        let node = shared.lock().unwrap();
+        assert_eq!(
+            node.block_preverifier
+                .worker_dispatches
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(node.state.next_height(), 1);
+        assert_eq!(node.log.metadata().unwrap().len(), 0);
+        drop(node);
+        drop(shared);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn production_v4_side_branch_replay_completes_without_node_mutex() {
+        let path = test_dir("production-v4-side-replay");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let genesis = node.params.genesis_hash;
+        let t1 = DEVNET_GENESIS_TIMESTAMP + 60;
+        let t2 = t1 + 60;
+        let a1 = mined_child(&node, genesis, t1, 0x31);
+        node.submit_block(a1.clone(), t1).unwrap();
+        let a2 = mined_child(&node, a1.block_id(), t2, 0x32);
+        node.submit_block(a2, t2).unwrap();
+        let b1 = mined_child(&node, genesis, t1, 0x41);
+        node.submit_block(b1.clone(), t1).unwrap();
+        let b2 = mined_child(&node, b1.block_id(), t2, 0x42);
+
+        node.profile.proof = ProofProfile::ProductionV4;
+        let work = node
+            .begin_external_block_admission(&b2, t2)
+            .unwrap()
+            .expect("V4 side branches need an out-of-lock replay plan");
+        assert!(work.requires_reconstruction());
+        let submitted = b2.clone();
+        let shared = Arc::new(Mutex::new(node));
+        let held_node_guard = shared.lock().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _ = sender.send(work.complete(&b2));
+        });
+        let completed = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("V4 side replay waited for the shared node mutex")
+            .unwrap();
+        assert!(matches!(
+            completed,
+            ExternalBlockAdmissionProgress::Ready(_)
+        ));
+        drop(held_node_guard);
+        worker.join().unwrap();
+        submit_shared_block(&shared, submitted.clone(), t2).unwrap();
+        assert!(shared.lock().unwrap().index.contains(submitted.block_id()));
+        drop(shared);
+        clean_test_dir(&path);
+    }
+
+    fn branch_checkpoint_fixture(label: &str, height: u64) -> (Node, PathBuf, Vec<Block>) {
+        let path = test_dir(label);
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let mut blocks = Vec::new();
+        let mut parent = node.params.genesis_hash;
+        for height in 1..=height {
+            let now = DEVNET_GENESIS_TIMESTAMP + height * 60;
+            let block = mined_child(&node, parent, now, height as u8);
+            parent = block.block_id();
+            node.submit_block(block.clone(), now).unwrap();
+            blocks.push(block);
+        }
+        node.profile.proof = ProofProfile::ProductionV4;
+        (node, path, blocks)
+    }
+
+    #[test]
+    fn fork_replay_slice_verifies_proofs_concurrently_and_once() {
+        let (mut node, path, blocks) = branch_checkpoint_fixture("parallel-replay-proofs", 20);
+        let now = DEVNET_GENESIS_TIMESTAMP + 20 * 60;
+        let candidate = mined_child(&node, blocks[18].block_id(), now, 0xee);
+        let verifier = node.block_preverifier.clone();
+        let delay = Duration::from_millis(200);
+        verifier.set_proof_dispatch_delay(Some(delay));
+        let dispatches_before = verifier.worker_dispatches.load(Ordering::Relaxed);
+        let started = Instant::now();
+        let progress = node
+            .begin_external_block_admission(&candidate, now)
+            .unwrap()
+            .unwrap()
+            .complete(&candidate)
+            .unwrap();
+        let elapsed = started.elapsed();
+        verifier.set_proof_dispatch_delay(None);
+        assert!(matches!(
+            progress,
+            ExternalBlockAdmissionProgress::Checkpoint { .. }
+        ));
+        assert_eq!(verifier.replay_state_blocks.load(Ordering::Relaxed), 8);
+        // Every replayed proof is still checked exactly once.
+        assert_eq!(
+            verifier.worker_dispatches.load(Ordering::Relaxed) - dispatches_before,
+            8
+        );
+        if thread::available_parallelism().map_or(1, usize::from) >= 2 {
+            assert!(
+                elapsed < delay * 6,
+                "eight replay proofs ran serially: {elapsed:?}"
+            );
+        }
+        drop(progress);
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn branch_checkpoint_survives_cancelled_progress_and_queue_failure() {
+        let (mut node, path, blocks) = branch_checkpoint_fixture("checkpoint-cancellation", 20);
+        let now = DEVNET_GENESIS_TIMESTAMP + 20 * 60;
+        let candidate = mined_child(&node, blocks[18].block_id(), now, 0xee);
+        let verifier = node.block_preverifier.clone();
+        let first = node
+            .begin_external_block_admission(&candidate, now)
+            .unwrap()
+            .unwrap()
+            .complete(&candidate)
+            .unwrap();
+        assert_eq!(verifier.replay_state_blocks.load(Ordering::Relaxed), 8);
+        let shared = Arc::new(Mutex::new(node));
+        let request = RemoteProofRequest::new(Instant::now() + Duration::from_secs(30));
+        let result = {
+            let _pending = PendingExternalAdmission {
+                shared: shared.clone(),
+                progress: Some(first),
+            };
+            assert!(request.cancel());
+            request.ensure_live()
+        };
+        assert!(result.is_err());
+        assert!(!shared.lock().unwrap().index.contains(candidate.block_id()));
+        assert_eq!(shared.lock().unwrap().branch_checkpoints.entries.len(), 1);
+
+        // A reservation failure after checkout must put its completed base back.
+        let work = shared
+            .lock()
+            .unwrap()
+            .begin_external_block_admission(&candidate, now)
+            .unwrap()
+            .unwrap();
+        // An active-chain checkpoint stays cached while a copy is in use.
+        assert_eq!(shared.lock().unwrap().branch_checkpoints.entries.len(), 1);
+        let blocked = Arc::new(ProofVerificationQueue::new(1, 0, Duration::from_millis(1)));
+        let _held = blocked.acquire().unwrap();
+        {
+            let _pending = PendingExternalWork {
+                shared: shared.clone(),
+                work: Some(work),
+            };
+            assert!(blocked.acquire().is_err());
+        }
+        assert_eq!(shared.lock().unwrap().branch_checkpoints.entries.len(), 1);
+
+        // Exercise the production admission wiring, not just the drop helper.
+        let blocked_queue = Arc::new(ProofVerificationQueue::new(1, 0, Duration::from_millis(1)));
+        shared
+            .lock()
+            .unwrap()
+            .block_preverifier
+            .reconstruction_queue = blocked_queue.clone();
+        let held = blocked_queue.acquire().unwrap();
+        assert!(submit_shared_block(&shared, candidate.clone(), now).is_err());
+        assert_eq!(shared.lock().unwrap().branch_checkpoints.entries.len(), 1);
+        assert!(!shared.lock().unwrap().index.contains(candidate.block_id()));
+        drop(held);
+
+        // Every completed slice can survive a later canceled request, including
+        // Ready's parent state (its path must not retain the candidate ID).
+        loop {
+            let work = shared
+                .lock()
+                .unwrap()
+                .begin_external_block_admission(&candidate, now)
+                .unwrap()
+                .unwrap();
+            let progress = work.complete(&candidate).unwrap();
+            let ready = matches!(progress, ExternalBlockAdmissionProgress::Ready(_));
+            drop(PendingExternalAdmission {
+                shared: shared.clone(),
+                progress: Some(progress),
+            });
+            if ready {
+                break;
+            }
+        }
+        assert_eq!(verifier.replay_state_blocks.load(Ordering::Relaxed), 19);
+        {
+            let node = shared.lock().unwrap();
+            let checkpoint = &node.branch_checkpoints.entries.back().unwrap().checkpoint;
+            assert_eq!(checkpoint.block_id, blocks[18].block_id());
+            assert_eq!(checkpoint.path.last(), Some(&blocks[18].block_id()));
+            assert!(!node.index.contains(candidate.block_id()));
+        }
+        submit_shared_block(&shared, candidate.clone(), now).unwrap();
+        assert_eq!(verifier.replay_state_blocks.load(Ordering::Relaxed), 19);
+        assert!(shared.lock().unwrap().index.contains(candidate.block_id()));
+        assert!(
+            shared
+                .lock()
+                .unwrap()
+                .branch_checkpoints
+                .entries
+                .iter()
+                .any(|entry| entry.checkpoint.block_id == candidate.block_id())
+        );
+        drop(shared);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn branch_checkpoint_identity_generation_and_shutdown_are_fail_closed() {
+        let (mut node, path, blocks) = branch_checkpoint_fixture("checkpoint-identity", 4);
+        node.remember_active_branch_checkpoint(true);
+        let mut checkpoint = node
+            .take_branch_checkpoint(blocks[3].block_id())
+            .unwrap()
+            .unwrap();
+        // Active anchors stay cached on checkout; clear them so each check
+        // below observes only whether the tampered copy is accepted.
+        assert!(node.branch_checkpoints.charged_bytes > 0);
+        node.branch_checkpoints = BranchCheckpointCache::default();
+        checkpoint.context.node_instance_id ^= 1;
+        node.remember_branch_checkpoint(checkpoint);
+        assert!(node.branch_checkpoints.entries.is_empty());
+        node.remember_active_branch_checkpoint(true);
+        let mut checkpoint = node
+            .take_branch_checkpoint(blocks[3].block_id())
+            .unwrap()
+            .unwrap();
+        node.branch_checkpoints = BranchCheckpointCache::default();
+        checkpoint.context.network_id[0] ^= 1;
+        node.remember_branch_checkpoint(checkpoint);
+        assert!(node.branch_checkpoints.entries.is_empty());
+        node.remember_active_branch_checkpoint(true);
+        let mut checkpoint = node
+            .take_branch_checkpoint(blocks[3].block_id())
+            .unwrap()
+            .unwrap();
+        node.branch_checkpoints = BranchCheckpointCache::default();
+        checkpoint.path[0][0] ^= 1;
+        node.remember_branch_checkpoint(checkpoint);
+        assert!(node.branch_checkpoints.entries.is_empty());
+        node.remember_active_branch_checkpoint(true);
+        node.block_preverifier
+            .backend_generation
+            .fetch_add(1, Ordering::AcqRel);
+        assert!(
+            node.take_branch_checkpoint(blocks[3].block_id())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(node.branch_checkpoints.charged_bytes, 0);
+        node.remember_active_branch_checkpoint(true);
+        node.shutdown_proof_verifier();
+        assert!(matches!(
+            node.take_branch_checkpoint(blocks[3].block_id()),
+            Err(NodeError::ProofVerifierShuttingDown)
+        ));
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn branch_checkpoint_anchor_corruption_faults_storage() {
+        let (mut node, path, blocks) = branch_checkpoint_fixture("checkpoint-anchor-corrupt", 4);
+        node.remember_active_branch_checkpoint(true);
+        let mut anchor = node.index.blocks[&blocks[3].block_id()].locator;
+        anchor.complete_digest[0] ^= 1;
+        set_indexed_locator(&mut node, blocks[3].block_id(), anchor);
+        node.branch_checkpoints.entries[0].anchor = anchor;
+        assert!(node.take_branch_checkpoint(blocks[3].block_id()).is_err());
+        assert!(node.storage_faulted);
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn branch_checkpoint_authenticates_same_length_disk_corruption() {
+        let (mut node, path, blocks) = branch_checkpoint_fixture("checkpoint-disk-corrupt", 4);
+        node.remember_active_branch_checkpoint(true);
+        let anchor = node.index.blocks[&blocks[3].block_id()].locator;
+        let mut bytes = fs::read(path.join(BLOCK_LOG_FILE)).unwrap();
+        bytes[usize::try_from(anchor.offset).unwrap() + 64] ^= 1;
+        fs::write(path.join(BLOCK_LOG_FILE), bytes).unwrap();
+        assert!(node.take_branch_checkpoint(blocks[3].block_id()).is_err());
+        assert!(node.storage_faulted);
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn branch_checkpoint_cache_budget_and_eviction_are_bounded() {
+        let (mut node, path, _) = branch_checkpoint_fixture("checkpoint-budget", 4);
+        assert!(checkpoint_charge(&node.state, usize::MAX).is_none());
+        node.remember_active_branch_checkpoint(true);
+        let mut oversized = node
+            .take_branch_checkpoint(node.state.tip())
+            .unwrap()
+            .unwrap();
+        node.branch_checkpoints = BranchCheckpointCache::default();
+        let mut oversized_path = Vec::with_capacity(MAX_BRANCH_STATE_CHECKPOINT_BYTES / 32 + 1);
+        oversized_path.extend_from_slice(&oversized.path);
+        oversized.path = oversized_path;
+        node.remember_branch_checkpoint(oversized);
+        assert!(node.branch_checkpoints.entries.is_empty());
+        for height in 5..=12 {
+            let now = DEVNET_GENESIS_TIMESTAMP + height * 60;
+            let block = mined_child(&node, node.state.tip(), now, height as u8);
+            node.submit_block(block, now).unwrap();
+            node.remember_active_branch_checkpoint(true);
+            assert!(node.branch_checkpoints.entries.len() <= MAX_BRANCH_STATE_CHECKPOINTS);
+            assert!(node.branch_checkpoints.charged_bytes <= MAX_BRANCH_STATE_CHECKPOINT_BYTES);
+            assert_eq!(
+                node.branch_checkpoints.charged_bytes,
+                node.branch_checkpoints
+                    .entries
+                    .iter()
+                    .map(|entry| entry.charge)
+                    .sum::<usize>()
+            );
+        }
+        assert_eq!(
+            node.branch_checkpoints.entries.len(),
+            MAX_BRANCH_STATE_CHECKPOINTS
+        );
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn branch_checkpoint_recent_active_anchor_bounds_short_fork_replay() {
+        let (mut node, path, _) = branch_checkpoint_fixture("checkpoint-recent-active", 0);
+        let mut parent = node.params.genesis_hash;
+        let mut fork_parent = parent;
+        for height in 1..=64 {
+            let now = DEVNET_GENESIS_TIMESTAMP + height * 60;
+            let block = mined_child(&node, parent, now, height as u8);
+            parent = block.block_id();
+            if height == 63 {
+                fork_parent = parent;
+            }
+            node.submit_block(block, now).unwrap();
+        }
+        let now = DEVNET_GENESIS_TIMESTAMP + 64 * 60;
+        let candidate = mined_child(&node, fork_parent, now, 0xf1);
+        let verifier = node.block_preverifier.clone();
+        let shared = Arc::new(Mutex::new(node));
+        submit_shared_block(&shared, candidate.clone(), now).unwrap();
+        assert_eq!(verifier.replay_state_blocks.load(Ordering::Relaxed), 15);
+        assert!(shared.lock().unwrap().index.contains(candidate.block_id()));
+        drop(shared);
+        clean_test_dir(&path);
+    }
+
+    /// Mines the next active block at `height` and submits it.
+    fn extend_fork_cache_chain(shared: &Arc<Mutex<Node>>, height: u64) -> Block {
+        let now = DEVNET_GENESIS_TIMESTAMP + height * 60;
+        let mut node = shared.lock().unwrap();
+        let block = mined_child(&node, node.state.tip(), now, height as u8);
+        node.submit_block(block.clone(), now).unwrap();
+        block
+    }
+
+    /// Submits another block at `height` on `parent` the way a peer's
+    /// competing block arrives.
+    fn submit_competing_block(
+        shared: &Arc<Mutex<Node>>,
+        parent: [u8; 32],
+        height: u64,
+        miner_seed: u8,
+    ) -> Block {
+        let now = DEVNET_GENESIS_TIMESTAMP + height * 60;
+        let block = mined_child(&shared.lock().unwrap(), parent, now, miner_seed);
+        submit_shared_block(shared, block.clone(), now).unwrap();
+        block
+    }
+
+    #[test]
+    fn losing_blocks_do_not_push_out_the_active_chain_checkpoints() {
+        let (node, path, _) = branch_checkpoint_fixture("checkpoint-losing-blocks", 0);
+        let verifier = node.block_preverifier.clone();
+        let shared = Arc::new(Mutex::new(node));
+        let mut active = Vec::new();
+        for height in 1..=40 {
+            active.push(extend_fork_cache_chain(&shared, height).block_id());
+        }
+        // Four losing blocks inside one 16-block window, each beside the
+        // active block at its height. Each one's state is cached.
+        for height in 41..=44 {
+            let parent = *active.last().unwrap();
+            active.push(extend_fork_cache_chain(&shared, height).block_id());
+            submit_competing_block(&shared, parent, height, 0xb0 + height as u8);
+        }
+        let parent = *active.last().unwrap();
+        extend_fork_cache_chain(&shared, 45);
+        let before = verifier.replay_state_blocks.load(Ordering::Relaxed);
+        submit_competing_block(&shared, parent, 45, 0xc0);
+        assert_eq!(
+            verifier.replay_state_blocks.load(Ordering::Relaxed) - before,
+            12,
+            "a block competing with the tip must start from the checkpoint at height 32"
+        );
+        drop(shared);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn chain_switch_and_losing_blocks_keep_a_checkpoint_below_the_tip() {
+        let (node, path, _) = branch_checkpoint_fixture("checkpoint-switch-losing", 0);
+        let verifier = node.block_preverifier.clone();
+        let shared = Arc::new(Mutex::new(node));
+        let mut active = Vec::new();
+        for height in 1..=33 {
+            active.push(extend_fork_cache_chain(&shared, height).block_id());
+        }
+        // A second block at height 33 loses, then its child wins: the chain
+        // switches and the old tip's state is cached.
+        let side = submit_competing_block(&shared, active[31], 33, 0xb1);
+        let winner = submit_competing_block(&shared, side.block_id(), 34, 0xb2);
+        assert_eq!(shared.lock().unwrap().state.tip(), winner.block_id());
+        active.truncate(32);
+        active.extend([side.block_id(), winner.block_id()]);
+        for height in 35..=48 {
+            let parent = *active.last().unwrap();
+            active.push(extend_fork_cache_chain(&shared, height).block_id());
+            if [35, 40, 42, 44].contains(&height) {
+                submit_competing_block(&shared, parent, height, 0xb0 + height as u8);
+            }
+        }
+        // The tip is at a checkpoint height, so its own state was just cached.
+        let before = verifier.replay_state_blocks.load(Ordering::Relaxed);
+        submit_competing_block(&shared, active[46], 48, 0xc1);
+        assert_eq!(
+            verifier.replay_state_blocks.load(Ordering::Relaxed) - before,
+            13,
+            "a block competing with the tip must start from the checkpoint at height 34"
+        );
+        drop(shared);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn mainnet_sized_utxo_state_retains_a_pre_tip_fork_checkpoint() {
+        let (mut node, path, _) = branch_checkpoint_fixture("mainnet-sized-fork-cache", 0);
+        // A structurally valid synthetic genesis state models the live UTXO
+        // table's allocation size. It is test data, never proof authority or a
+        // state imported by the production admission path.
+        let mut snapshot = node.state.encode_local_snapshot().unwrap();
+        assert_eq!(
+            u64::from_le_bytes(snapshot[100..108].try_into().unwrap()),
+            0
+        );
+        snapshot.truncate(snapshot.len() - 32);
+        let outputs = 260_000_u64;
+        snapshot[100..108].copy_from_slice(&outputs.to_le_bytes());
+        for index in 0..outputs {
+            let mut txid = [0x5a; 32];
+            txid[..8].copy_from_slice(&index.to_be_bytes());
+            snapshot.extend_from_slice(&txid);
+            snapshot.extend_from_slice(&0_u32.to_le_bytes());
+            snapshot.extend_from_slice(&1_u64.to_le_bytes());
+            snapshot.push(0);
+            snapshot.extend_from_slice(&[7; 32]);
+            snapshot.extend_from_slice(&0_u64.to_le_bytes());
+        }
+        let mut hasher = Hasher::new_derive_key("CMFD/CHAIN-STATE-SNAPSHOT/LOCAL-INTEGRITY/V1");
+        hasher.update(&snapshot);
+        snapshot.extend_from_slice(hasher.finalize().as_bytes());
+        node.state =
+            ChainState::decode_local_snapshot(&snapshot, node.params, node.verifier.clone())
+                .unwrap();
+        drop(snapshot);
+
+        let charge = checkpoint_charge(&node.state, 65).unwrap();
+        assert!(
+            charge > 128 * 1024 * 1024,
+            "fixture must exercise the live-size budget cliff"
+        );
+        let mut parent = node.params.genesis_hash;
+        let mut fork_parent = parent;
+        for height in 1..=64 {
+            let now = DEVNET_GENESIS_TIMESTAMP + height * 60;
+            let block = mined_child(&node, parent, now, height as u8);
+            parent = block.block_id();
+            if height == 63 {
+                fork_parent = parent;
+            }
+            node.submit_block(block, now).unwrap();
+        }
+        assert_eq!(
+            node.branch_checkpoints.entries.len(),
+            MAX_BRANCH_STATE_CHECKPOINTS,
+            "a mainnet-sized state must fit every checkpoint slot; charge={charge}"
+        );
+        assert!(node.branch_checkpoints.charged_bytes <= MAX_BRANCH_STATE_CHECKPOINT_BYTES);
+        let now = DEVNET_GENESIS_TIMESTAMP + 64 * 60;
+        let candidate = mined_child(&node, fork_parent, now, 0xf1);
+        let verifier = node.block_preverifier.clone();
+        let shared = Arc::new(Mutex::new(node));
+        submit_shared_block(&shared, candidate.clone(), now).unwrap();
+        assert_eq!(
+            verifier.replay_state_blocks.load(Ordering::Relaxed),
+            15,
+            "a shallow fork must reuse the recent validated state instead of replaying genesis"
+        );
+        assert!(shared.lock().unwrap().index.contains(candidate.block_id()));
+        drop(shared);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn active_anchor_survives_an_abandoned_short_fork_attempt() {
+        let (mut node, path, _) = branch_checkpoint_fixture("checkpoint-anchor-kept", 0);
+        let mut parent = node.params.genesis_hash;
+        let mut fork_parent = parent;
+        for height in 1..=64 {
+            let now = DEVNET_GENESIS_TIMESTAMP + height * 60;
+            let block = mined_child(&node, parent, now, height as u8);
+            parent = block.block_id();
+            if height == 63 {
+                fork_parent = parent;
+            }
+            node.submit_block(block, now).unwrap();
+        }
+        let now = DEVNET_GENESIS_TIMESTAMP + 64 * 60;
+        let candidate = mined_child(&node, fork_parent, now, 0xf1);
+        // An attempt checks out the nearest anchor and is then abandoned
+        // without returning anything to the cache.
+        let abandoned = node
+            .begin_external_block_admission(&candidate, now)
+            .unwrap()
+            .unwrap();
+        drop(abandoned);
+        let verifier = node.block_preverifier.clone();
+        let before = verifier.replay_state_blocks.load(Ordering::Relaxed);
+        let shared = Arc::new(Mutex::new(node));
+        submit_shared_block(&shared, candidate.clone(), now).unwrap();
+        // The retry still starts from the same anchor instead of genesis.
+        assert_eq!(
+            verifier.replay_state_blocks.load(Ordering::Relaxed) - before,
+            15
+        );
+        assert!(shared.lock().unwrap().index.contains(candidate.block_id()));
+        drop(shared);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn busy_reconstruction_lane_is_reported_and_waiting_fork_pushes_do_not_plan_replay() {
+        // A relay one block behind a competing branch: one push of the
+        // competing block holds the single branch-replay lane, while further
+        // pushes of it and the sync session's own fetched copy wait for it.
+        let (mut node, path, blocks) = branch_checkpoint_fixture("reconstruction-lane-busy", 20);
+        let now = DEVNET_GENESIS_TIMESTAMP + 20 * 60;
+        let candidate = mined_child(&node, blocks[18].block_id(), now, 0xee);
+        let lane = Arc::new(ProofVerificationQueue::new(
+            1,
+            2,
+            Duration::from_millis(200),
+        ));
+        node.block_preverifier.reconstruction_queue = Arc::clone(&lane);
+        let verifier = node.block_preverifier.clone();
+        let shared = Arc::new(Mutex::new(node));
+        let request = || RemoteProofRequest::new(Instant::now() + Duration::from_secs(30));
+        let holder = lane.acquire().unwrap();
+
+        // The proof counters the status always had read zero; the busy lane
+        // must be visible as well.
+        let status = shared.lock().unwrap().status().unwrap();
+        assert_eq!(status.proof_verification_active, 0);
+        assert_eq!(status.proof_verification_queued, 0);
+        assert_eq!(status.proof_verification_reconstruction_admission.active, 1);
+
+        // The sync session's fetched copy still times out on the lane.
+        assert!(matches!(
+            submit_shared_peer_block_from(
+                &shared,
+                candidate.clone(),
+                now,
+                RemoteProofPeerId::new(1).unwrap(),
+                request(),
+                false,
+                None,
+            ),
+            Err(NodeError::ProofVerificationQueueTimeout)
+        ));
+        for peer in 2..=5 {
+            assert!(matches!(
+                submit_shared_peer_block_cancellable(
+                    &shared,
+                    candidate.clone(),
+                    now,
+                    RemoteProofPeerId::new(peer).unwrap(),
+                    request(),
+                ),
+                Err(NodeError::ProofVerificationQueueTimeout)
+            ));
+        }
+        // None of them checked out branch state or read replay blocks under
+        // the node mutex for a lane it then never got.
+        assert_eq!(verifier.branch_replay_plans.load(Ordering::Relaxed), 0);
+        assert_eq!(verifier.replay_state_blocks.load(Ordering::Relaxed), 0);
+        let lane_status = shared
+            .lock()
+            .unwrap()
+            .status()
+            .unwrap()
+            .proof_verification_reconstruction_admission;
+        assert_eq!((lane_status.wait_events, lane_status.rejections), (5, 5));
+
+        drop(holder);
+        submit_shared_peer_block_cancellable(
+            &shared,
+            candidate.clone(),
+            now,
+            RemoteProofPeerId::new(6).unwrap(),
+            request(),
+        )
+        .unwrap();
+        assert!(shared.lock().unwrap().index.contains(candidate.block_id()));
+        assert_eq!(verifier.replay_state_blocks.load(Ordering::Relaxed), 19);
+        drop(shared);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn queued_fork_push_resumes_from_the_replay_progress_its_predecessor_returned() {
+        // A push that holds the branch-replay lane can lose its request before
+        // the replay is done. The push queued behind it must continue from the
+        // progress handed back, not from the state it saw before it waited.
+        let (mut node, path, blocks) = branch_checkpoint_fixture("reconstruction-lane-resume", 20);
+        let now = DEVNET_GENESIS_TIMESTAMP + 20 * 60;
+        let candidate = mined_child(&node, blocks[18].block_id(), now, 0xee);
+        let lane = Arc::new(ProofVerificationQueue::new(1, 2, Duration::from_secs(30)));
+        node.block_preverifier.reconstruction_queue = Arc::clone(&lane);
+        let verifier = node.block_preverifier.clone();
+        verifier.set_proof_dispatch_delay(Some(Duration::from_millis(300)));
+        let shared = Arc::new(Mutex::new(node));
+        let push = |peer: u64, request: RemoteProofRequest| {
+            let shared = Arc::clone(&shared);
+            let candidate = candidate.clone();
+            thread::spawn(move || {
+                submit_shared_peer_block_cancellable(
+                    &shared,
+                    candidate,
+                    now,
+                    RemoteProofPeerId::new(peer).unwrap(),
+                    request,
+                )
+            })
+        };
+        let wait_until = |condition: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !condition() {
+                assert!(Instant::now() < deadline, "condition not reached");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        let first_request = RemoteProofRequest::new(Instant::now() + Duration::from_secs(30));
+        let first = push(1, first_request.clone());
+        wait_until(&|| lane.counts().unwrap() == (1, 0));
+        let second = push(
+            2,
+            RemoteProofRequest::new(Instant::now() + Duration::from_secs(30)),
+        );
+        wait_until(&|| lane.counts().unwrap() == (1, 1));
+        // The first push's peer goes away once its first slice is replayed.
+        wait_until(&|| verifier.replay_state_blocks.load(Ordering::Relaxed) >= 8);
+        assert!(first_request.cancel());
+        assert!(matches!(
+            first.join().unwrap(),
+            Err(NodeError::ProofVerificationQueueTimeout)
+        ));
+        second.join().unwrap().unwrap();
+        verifier.set_proof_dispatch_delay(None);
+        assert!(shared.lock().unwrap().index.contains(candidate.block_id()));
+        // Each of the candidate's 19 ancestors was replayed exactly once.
+        assert_eq!(verifier.replay_state_blocks.load(Ordering::Relaxed), 19);
+        drop(shared);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn branch_checkpoint_never_authorizes_an_invalid_candidate_body() {
+        let (node, path, _) = branch_checkpoint_fixture("checkpoint-invalid-body", 3);
+        let first_at = DEVNET_GENESIS_TIMESTAMP + 60;
+        let second_at = first_at + 60;
+        let first = mined_child(&node, node.params.genesis_hash, first_at, 0xd1);
+        let shared = Arc::new(Mutex::new(node));
+        submit_shared_block(&shared, first.clone(), first_at).unwrap();
+        let valid = {
+            let node = shared.lock().unwrap();
+            assert!(
+                node.branch_checkpoints
+                    .entries
+                    .iter()
+                    .any(|entry| entry.checkpoint.block_id == first.block_id())
+            );
+            mined_child(&node, first.block_id(), second_at, 0xd2)
+        };
+        let mut invalid = valid.clone();
+        invalid.coinbase.outputs[0].value += 1;
+        let before = shared
+            .lock()
+            .unwrap()
+            .state
+            .encode_local_snapshot()
+            .unwrap();
+        assert!(submit_shared_block(&shared, invalid, second_at).is_err());
+        {
+            let node = shared.lock().unwrap();
+            assert_eq!(node.state.encode_local_snapshot().unwrap(), before);
+            assert!(!node.index.contains(valid.block_id()));
+            assert!(!node.storage_faulted);
+        }
+        submit_shared_block(&shared, valid.clone(), second_at).unwrap();
+        assert!(shared.lock().unwrap().index.contains(valid.block_id()));
+        drop(shared);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn replay_capability_cache_reuses_completed_slices_and_verifies_new_candidate() {
+        let path = test_dir("replay-capability-cache-retry");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let slice = MAX_EXTERNAL_RECONSTRUCTION_BLOCKS_PER_SLICE as u64;
+        let mut parent = node.params.genesis_hash;
+        let mut fork_parent = parent;
+        for height in 1..=slice + 2 {
+            let now = DEVNET_GENESIS_TIMESTAMP + height * 60;
+            let block = mined_child(&node, parent, now, height as u8);
+            node.submit_block(block.clone(), now).unwrap();
+            parent = block.block_id();
+            if height == slice + 1 {
+                fork_parent = parent;
+            }
+        }
+        let now = DEVNET_GENESIS_TIMESTAMP + (slice + 2) * 60;
+        let candidate = mined_child(&node, fork_parent, now, 0xE1);
+        node.profile.proof = ProofProfile::ProductionV4;
+        let verifier = node.block_preverifier.clone();
+        let initial_dispatches = verifier.worker_dispatches.load(Ordering::Relaxed);
+
+        // A canceled request drops its work-local state, but successful proof
+        // evidence from its completed slice must survive for the next request.
+        let first = node
+            .begin_external_block_admission(&candidate, now)
+            .unwrap()
+            .unwrap()
+            .complete(&candidate)
+            .unwrap();
+        assert!(matches!(
+            first,
+            ExternalBlockAdmissionProgress::Checkpoint { .. }
+        ));
+        drop(first);
+        assert_eq!(
+            verifier.worker_dispatches.load(Ordering::Relaxed),
+            initial_dispatches + slice
+        );
+
+        let retry = node
+            .begin_external_block_admission(&candidate, now)
+            .unwrap()
+            .unwrap()
+            .complete(&candidate)
+            .unwrap();
+        let ExternalBlockAdmissionProgress::Checkpoint { checkpoint } = retry else {
+            panic!("retry should still need its final ancestor slice");
+        };
+        assert_eq!(
+            verifier.worker_dispatches.load(Ordering::Relaxed),
+            initial_dispatches + slice,
+            "retry must not redispatch successfully verified ancestors"
+        );
+        let completed = node
+            .continue_external_block_admission(&candidate, now, checkpoint)
+            .unwrap()
+            .complete(&candidate)
+            .unwrap();
+        assert!(matches!(
+            completed,
+            ExternalBlockAdmissionProgress::Ready(_)
+        ));
+        drop(completed);
+        assert_eq!(
+            verifier.worker_dispatches.load(Ordering::Relaxed),
+            initial_dispatches + slice + 1
+        );
+
+        let shared = Arc::new(Mutex::new(node));
+        submit_shared_block(&shared, candidate.clone(), now).unwrap();
+        assert_eq!(
+            verifier.worker_dispatches.load(Ordering::Relaxed),
+            initial_dispatches + slice + 2,
+            "only the new candidate should need another real verification"
+        );
+        assert!(shared.lock().unwrap().index.contains(candidate.block_id()));
+        drop(shared);
+        clean_test_dir(&path);
+    }
+
+    #[test]
     fn production_side_admission_is_external_revision_bound_and_fail_closed() {
         let path = test_dir("production-side-admission");
         clean_test_dir(&path);
@@ -12450,6 +16481,22 @@ mod tests {
             .unwrap();
         let child = mined_child(&node, side.block_id(), t2, 0x62);
 
+        // A warm proof cache must not bypass the durable record authentication
+        // performed before any replay capability is consulted.
+        node.profile.proof = ProofProfile::ProductionV3;
+        drop(
+            node.begin_external_block_admission(&child, t2)
+                .unwrap()
+                .unwrap()
+                .complete(&child)
+                .unwrap(),
+        );
+        assert!(
+            node.block_preverifier
+                .cached_preverification(canonical_block_cache_digest(&side).unwrap())
+                .unwrap()
+                .is_some()
+        );
         let original_locator = node.index.blocks[&side.block_id()].locator;
         Arc::get_mut(node.index.blocks.get_mut(&side.block_id()).unwrap())
             .unwrap()
@@ -12502,6 +16549,9 @@ mod tests {
             .unwrap();
         let child = mined_child(&node, side.block_id(), t2, 0x73);
 
+        node.block_preverifier
+            .preverify_replay_cached(&side)
+            .unwrap();
         // Preserve every field used by cheap successor preflight while making
         // the retained index snapshot unequal to the freshly replayed state.
         let mut alternate_params = node.params;
@@ -12795,7 +16845,7 @@ mod tests {
         fee: u64,
     ) -> Transaction {
         let previous_output = &block.coinbase.outputs[output_index as usize];
-        let owner = SigningKey::from_bytes(&[owner_secret; 32]).unwrap();
+        let owner = SigningKey::from_slice(&[owner_secret; 32]).unwrap();
         let mut transaction = Transaction {
             network_id: node.params.network_id,
             version: TRANSACTION_VERSION,
@@ -12820,6 +16870,394 @@ mod tests {
     }
 
     #[test]
+    fn transaction_confirmation_lookup_resumes_from_its_scan_mark() {
+        let path = test_dir("transaction-scan-marks");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let now = DEVNET_GENESIS_TIMESTAMP + 60;
+        let funding = node
+            .mine_once(default_miner_destination(), now, DEFAULT_MINING_ATTEMPTS)
+            .unwrap();
+        let transaction = spend_coinbase_output(&node, &funding, 2, 0x12, 0x31, 10);
+        let txid = transaction.txid();
+        let absent = [0xab; 32];
+        let txids = HashSet::from([txid, absent]);
+        let fresh = |node: &mut Node| {
+            node.transaction_scan_marks.clear();
+            node.active_transaction_confirmations_for(&txids).unwrap()
+        };
+
+        assert!(
+            node.active_transaction_confirmations_for(&txids)
+                .unwrap()
+                .is_empty()
+        );
+        node.submit_transaction(transaction).unwrap();
+        node.mine_once(
+            default_miner_destination(),
+            now + 1,
+            DEFAULT_MINING_ATTEMPTS,
+        )
+        .unwrap();
+        // The absent mark resumes above its scanned height and finds the new block.
+        let resumed = node.active_transaction_confirmations_for(&txids).unwrap();
+        assert_eq!(resumed, HashMap::from([(txid, 1)]));
+        for offset in 2..4 {
+            node.mine_once(
+                default_miner_destination(),
+                now + offset,
+                DEFAULT_MINING_ATTEMPTS,
+            )
+            .unwrap();
+        }
+        let cached = node.active_transaction_confirmations_for(&txids).unwrap();
+        assert_eq!(cached, HashMap::from([(txid, 3)]));
+        assert_eq!(cached, fresh(&mut node));
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    /// A node with `height` blocks mined on the active chain, and those
+    /// blocks in height order, for the bounded transaction lookup tests.
+    fn transaction_lookup_fixture(label: &str, height: u64) -> (Node, PathBuf, Vec<Block>) {
+        let path = test_dir(label);
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let blocks = (1..=height)
+            .map(|height| {
+                node.mine_once(
+                    default_miner_destination(),
+                    DEVNET_GENESIS_TIMESTAMP + height * 60,
+                    DEFAULT_MINING_ATTEMPTS,
+                )
+                .unwrap()
+            })
+            .collect();
+        (node, path, blocks)
+    }
+
+    fn active_location(node: &Node, height: u64) -> TransactionLocation {
+        TransactionLocation {
+            height,
+            block_id: node.active_block_id_at_height(height).unwrap(),
+        }
+    }
+
+    #[test]
+    fn transaction_lookup_reads_no_block_below_its_floor() {
+        let (mut node, path, blocks) = transaction_lookup_fixture("transaction-lookup-floor", 3);
+        let transaction = spend_coinbase_output(&node, &blocks[0], 2, 0x12, 0x31, 10);
+        let txid = transaction.txid();
+        // Created while block 3 is the tip: it cannot be mined below height 4.
+        let floor_height = node.state.next_height();
+        assert_eq!(floor_height, 4);
+        node.submit_transaction(transaction).unwrap();
+        for height in 4..=6 {
+            node.mine_once(
+                default_miner_destination(),
+                DEVNET_GENESIS_TIMESTAMP + height * 60,
+                DEFAULT_MINING_ATTEMPTS,
+            )
+            .unwrap();
+        }
+        let requests = HashMap::from([(
+            txid,
+            TransactionLookup {
+                floor_height,
+                hint: None,
+            },
+        )]);
+        let read_before = node.transaction_lookup_blocks_read();
+        let outcome = node.active_transaction_lookups(&requests).unwrap();
+        assert_eq!(
+            outcome.found,
+            HashMap::from([(
+                txid,
+                TransactionLookupResult {
+                    confirmations: 3,
+                    location: active_location(&node, 4),
+                }
+            )])
+        );
+        assert_eq!(outcome.scanned_tip, active_location(&node, 6));
+        // Blocks 6, 5 and 4; the three below the floor are never read.
+        assert_eq!(node.transaction_lookup_blocks_read() - read_before, 3);
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn unmined_transaction_lookup_at_the_tip_reads_nothing() {
+        let (mut node, path, blocks) = transaction_lookup_fixture("transaction-lookup-tip", 3);
+        let transaction = spend_coinbase_output(&node, &blocks[0], 2, 0x12, 0x31, 10);
+        let txid = transaction.txid();
+        let tip = active_location(&node, 3);
+        let lookup = |floor_height| {
+            HashMap::from([(
+                txid,
+                TransactionLookup {
+                    floor_height,
+                    hint: None,
+                },
+            )])
+        };
+        let read_before = node.transaction_lookup_blocks_read();
+        let outcome = node
+            .active_transaction_lookups(&lookup(node.state.next_height()))
+            .unwrap();
+        assert!(outcome.found.is_empty());
+        assert_eq!(outcome.scanned_tip, tip);
+        assert_eq!(node.transaction_lookup_blocks_read(), read_before);
+        assert!(matches!(
+            node.transaction_scan_marks.get(&txid),
+            Some(TransactionScanMark::AbsentThrough { height: 3, .. })
+        ));
+        // The floor is inclusive: a transaction may sit in the block at its
+        // floor, so that block is read when no mark excludes it.
+        node.transaction_scan_marks.clear();
+        let outcome = node.active_transaction_lookups(&lookup(3)).unwrap();
+        assert!(outcome.found.is_empty());
+        assert_eq!(outcome.scanned_tip, tip);
+        assert_eq!(node.transaction_lookup_blocks_read(), read_before + 1);
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn transaction_lookup_trusts_a_hint_still_on_the_active_chain() {
+        let (mut node, path, blocks) = transaction_lookup_fixture("transaction-lookup-hint", 3);
+        let transaction = spend_coinbase_output(&node, &blocks[0], 2, 0x12, 0x31, 10);
+        let txid = transaction.txid();
+        node.submit_transaction(transaction).unwrap();
+        for height in 4..=6 {
+            node.mine_once(
+                default_miner_destination(),
+                DEVNET_GENESIS_TIMESTAMP + height * 60,
+                DEFAULT_MINING_ATTEMPTS,
+            )
+            .unwrap();
+        }
+        let hint = active_location(&node, 4);
+        // No mark may answer for the hint.
+        node.transaction_scan_marks.clear();
+        let requests = HashMap::from([(
+            txid,
+            TransactionLookup {
+                floor_height: 4,
+                hint: Some(hint),
+            },
+        )]);
+        let read_before = node.transaction_lookup_blocks_read();
+        let outcome = node.active_transaction_lookups(&requests).unwrap();
+        assert_eq!(
+            outcome.found,
+            HashMap::from([(
+                txid,
+                TransactionLookupResult {
+                    confirmations: 3,
+                    location: hint,
+                }
+            )])
+        );
+        assert_eq!(outcome.scanned_tip, active_location(&node, 6));
+        assert_eq!(node.transaction_lookup_blocks_read(), read_before);
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn stale_transaction_hint_falls_back_to_the_bounded_scan_after_a_reorg() {
+        let (mut node, path, blocks) =
+            transaction_lookup_fixture("transaction-lookup-stale-hint", 3);
+        let transaction = spend_coinbase_output(&node, &blocks[0], 2, 0x12, 0x31, 10);
+        let txid = transaction.txid();
+        let floor_height = node.state.next_height();
+        node.submit_transaction(transaction.clone()).unwrap();
+        let t4 = DEVNET_GENESIS_TIMESTAMP + 4 * 60;
+        let t5 = t4 + 60;
+        let t6 = t5 + 60;
+        node.mine_once(default_miner_destination(), t4, DEFAULT_MINING_ATTEMPTS)
+            .unwrap();
+        let hint = active_location(&node, 4);
+        let requests = HashMap::from([(
+            txid,
+            TransactionLookup {
+                floor_height,
+                hint: Some(hint),
+            },
+        )]);
+        assert_eq!(
+            node.active_transaction_lookups(&requests).unwrap().found[&txid].location,
+            hint
+        );
+
+        // A heavier branch from block 3 replaces block 4 with one that does
+        // not hold the transaction.
+        let side = mined_child(&node, blocks[2].block_id(), t4, 0x41);
+        node.submit_block(side.clone(), t4).unwrap();
+        let heavier = mined_child(&node, side.block_id(), t5, 0x42);
+        node.submit_block(heavier.clone(), t5).unwrap();
+        assert_eq!(node.state.tip(), heavier.block_id());
+        assert_ne!(node.active_block_id_at_height(4), Some(hint.block_id));
+
+        let read_before = node.transaction_lookup_blocks_read();
+        let outcome = node.active_transaction_lookups(&requests).unwrap();
+        assert!(outcome.found.is_empty());
+        assert_eq!(
+            outcome.scanned_tip,
+            TransactionLocation {
+                height: 5,
+                block_id: heavier.block_id(),
+            }
+        );
+        // Blocks 5 and 4: the stale hint is ignored and the floor still holds.
+        assert_eq!(node.transaction_lookup_blocks_read() - read_before, 2);
+
+        // Mined again on the new branch: the hint is still stale, and the
+        // scan resumes above the absent mark it left at block 5.
+        let remined =
+            mined_child_with_transactions(&node, heavier.block_id(), t6, 0x43, vec![transaction]);
+        node.submit_block(remined.clone(), t6).unwrap();
+        let read_before = node.transaction_lookup_blocks_read();
+        let outcome = node.active_transaction_lookups(&requests).unwrap();
+        assert_eq!(
+            outcome.found,
+            HashMap::from([(
+                txid,
+                TransactionLookupResult {
+                    confirmations: 1,
+                    location: TransactionLocation {
+                        height: 6,
+                        block_id: remined.block_id(),
+                    },
+                }
+            )])
+        );
+        assert_eq!(node.transaction_lookup_blocks_read() - read_before, 1);
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn stale_absent_mark_bounds_the_scan_above_the_fork_point() {
+        let (mut node, path, blocks) =
+            transaction_lookup_fixture("transaction-lookup-stale-absent", 3);
+        let txid = [0xab; 32];
+        let requests = HashMap::from([(
+            txid,
+            TransactionLookup {
+                floor_height: 0,
+                hint: None,
+            },
+        )]);
+        // No floor and no mark: blocks 3, 2 and 1 are read, and the absent
+        // mark is left at block 3.
+        let read_before = node.transaction_lookup_blocks_read();
+        assert!(
+            node.active_transaction_lookups(&requests)
+                .unwrap()
+                .found
+                .is_empty()
+        );
+        assert_eq!(node.transaction_lookup_blocks_read() - read_before, 3);
+
+        // A heavier branch from block 2 replaces block 3, so the mark's block
+        // leaves the active chain; the chains still agree through block 2.
+        let t3 = DEVNET_GENESIS_TIMESTAMP + 3 * 60;
+        let t4 = t3 + 60;
+        let side = mined_child(&node, blocks[1].block_id(), t3, 0x41);
+        node.submit_block(side.clone(), t3).unwrap();
+        let heavier = mined_child(&node, side.block_id(), t4, 0x42);
+        node.submit_block(heavier.clone(), t4).unwrap();
+        assert_eq!(node.state.tip(), heavier.block_id());
+        assert_eq!(node.active_ancestor_height(blocks[2].block_id()), Some(2));
+        assert_eq!(node.active_ancestor_height(heavier.block_id()), Some(4));
+        assert_eq!(node.active_ancestor_height([0xee; 32]), None);
+
+        // Only blocks 4 and 3 are read: the stale mark still bounds the scan
+        // above the fork point.
+        let read_before = node.transaction_lookup_blocks_read();
+        let outcome = node.active_transaction_lookups(&requests).unwrap();
+        assert!(outcome.found.is_empty());
+        assert_eq!(
+            outcome.scanned_tip,
+            TransactionLocation {
+                height: 4,
+                block_id: heavier.block_id(),
+            }
+        );
+        assert_eq!(node.transaction_lookup_blocks_read() - read_before, 2);
+        assert!(matches!(
+            node.transaction_scan_marks.get(&txid),
+            Some(TransactionScanMark::AbsentThrough { height: 4, .. })
+        ));
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn mixed_transaction_lookups_share_one_scan_bounded_by_the_lowest_floor() {
+        let (mut node, path, blocks) = transaction_lookup_fixture("transaction-lookup-mixed", 3);
+        let found_tx = spend_coinbase_output(&node, &blocks[0], 2, 0x12, 0x31, 10);
+        let below_floor_tx = spend_coinbase_output(&node, &blocks[1], 2, 0x12, 0x32, 10);
+        let (found_id, below_floor_id, absent_id) =
+            (found_tx.txid(), below_floor_tx.txid(), [0xcd; 32]);
+        let t4 = DEVNET_GENESIS_TIMESTAMP + 4 * 60;
+        let mined = mined_child_with_transactions(
+            &node,
+            blocks[2].block_id(),
+            t4,
+            0x44,
+            vec![found_tx, below_floor_tx],
+        );
+        node.submit_block(mined, t4).unwrap();
+        for height in 5..=7 {
+            node.mine_once(
+                default_miner_destination(),
+                DEVNET_GENESIS_TIMESTAMP + height * 60,
+                DEFAULT_MINING_ATTEMPTS,
+            )
+            .unwrap();
+        }
+        let lookup = |floor_height| TransactionLookup {
+            floor_height,
+            hint: None,
+        };
+        // Both transactions sit in block 4, but the second is asked for with
+        // a floor above it and must not be seen there.
+        let requests = HashMap::from([
+            (found_id, lookup(4)),
+            (below_floor_id, lookup(5)),
+            (absent_id, lookup(6)),
+        ]);
+        let read_before = node.transaction_lookup_blocks_read();
+        let outcome = node.active_transaction_lookups(&requests).unwrap();
+        assert_eq!(
+            outcome.found,
+            HashMap::from([(
+                found_id,
+                TransactionLookupResult {
+                    confirmations: 4,
+                    location: active_location(&node, 4),
+                }
+            )])
+        );
+        assert_eq!(outcome.scanned_tip, active_location(&node, 7));
+        // Blocks 7 down to the lowest floor, 4: one read each, none below.
+        assert_eq!(node.transaction_lookup_blocks_read() - read_before, 4);
+        assert!(matches!(
+            node.transaction_scan_marks.get(&below_floor_id),
+            Some(TransactionScanMark::AbsentThrough { height: 7, .. })
+        ));
+        assert!(matches!(
+            node.transaction_scan_marks.get(&absent_id),
+            Some(TransactionScanMark::AbsentThrough { height: 7, .. })
+        ));
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
     fn mempool_policy_rejects_zero_fee_unconfirmed_duplicate_and_conflicting_spends_atomically() {
         let path = test_dir("mempool-policy");
         clean_test_dir(&path);
@@ -12840,7 +17278,7 @@ mod tests {
         assert!(node.mempool.is_empty());
 
         let transaction = spend_coinbase_output(&node, &funding, 2, 0x12, 0x31, 10);
-        let recipient = SigningKey::from_bytes(&[0x31; 32]).unwrap();
+        let recipient = SigningKey::from_slice(&[0x31; 32]).unwrap();
         let mut unconfirmed_child = Transaction {
             network_id: node.params.network_id,
             version: TRANSACTION_VERSION,
@@ -12908,7 +17346,7 @@ mod tests {
                 spendable_height: node.state.next_height(),
             })
             .collect();
-        let owner = SigningKey::from_bytes(&[0x12; 32]).unwrap();
+        let owner = SigningKey::from_slice(&[0x12; 32]).unwrap();
         transaction.sign_all(&[&owner]).unwrap();
         let encoded_bytes = encode_transaction(&transaction).unwrap().len();
         let required = u64::try_from(encoded_bytes.div_ceil(1024)).unwrap();
@@ -12941,12 +17379,12 @@ mod tests {
         let mut first = spend_coinbase_output(&node, &funding, 1, 0x11, 0x35, 1);
         first.outputs[0].lock = OutputLock::InferenceChannel { channel_id };
         first
-            .sign_all(&[&SigningKey::from_bytes(&[0x11; 32]).unwrap()])
+            .sign_all(&[&SigningKey::from_slice(&[0x11; 32]).unwrap()])
             .unwrap();
         let mut second = spend_coinbase_output(&node, &funding, 2, 0x12, 0x36, 1);
         second.outputs[0].lock = OutputLock::InferenceChannel { channel_id };
         second
-            .sign_all(&[&SigningKey::from_bytes(&[0x12; 32]).unwrap()])
+            .sign_all(&[&SigningKey::from_slice(&[0x12; 32]).unwrap()])
             .unwrap();
 
         node.submit_transaction(first.clone()).unwrap();
@@ -12958,6 +17396,331 @@ mod tests {
         assert_eq!(node.mempool.len(), 1);
         assert!(node.mempool.contains_key(&first.txid()));
         assert_eq!(node.mempool_bytes, bytes_before);
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    const CHANNEL_CUSTOMER_SECRET: [u8; 32] = [0x41; 32];
+    const CHANNEL_PROVIDER_SECRET: [u8; 32] = [0x42; 32];
+
+    /// Funds `rounds` times 128 inference channels between two test keys,
+    /// each the output of a funding transaction mined on `node`, and each
+    /// refundable at once.
+    fn funded_channels(
+        node: &mut Node,
+        rounds: u8,
+    ) -> Vec<(cmfd_marketplace::ChannelTerms, OutPoint)> {
+        let customer = SigningKey::from_slice(&CHANNEL_CUSTOMER_SECRET).unwrap();
+        let provider = SigningKey::from_slice(&CHANNEL_PROVIDER_SECRET).unwrap();
+        let mut channels = Vec::new();
+        for round in 0..rounds {
+            let at = |node: &Node| DEVNET_GENESIS_TIMESTAMP + 60 * node.state.next_height();
+            let block = node
+                .mine_once(
+                    default_miner_destination(),
+                    at(node),
+                    DEFAULT_MINING_ATTEMPTS,
+                )
+                .unwrap();
+            let mut funding = spend_coinbase_output(node, &block, 1, 0x11, 0x23, 1);
+            let terms = (0..128_u8)
+                .map(|index| {
+                    let mut job_id = [0x24; 32];
+                    job_id[..2].copy_from_slice(&[round, index]);
+                    cmfd_marketplace::ChannelTerms {
+                        network_id: node.params.network_id,
+                        job_id,
+                        customer_key: customer.verifying_key().to_bytes().into(),
+                        provider_key: provider.verifying_key().to_bytes().into(),
+                        model_digest: [0x25; 32],
+                        runtime_digest: [0x26; 32],
+                        input_digest: [0x27; 32],
+                        deposit: 1_000_000,
+                        close_fee_burn: 1_000,
+                        base_price: 100,
+                        input_price_per_1000: 0,
+                        output_price_per_1000: 4_000,
+                        max_input_tokens: 1,
+                        max_output_tokens: 1_024,
+                        output_chunk_tokens: 32,
+                        refund_height: 0,
+                    }
+                })
+                .collect::<Vec<_>>();
+            funding.outputs = terms
+                .iter()
+                .map(|terms| TxOutput {
+                    value: terms.deposit,
+                    lock: OutputLock::InferenceChannel {
+                        channel_id: terms.channel_id().unwrap(),
+                    },
+                    spendable_height: node.state.next_height(),
+                })
+                .collect();
+            funding
+                .sign_all(&[&SigningKey::from_slice(&[0x11; 32]).unwrap()])
+                .unwrap();
+            let txid = funding.txid();
+            node.submit_transaction(funding).unwrap();
+            node.mine_once(
+                default_miner_destination(),
+                at(node),
+                DEFAULT_MINING_ATTEMPTS,
+            )
+            .unwrap();
+            channels.extend(terms.into_iter().enumerate().map(|(index, terms)| {
+                (
+                    terms,
+                    OutPoint {
+                        txid,
+                        index: index as u32,
+                    },
+                )
+            }));
+        }
+        assert!(
+            channels
+                .iter()
+                .all(|(_, funding)| node.state.utxos().get(funding).is_some())
+        );
+        channels
+    }
+
+    /// The refund of a channel for the next block.
+    fn refund_close(
+        node: &Node,
+        terms: &cmfd_marketplace::ChannelTerms,
+        funding: OutPoint,
+    ) -> Transaction {
+        Transaction {
+            network_id: terms.network_id,
+            version: TRANSACTION_VERSION,
+            inputs: vec![TxInput {
+                previous: funding,
+                witness: InputWitness::InferenceRefund {
+                    terms: terms.clone(),
+                },
+            }],
+            outputs: vec![TxOutput {
+                value: terms.deposit - terms.close_fee_burn,
+                lock: OutputLock::Key(terms.customer_key),
+                spendable_height: node.state.next_height(),
+            }],
+        }
+    }
+
+    #[test]
+    fn channel_closes_take_a_bounded_share_of_the_mempool() {
+        let path = test_dir("mempool-close-budget");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let spare = node
+            .mine_once(
+                default_miner_destination(),
+                DEVNET_GENESIS_TIMESTAMP + 60,
+                DEFAULT_MINING_ATTEMPTS,
+            )
+            .unwrap();
+        let channels = funded_channels(&mut node, 2);
+        assert_eq!(channels.len(), 2 * MAX_MEMPOOL_CLOSES);
+        for (index, (terms, funding)) in channels.iter().enumerate() {
+            let result = node.submit_transaction(refund_close(&node, terms, *funding));
+            if index < MAX_MEMPOOL_CLOSES {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(NodeError::MempoolCloseLimit)),
+                    "close {index}: {result:?}"
+                );
+            }
+        }
+        assert_eq!(node.mempool.len(), MAX_MEMPOOL_CLOSES);
+        // With the budget used, a second close of a pending channel is still
+        // refused as a conflict, and one of an output not on the chain as
+        // that, not as over the budget.
+        let (terms, funding) = &channels[0];
+        assert!(matches!(
+            node.submit_transaction(settlement_close(&node, terms, *funding)),
+            Err(NodeError::MempoolInputConflict(input)) if input == *funding
+        ));
+        let missing = OutPoint {
+            txid: [0x6d; 32],
+            index: 0,
+        };
+        assert!(matches!(
+            node.submit_transaction(refund_close(&node, terms, missing)),
+            Err(NodeError::MempoolUnconfirmedInput(input)) if input == missing
+        ));
+        let refused = NodeError::MempoolCloseLimit.client_error();
+        assert_eq!(
+            (refused.code, refused.status, refused.retryable),
+            ("mempool_close_limit", 422, true)
+        );
+
+        // Other transactions still have room.
+        let payment = spend_coinbase_output(&node, &spare, 2, 0x12, 0x36, 1);
+        node.submit_transaction(payment).unwrap();
+        assert_eq!(node.mempool.len(), MAX_MEMPOOL_CLOSES + 1);
+
+        // Once a block mines the closes, another close has room.
+        let at = DEVNET_GENESIS_TIMESTAMP + 60 * node.state.next_height();
+        node.mine_once(default_miner_destination(), at, DEFAULT_MINING_ATTEMPTS)
+            .unwrap();
+        assert!(node.mempool.is_empty(), "the block mined every close");
+        let (terms, funding) = &channels[MAX_MEMPOOL_CLOSES];
+        node.submit_transaction(refund_close(&node, terms, *funding))
+            .unwrap();
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    /// The settlement of a channel for the next block: the customer's first
+    /// payment state, closed by the provider.
+    fn settlement_close(
+        node: &Node,
+        terms: &cmfd_marketplace::ChannelTerms,
+        funding: OutPoint,
+    ) -> Transaction {
+        let customer = SigningKey::from_slice(&CHANNEL_CUSTOMER_SECRET).unwrap();
+        let provider = SigningKey::from_slice(&CHANNEL_PROVIDER_SECRET).unwrap();
+        let state = cmfd_marketplace::SignedPaymentState::sign(
+            terms.initial_state(0, 32).unwrap(),
+            &customer,
+        );
+        let settlement = cmfd_marketplace::Settlement::close(state, &provider);
+        let height = node.state.next_height();
+        let outputs = [
+            (settlement.state.state.provider_payment, terms.provider_key),
+            (settlement.state.state.customer_refund, terms.customer_key),
+        ]
+        .into_iter()
+        .filter(|(value, _)| *value > 0)
+        .map(|(value, key)| TxOutput {
+            value,
+            lock: OutputLock::Key(key),
+            spendable_height: height,
+        })
+        .collect();
+        Transaction {
+            network_id: terms.network_id,
+            version: TRANSACTION_VERSION,
+            inputs: vec![TxInput {
+                previous: funding,
+                witness: InputWitness::InferenceSettlement {
+                    terms: terms.clone(),
+                    settlement,
+                },
+            }],
+            outputs,
+        }
+    }
+
+    #[test]
+    fn mempool_revalidation_after_a_block_checks_each_transaction_a_bounded_number_of_times() {
+        let path = test_dir("mempool-revalidation-cost");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let channels = funded_channels(&mut node, 2);
+        // Settlements held in the mempool beyond the close budget, as they
+        // could be before it existed, each for a height that is not the next
+        // one, as after a block: revalidation carries them forward.
+        let mut stale = HashSet::new();
+        for (terms, funding) in &channels {
+            let mut close = settlement_close(&node, terms, *funding);
+            for output in &mut close.outputs {
+                output.spendable_height = node.state.next_height() - 1;
+            }
+            stale.insert(close.txid());
+            let encoded_bytes = encode_transaction(&close).unwrap().len();
+            node.mempool_bytes += encoded_bytes;
+            node.mempool.insert(
+                close.txid(),
+                MempoolEntry {
+                    txid: close.txid(),
+                    transaction: close,
+                    encoded_bytes,
+                    fee_burned: terms.close_fee_burn,
+                },
+            );
+        }
+        let entries = node.mempool.len();
+        assert_eq!(entries, channels.len());
+        REVALIDATED_TRANSACTIONS.with(|counted| counted.set(0));
+        let started = Instant::now();
+        node.revalidate_mempool(&HashSet::new());
+        let elapsed = started.elapsed();
+        let counted = REVALIDATED_TRANSACTIONS.with(std::cell::Cell::get);
+        eprintln!(
+            "revalidated {entries} settlement closes in {:.3} s, {counted} transaction checks",
+            elapsed.as_secs_f64()
+        );
+        // Every close is carried forward to the next height.
+        assert_eq!(node.mempool.len(), entries);
+        assert!(node.mempool.iter().all(|(txid, entry)| {
+            !stale.contains(txid)
+                && *txid == entry.transaction.txid()
+                && entry
+                    .transaction
+                    .outputs
+                    .iter()
+                    .all(|output| output.spendable_height == node.state.next_height())
+        }));
+        assert_eq!(
+            node.mempool_bytes,
+            node.mempool
+                .values()
+                .map(|entry| entry.encoded_bytes)
+                .sum::<usize>()
+        );
+        // Once alone and once in the whole set: not once per prefix.
+        assert_eq!(counted, 2 * entries);
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn mempool_revalidation_checks_prefixes_only_when_the_whole_set_fails() {
+        let path = test_dir("mempool-revalidation-fallback");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let block = node
+            .mine_once(
+                default_miner_destination(),
+                DEVNET_GENESIS_TIMESTAMP + 60,
+                DEFAULT_MINING_ATTEMPTS,
+            )
+            .unwrap();
+        // Two fundings of one channel: each valid alone, not both in one block.
+        let channel_id = [0x5c; 32];
+        let funding = |output_index: u32, owner: u8| {
+            let mut transaction =
+                spend_coinbase_output(&node, &block, output_index, owner, 0x35, 1);
+            transaction.outputs[0].lock = OutputLock::InferenceChannel { channel_id };
+            transaction
+                .sign_all(&[&SigningKey::from_slice(&[owner; 32]).unwrap()])
+                .unwrap();
+            transaction
+        };
+        for transaction in [funding(1, 0x11), funding(2, 0x12)] {
+            let encoded_bytes = encode_transaction(&transaction).unwrap().len();
+            node.mempool_bytes += encoded_bytes;
+            node.mempool.insert(
+                transaction.txid(),
+                MempoolEntry {
+                    txid: transaction.txid(),
+                    transaction,
+                    encoded_bytes,
+                    fee_burned: 1,
+                },
+            );
+        }
+        let first = *node.mempool.keys().next().unwrap();
+        REVALIDATED_TRANSACTIONS.with(|counted| counted.set(0));
+        node.revalidate_mempool(&HashSet::new());
+        assert_eq!(node.mempool.keys().copied().collect::<Vec<_>>(), [first]);
+        assert_eq!(node.mempool_bytes, node.mempool[&first].encoded_bytes);
+        // Two alone, the set of two, then the prefixes of one and two.
+        assert_eq!(REVALIDATED_TRANSACTIONS.with(std::cell::Cell::get), 7);
         drop(node);
         clean_test_dir(&path);
     }
@@ -13004,6 +17767,29 @@ mod tests {
         ));
         assert!(node.mempool.is_empty());
         assert_eq!(node.mempool_bytes, MAX_MEMPOOL_BYTES);
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn mainnet_template_does_not_extend_an_hour_ahead_chain_clock() {
+        let path = test_dir("mainnet-template-future-skew");
+        clean_test_dir(&path);
+        let node = Node::open(&path).unwrap();
+        let mut params = node.params;
+        params.network_id = cmfd_consensus::mainnet_network::MAINNET_NETWORK_ID.unwrap();
+        params.max_future_offset_secs = MAX_FUTURE_OFFSET_SECS;
+        let now = node.state.median_time_past() - 60 * 60;
+        assert!(matches!(
+            build_template_from_state(
+                &node.state,
+                &params,
+                default_miner_destination(),
+                now,
+                Vec::new(),
+            ),
+            Err(NodeError::TemplateTimeUnavailable)
+        ));
         drop(node);
         clean_test_dir(&path);
     }
@@ -13630,6 +18416,54 @@ mod tests {
     }
 
     #[test]
+    fn clearing_failed_peers_keeps_connected_and_reachable_ones() {
+        let path = test_dir("peer-observations-clear");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let failed = "127.0.0.1:20001".to_owned();
+        node.record_peer_started(PeerDirection::Outbound, failed.clone(), 1);
+        node.record_peer_ended(PeerDirection::Outbound, failed.clone(), true, 1);
+        node.record_peer_started(PeerDirection::Inbound, "127.0.0.2".to_owned(), 2);
+        node.record_peer_ended(PeerDirection::Inbound, "127.0.0.2".to_owned(), true, 2);
+        let reachable = "127.0.0.1:20003".to_owned();
+        node.record_peer_started(PeerDirection::Outbound, reachable.clone(), 3);
+        node.record_peer_succeeded(PeerDirection::Outbound, reachable.clone(), 7, [7; 32], 3);
+        node.record_peer_ended(PeerDirection::Outbound, reachable, false, 3);
+        // Failed before, and in a session again now.
+        let retrying = "127.0.0.1:20004".to_owned();
+        node.record_peer_started(PeerDirection::Outbound, retrying.clone(), 4);
+        node.record_peer_ended(PeerDirection::Outbound, retrying.clone(), true, 4);
+        node.record_peer_started(PeerDirection::Outbound, retrying, 5);
+
+        assert_eq!(node.clear_failed_peers(), 2);
+        let peers = node.status().unwrap().peers;
+        let listed: Vec<_> = peers
+            .iter()
+            .map(|peer| (peer.address.as_str(), peer.state))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("127.0.0.1:20004", PeerState::Connected),
+                ("127.0.0.1:20003", PeerState::Reachable),
+            ]
+        );
+        assert_eq!(node.clear_failed_peers(), 0);
+
+        // A forgotten peer is listed again, from scratch, on its next session.
+        node.record_peer_started(PeerDirection::Outbound, failed.clone(), 6);
+        node.record_peer_ended(PeerDirection::Outbound, failed.clone(), true, 6);
+        let peers = node.status().unwrap().peers;
+        let peer = peers.iter().find(|peer| peer.address == failed).unwrap();
+        assert_eq!(
+            (peer.state, peer.first_seen, peer.failed_sessions),
+            (PeerState::Failed, 6, 1)
+        );
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
     fn peer_hello_binds_live_tip_and_canonical_u512_work() {
         let path = test_dir("peer-hello");
         clean_test_dir(&path);
@@ -14047,7 +18881,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_log_uses_zero_chain_root_and_first_append_is_v2() {
+    fn empty_log_uses_zero_chain_root_and_first_append_is_v3() {
         let path = test_dir("v2-empty-root");
         clean_test_dir(&path);
         let timestamp = DEVNET_GENESIS_TIMESTAMP + 60;
@@ -14064,7 +18898,7 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(
             u16::from_le_bytes(records[0][4..6].try_into().unwrap()),
-            RECORD_VERSION_V2
+            RECORD_VERSION_V3
         );
         assert_eq!(&records[0][24..56], &EMPTY_RECORD_CHAIN_ROOT);
         assert_eq!(complete_record_digest(&records[0]), expected_digest);
@@ -14125,7 +18959,7 @@ mod tests {
         );
         assert_eq!(
             u16::from_le_bytes(records[2][4..6].try_into().unwrap()),
-            RECORD_VERSION_V2
+            RECORD_VERSION_V3
         );
         assert_eq!(&records[2][24..56], &complete_record_digest(&records[1]));
         let reopened = Node::open(&path).unwrap();
@@ -14172,13 +19006,13 @@ mod tests {
         for (position, record) in original.iter().enumerate() {
             let (accepted_at, _, block_bytes, delta_bytes) = v2_record_parts(record);
             let rewritten = if position < 3 {
-                encode_record_v1(accepted_at, block_bytes).unwrap()
+                encode_record_v1(accepted_at, &block_bytes).unwrap()
             } else {
                 let previous = complete_record_digest(mixed.last().unwrap());
                 encode_record_v2(
                     accepted_at,
-                    block_bytes,
-                    delta_bytes,
+                    &block_bytes,
+                    &delta_bytes,
                     previous,
                     DEVNET_NETWORK_ID,
                 )
@@ -14225,7 +19059,7 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(
             u16::from_le_bytes(records[0][4..6].try_into().unwrap()),
-            RECORD_VERSION_V2
+            RECORD_VERSION_V3
         );
 
         let node = Node::open(&path).unwrap();
@@ -14344,7 +19178,7 @@ mod tests {
         let records = read_complete_log_records(&path);
         assert_eq!(records.len(), block_count);
         assert!(records.iter().all(|record| {
-            u16::from_le_bytes(record[4..6].try_into().unwrap()) == RECORD_VERSION_V2
+            u16::from_le_bytes(record[4..6].try_into().unwrap()) == RECORD_VERSION_V3
         }));
 
         let mut node = Node::open(&path).unwrap();
@@ -14768,6 +19602,7 @@ mod tests {
         let log_path = path.join(BLOCK_LOG_FILE);
         let log = open_block_log(&log_path).unwrap();
         replay_log(
+            &path,
             &log,
             &log_path,
             &mut state,
@@ -14788,7 +19623,7 @@ mod tests {
                 ancestors: _,
             } = entry.as_ref();
             assert_eq!(*block_id, locator.block_id);
-            assert_eq!(locator.version, BlockRecordVersion::V2);
+            assert_eq!(locator.version, BlockRecordVersion::V3);
             assert!(
                 locator.parent == params.genesis_hash || index.blocks.contains_key(&locator.parent),
                 "every non-genesis parent must remain indexed"
@@ -14844,10 +19679,57 @@ mod tests {
         node.submit_block(side, DEVNET_GENESIS_TIMESTAMP + 61)
             .unwrap();
         assert_eq!(node.index.active_position(side_id), None);
+        let peer = "127.0.0.1:29444";
+        node.record_peer_started(PeerDirection::Outbound, peer.to_owned(), 100);
+        assert!(!node.advance_peer_sync_cursor(peer, None, [0xaa; 32]));
+        assert!(node.advance_peer_sync_cursor(peer, None, side_id));
+        assert!(!node.advance_peer_sync_cursor(peer, None, ids[0]));
+        assert_eq!(
+            node.peer_sync_locator(peer, 2),
+            (vec![side_id, genesis], Some(side_id))
+        );
+        assert_eq!(node.peer_sync_locator(peer, 1).0, vec![genesis]);
+        assert!(node.peer_sync_locator(peer, 0).0.is_empty());
+        let continued = node.peer_sync_locator(peer, 6).0;
+        assert_eq!(continued.first(), Some(&side_id));
+        assert_eq!(continued.last(), Some(&genesis));
+        assert!(continued.len() <= 6);
+        assert_eq!(node.peer_sync_locator("127.0.0.2:29444", 6).0, locator);
+        assert!(!node.set_peer_relay_cursor(peer, None, Some([0xaa; 32])));
+        assert!(node.set_peer_relay_cursor(peer, None, Some(ids[3])));
+        assert_eq!(node.peer_relay_inventory(peer, side_id, 1).0, vec![ids[4]]);
+        assert_eq!(node.peer_relay_inventory(peer, ids[5], 1).0, vec![ids[6]]);
+        assert_eq!(node.peer_sync_locator(peer, 2).0, vec![side_id, genesis]);
+        assert!(!node.set_peer_relay_cursor(peer, None, None));
+        assert!(node.set_peer_relay_cursor(peer, Some(ids[3]), ids.last().copied()));
+        assert_eq!(node.peer_relay_inventory(peer, side_id, 1).0, vec![ids[0]]);
+        assert!(node.set_peer_relay_cursor(peer, ids.last().copied(), None));
         assert_eq!(
             node.inventory_after(&[side_id, ids[3]], [0; 32], 3),
             ids[4..7].to_vec()
         );
+        for block_id in [ids[0], ids[3], *ids.last().unwrap(), genesis] {
+            let previous = node.peer_sync_locator(peer, 0).1;
+            assert!(node.advance_peer_sync_cursor(peer, previous, block_id));
+            assert!(!node.advance_peer_sync_cursor(peer, previous, side_id));
+            for max in [0, 1, 2, 6, 64] {
+                let (continued, token) = node.peer_sync_locator(peer, max);
+                assert_eq!(token, Some(block_id));
+                assert!(continued.len() <= max);
+                let unique: std::collections::HashSet<_> = continued.iter().collect();
+                assert_eq!(unique.len(), continued.len());
+                if max == 0 {
+                    assert!(continued.is_empty());
+                } else {
+                    assert_eq!(continued.last(), Some(&genesis));
+                    if max > 1 && block_id != genesis {
+                        assert_eq!(continued.first(), Some(&block_id));
+                    } else {
+                        assert_eq!(continued, node.block_locator(max));
+                    }
+                }
+            }
+        }
         drop(node);
         clean_test_dir(&path);
     }
@@ -14911,6 +19793,121 @@ mod tests {
     }
 
     #[test]
+    fn v3_records_compress_blocks_and_read_back_mixed_with_v2() {
+        let path = test_dir("v3-compressed-records");
+        clean_test_dir(&path);
+        let accepted_at = DEVNET_GENESIS_TIMESTAMP + 60;
+        let (params, tip) = {
+            let mut node = Node::open(&path).unwrap();
+            let b1 = mined_child(&node, node.params.genesis_hash, accepted_at, 0xd1);
+            node.submit_block(b1.clone(), accepted_at).unwrap();
+            let b2 = mined_child(&node, b1.block_id(), accepted_at + 60, 0xd2);
+            node.submit_block(b2.clone(), accepted_at + 60).unwrap();
+            (node.params, b2.block_id())
+        };
+        let records = read_complete_log_records(&path);
+        assert_eq!(records.len(), 2);
+        for record in &records {
+            assert_eq!(
+                u16::from_le_bytes(record[4..6].try_into().unwrap()),
+                RECORD_VERSION_V3
+            );
+            let (_, _, block_bytes, _) = v2_record_parts(record);
+            let inflated_len = u32::from_le_bytes(record[56..60].try_into().unwrap()) as usize;
+            assert_eq!(inflated_len, block_bytes.len());
+            let parsed = read_log_record(
+                &mut Cursor::new(record.as_slice()),
+                &path,
+                0,
+                params.network_id,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(parsed.version, BlockRecordVersion::V3);
+            assert_eq!(parsed.block_bytes, block_bytes);
+            assert!(matches!(parsed.payload, ParsedRecordPayload::V2 { .. }));
+        }
+
+        // A V2 record followed by a V3 record chained to it is a valid log.
+        let (at1, _, blk1, d1) = v2_record_parts(&records[0]);
+        let v2 =
+            encode_record_v2(at1, &blk1, &d1, EMPTY_RECORD_CHAIN_ROOT, DEVNET_NETWORK_ID).unwrap();
+        let (at2, _, blk2, d2) = v2_record_parts(&records[1]);
+        let v3 = encode_record_v3(
+            at2,
+            &blk2,
+            &d2,
+            complete_record_digest(&v2),
+            DEVNET_NETWORK_ID,
+        )
+        .unwrap();
+        assert!(
+            v3.len() < RECORD_V3_HEADER_BYTES + blk2.len() + d2.len() + RECORD_CHECKSUM_BYTES
+                || blk2.len() < 256
+        );
+        for slot in 0..=1_u8 {
+            let _ = fs::remove_file(path.join(format!("startup-state.{slot}.bin")));
+        }
+        write_complete_log_records(&path, &[v2, v3]);
+        let node = Node::open(&path).unwrap();
+        assert_eq!(node.state.tip(), tip);
+        drop(node);
+
+        // A damaged compressed body never yields a block.
+        let mut records = read_complete_log_records(&path);
+        let last = records.len() - 1;
+        records[last][RECORD_V3_HEADER_BYTES + 5] ^= 1;
+        recompute_fixture_record_checksum(&mut records[last]);
+        write_complete_log_records(&path, &records);
+        for slot in 0..=1_u8 {
+            let _ = fs::remove_file(path.join(format!("startup-state.{slot}.bin")));
+        }
+        assert!(matches!(Node::open(&path), Err(NodeError::CorruptLog(_))));
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn v3_record_bounds_are_enforced_before_inflation() {
+        let path = test_dir("v3-record-bounds");
+        clean_test_dir(&path);
+        let block = vec![0x5a_u8; 4096];
+        let record =
+            encode_record_v3(7, &block, &[], EMPTY_RECORD_CHAIN_ROOT, DEVNET_NETWORK_ID).unwrap();
+        let parsed = read_log_record(
+            &mut Cursor::new(record.as_slice()),
+            &path,
+            0,
+            DEVNET_NETWORK_ID,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.block_bytes, block);
+        assert!(record.len() < block.len());
+
+        // An inflated length beyond the wire limit is refused from the header alone.
+        let mut oversized = record.clone();
+        oversized[56..60].copy_from_slice(&((MAX_BLOCK_BYTES + 1) as u32).to_le_bytes());
+        recompute_fixture_record_checksum(&mut oversized);
+        assert!(matches!(
+            read_log_record(&mut Cursor::new(oversized.as_slice()), &path, 0, DEVNET_NETWORK_ID),
+            Err(NodeError::CorruptLog(message)) if message.contains("inflated block exceeds")
+        ));
+        // A header that lies about the inflated length is refused after inflation.
+        let mut shorter = record.clone();
+        shorter[56..60].copy_from_slice(&((block.len() - 1) as u32).to_le_bytes());
+        recompute_fixture_record_checksum(&mut shorter);
+        assert!(matches!(
+            read_log_record(&mut Cursor::new(shorter.as_slice()), &path, 0, DEVNET_NETWORK_ID),
+            Err(NodeError::CorruptLog(message)) if message.contains("inflates to")
+        ));
+        assert!(matches!(
+            encode_record_v3(7, &[], &[], EMPTY_RECORD_CHAIN_ROOT, DEVNET_NETWORK_ID),
+            Err(NodeError::CorruptLog(_))
+        ));
+        clean_test_dir(&path);
+    }
+
+    #[test]
     fn v2_lengths_are_rejected_before_payload_allocation() {
         let path = test_dir("v2-length-limits");
         clean_test_dir(&path);
@@ -14967,7 +19964,7 @@ mod tests {
         let records = read_complete_log_records(&path);
         assert_eq!(records.len(), 3);
         assert!(records.iter().all(|record| {
-            u16::from_le_bytes(record[4..6].try_into().unwrap()) == RECORD_VERSION_V2
+            u16::from_le_bytes(record[4..6].try_into().unwrap()) == RECORD_VERSION_V3
         }));
 
         let assert_chain_rejected = |candidate: &[Vec<u8>]| {
@@ -15015,8 +20012,8 @@ mod tests {
         let (second_at, _, second_block, second_delta) = v2_record_parts(&records[1]);
         let child_first = encode_record_v2(
             second_at,
-            second_block,
-            second_delta,
+            &second_block,
+            &second_delta,
             EMPTY_RECORD_CHAIN_ROOT,
             DEVNET_NETWORK_ID,
         )
@@ -15024,8 +20021,8 @@ mod tests {
         let (first_at, _, first_block, first_delta) = v2_record_parts(&records[0]);
         let parent_second = encode_record_v2(
             first_at,
-            first_block,
-            first_delta,
+            &first_block,
+            &first_delta,
             complete_record_digest(&child_first),
             DEVNET_NETWORK_ID,
         )
@@ -15101,6 +20098,17 @@ mod tests {
             node.submit_block(block, accepted_at).unwrap();
         }
         let log_path = path.join(BLOCK_LOG_FILE);
+        // Compressed V3 records differ in length between blocks; re-encode both
+        // single-record logs as V2 so the substitute has exactly the same length.
+        for directory in [&path, &alternate] {
+            let records = read_complete_log_records(directory);
+            let (at, previous, block, delta) = v2_record_parts(&records[0]);
+            let v2 = encode_record_v2(at, &block, &delta, previous, DEVNET_NETWORK_ID).unwrap();
+            write_complete_log_records(directory, &[v2]);
+            for slot in 0..=1_u8 {
+                let _ = fs::remove_file(directory.join(format!("startup-state.{slot}.bin")));
+            }
+        }
         let alternate_bytes = fs::read(alternate.join(BLOCK_LOG_FILE)).unwrap();
         let original_bytes = fs::read(&log_path).unwrap();
         assert_eq!(original_bytes.len(), alternate_bytes.len());
@@ -15115,7 +20123,7 @@ mod tests {
             let mut state = ChainState::new(params, verifier.clone()).unwrap();
             let mut index = BlockIndex::new(params.genesis_hash);
             let error = replay_log(
-                &retained, &log_path, &mut state, &mut index, &verifier, params, None,
+                &path, &retained, &log_path, &mut state, &mut index, &verifier, params, None,
             )
             .unwrap_err();
             assert!(matches!(
@@ -15161,7 +20169,7 @@ mod tests {
             let mut state = ChainState::new(params, verifier.clone()).unwrap();
             let mut index = BlockIndex::new(params.genesis_hash);
             replay_log(
-                &retained, &log_path, &mut state, &mut index, &verifier, params, None,
+                &path, &retained, &log_path, &mut state, &mut index, &verifier, params, None,
             )
             .unwrap();
             assert_eq!(state.tip(), expected_tip);
@@ -15191,15 +20199,9 @@ mod tests {
         };
         let records = read_complete_log_records(&path);
         assert_eq!(records.len(), 1);
-        let record = &records[0];
-        let block_len = u32::from_le_bytes(record[16..20].try_into().unwrap()) as usize;
-        let delta_len = u32::from_le_bytes(record[20..24].try_into().unwrap()) as usize;
-        let previous_record_digest: [u8; 32] = record[24..56].try_into().unwrap();
-        let block_start = RECORD_V2_HEADER_BYTES;
-        let delta_start = block_start + block_len;
-        let delta_end = delta_start + delta_len;
-        let block_bytes = &record[block_start..delta_start];
-        let mut forged_delta = record[delta_start..delta_end].to_vec();
+        let (_, previous_record_digest, block_bytes, delta_bytes) = v2_record_parts(&records[0]);
+        let block_bytes = block_bytes.as_slice();
+        let mut forged_delta = delta_bytes;
         assert!(forged_delta.len() > DELTA_FEES_OFFSET + DELTA_LOCAL_INTEGRITY_BYTES);
         forged_delta[DELTA_FEES_OFFSET] ^= 1;
         let payload_len = forged_delta.len() - DELTA_LOCAL_INTEGRITY_BYTES;
@@ -15261,7 +20263,7 @@ mod tests {
         let log_path = path.join(BLOCK_LOG_FILE);
         let log = open_block_log(&log_path).unwrap();
         let error = replay_log(
-            &log, &log_path, &mut state, &mut index, &verifier, params, None,
+            &path, &log, &log_path, &mut state, &mut index, &verifier, params, None,
         )
         .unwrap_err();
         assert!(matches!(
@@ -15541,7 +20543,7 @@ mod tests {
             .unwrap()
             .try_into()
             .unwrap();
-        let key = SigningKey::from_bytes(&secret).unwrap();
+        let key = SigningKey::from_slice(&secret).unwrap();
         assert_eq!(
             <[u8; 32]>::from(key.verifying_key().to_bytes()),
             default_miner_destination()
@@ -15598,7 +20600,7 @@ mod tests {
     #[test]
     fn rpc_parser_accepts_a_bounded_binary_post() {
         let request = b"POST /v1/block HTTP/1.1\r\nContent-Type: application/octet-stream\r\nContent-Length: 3\r\n\r\nabc";
-        let parsed = read_rpc_request(&mut &request[..], DEVNET_PROFILE.network_id).unwrap();
+        let (parsed, _) = read_rpc_request(&mut &request[..], DEVNET_PROFILE.network_id).unwrap();
         assert_eq!(parsed.method, "POST");
         assert_eq!(parsed.target, "/v1/block");
         assert_eq!(parsed.body, b"abc");
@@ -16188,6 +21190,7 @@ mod tests {
         let consolidation = WalletConsolidateRequest {
             fee: "0.00001000".to_owned(),
             max_inputs: 128,
+            max_fee_basis_points: None,
         };
         assert_eq!(
             serde_json::to_value(&consolidation).unwrap(),
@@ -16314,6 +21317,45 @@ mod tests {
     }
 
     #[test]
+    fn key_destination_inputs_accept_hex_in_either_case_and_checksummed_addresses() {
+        use crate::address::{MAINNET_HRP, TEST_NETWORK_HRP, encode};
+
+        let key = insecure_dev_destination(0x41);
+        let checksummed = encode(address_hrp(), &key);
+        let other_network = if address_hrp() == MAINNET_HRP {
+            TEST_NETWORK_HRP
+        } else {
+            MAINNET_HRP
+        };
+        for text in [
+            hex::encode(key),
+            hex::encode_upper(key),
+            checksummed.clone(),
+            checksummed.to_ascii_uppercase(),
+        ] {
+            assert_eq!(parse_miner_destination(&text).unwrap(), key, "{text}");
+            assert_eq!(parse_wallet_recipient(&text).unwrap(), key, "{text}");
+        }
+        let mut typo = checksummed.into_bytes();
+        typo[10] = if typo[10] == b'q' { b'p' } else { b'q' };
+        let typo = String::from_utf8(typo).unwrap();
+        for text in [
+            typo,
+            encode(other_network, &key),
+            hex::encode(key)[..63].to_owned(),
+        ] {
+            assert!(matches!(
+                parse_miner_destination(&text),
+                Err(NodeError::InvalidMinerDestination)
+            ));
+            assert!(matches!(
+                parse_wallet_recipient(&text),
+                Err(NodeError::InvalidWalletRecipient)
+            ));
+        }
+    }
+
+    #[test]
     fn transport_neutral_methods_share_validation_without_mutating_the_node() {
         let path = test_dir("transport-method-validation");
         clean_test_dir(&path);
@@ -16331,6 +21373,7 @@ mod tests {
             node.consolidate_dev_wallet_request(WalletConsolidateRequest {
                 fee: "0.00001000".to_owned(),
                 max_inputs: 1,
+                max_fee_basis_points: None,
             }),
             Err(NodeError::InvalidConsolidationMaxInputs)
         ));
@@ -16504,7 +21547,7 @@ mod tests {
         };
         let shared = Arc::new(Mutex::new(node));
 
-        let response = route_shared_block_request(request, &shared);
+        let response = route_shared_block_request(request, &shared, true);
         assert_eq!(response.status, 200);
         let node = shared.lock().unwrap();
         assert_eq!(node.state.tip(), block.block_id());
@@ -16588,6 +21631,169 @@ mod tests {
         );
         assert!(node.mempool.is_empty());
         assert_eq!(node.mempool_bytes, 0);
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn sponsor_transfers_to_wallet_applies_the_three_funding_conditions() {
+        fn signed(
+            node: &Node,
+            inputs: Vec<OutPoint>,
+            outputs: Vec<(u64, [u8; 32], u64)>,
+            keys: &[&SigningKey],
+        ) -> Transaction {
+            let mut transaction = Transaction {
+                network_id: node.params.network_id,
+                version: TRANSACTION_VERSION,
+                inputs: inputs
+                    .into_iter()
+                    .map(|previous| TxInput {
+                        previous,
+                        witness: InputWitness::Key {
+                            public_key: [0; 32],
+                            signature: Vec::new(),
+                        },
+                    })
+                    .collect(),
+                outputs: outputs
+                    .into_iter()
+                    .map(|(value, key, spendable_height)| TxOutput {
+                        value,
+                        lock: OutputLock::Key(key),
+                        spendable_height,
+                    })
+                    .collect(),
+            };
+            transaction.sign_all(keys).unwrap();
+            transaction
+        }
+        fn mine(node: &mut Node) {
+            let height = node.state.next_height();
+            let destination = node.wallet_destination();
+            node.mine_once(
+                destination,
+                DEVNET_GENESIS_TIMESTAMP + height * 60,
+                DEFAULT_MINING_ATTEMPTS,
+            )
+            .unwrap();
+        }
+
+        let path = test_dir("sponsor-transfers");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let blocks = mine_default_chain_to(&mut node, 101);
+        let wallet = node.wallet_destination();
+        let sponsor_key = SigningKey::from_slice(&[0x5c; 32]).unwrap();
+        let sponsor: [u8; 32] = sponsor_key.verifying_key().to_bytes().into();
+        let other = insecure_dev_destination(0x5d);
+
+        // Height 102: the wallet pays the sponsor, a wallet-signed input.
+        let (to_sponsor, _) = node.prepare_dev_wallet_payment(sponsor, 1_000, 1).unwrap();
+        node.submit_transaction(to_sponsor.clone()).unwrap();
+        mine(&mut node);
+        // Height 103: the sponsor funds the wallet with 600 and keeps 399.
+        let funding = signed(
+            &node,
+            vec![OutPoint {
+                txid: to_sponsor.txid(),
+                index: 0,
+            }],
+            vec![(600, wallet, 103), (399, sponsor, 103)],
+            &[&sponsor_key],
+        );
+        node.submit_transaction(funding.clone()).unwrap();
+        mine(&mut node);
+        // Height 104: sponsor-signed, but nothing locked to the wallet.
+        let elsewhere = signed(
+            &node,
+            vec![OutPoint {
+                txid: funding.txid(),
+                index: 1,
+            }],
+            vec![(199, other, 104), (199, sponsor, 104)],
+            &[&sponsor_key],
+        );
+        node.submit_transaction(elsewhere.clone()).unwrap();
+        mine(&mut node);
+        // Height 105: a sponsor coin and a wallet coinbase, co-signed by the
+        // wallet key, is the wallet moving its own coins.
+        let coinbase = &blocks[4];
+        assert_eq!(coinbase.coinbase.height, 5);
+        let cosigned = signed(
+            &node,
+            vec![
+                OutPoint {
+                    txid: elsewhere.txid(),
+                    index: 1,
+                },
+                OutPoint {
+                    txid: coinbase.coinbase_outpoint_id(),
+                    index: 0,
+                },
+            ],
+            vec![(coinbase.coinbase.outputs[0].value + 198, wallet, 105)],
+            &[&sponsor_key, &node.wallet_signing_key],
+        );
+        node.submit_transaction(cosigned.clone()).unwrap();
+        mine(&mut node);
+        // Height 106: the wallet pays the sponsor again. Height 107: the
+        // sponsor funds 100 spendable at once and 50 locked far ahead; only
+        // the spendable output funds the reserve.
+        let (to_sponsor_again, _) = node.prepare_dev_wallet_payment(sponsor, 1_000, 1).unwrap();
+        node.submit_transaction(to_sponsor_again.clone()).unwrap();
+        mine(&mut node);
+        let locked = signed(
+            &node,
+            vec![OutPoint {
+                txid: to_sponsor_again.txid(),
+                index: 0,
+            }],
+            vec![
+                (100, wallet, 107),
+                (50, wallet, 107 + 1_000),
+                (849, sponsor, 107),
+            ],
+            &[&sponsor_key],
+        );
+        node.submit_transaction(locked.clone()).unwrap();
+        mine(&mut node);
+
+        let transfers = node.sponsor_transfers_to_wallet(sponsor, 1, 200).unwrap();
+        assert_eq!(
+            transfers,
+            vec![
+                SponsorTransfer {
+                    txid: funding.txid(),
+                    height: 103,
+                    amount_atoms: 600,
+                },
+                SponsorTransfer {
+                    txid: locked.txid(),
+                    height: 107,
+                    amount_atoms: 100,
+                },
+            ]
+        );
+        assert_eq!(
+            node.sponsor_transfers_to_wallet(sponsor, 0, 103).unwrap(),
+            transfers[..1].to_vec()
+        );
+        assert!(
+            node.sponsor_transfers_to_wallet(sponsor, 104, 106)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            node.sponsor_transfers_to_wallet(sponsor, 103, 102)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            node.sponsor_transfers_to_wallet(other, 1, 200)
+                .unwrap()
+                .is_empty()
+        );
         drop(node);
         clean_test_dir(&path);
     }
@@ -16756,6 +21962,320 @@ mod tests {
         assert_eq!(mature.immature_utxo_count, 99);
         assert_eq!(mature.history.len(), MAX_WALLET_HISTORY);
         assert_eq!(mature.history[0].height, Some(100));
+
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    /// Marks the active blocks up to `height` verified, as the work check
+    /// would.
+    fn mark_work_verified_through(node: &Node, height: u64) {
+        for (position, block_id) in node.index.active_chain.iter().enumerate().skip(1) {
+            if position as u64 > height {
+                break;
+            }
+            crate::work_gate::test_support::mark_verified(node, position as u64, *block_id);
+        }
+    }
+
+    #[test]
+    fn wallet_coins_above_the_validated_height_are_shown_but_not_spent() {
+        use crate::work_gate::test_support::{ScriptedEngine, install};
+        use cmfd_consensus::ForgeMatrixV4WorkRule;
+
+        let path = test_dir("wallet-verifying");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let mut chain = mine_default_chain_to(&mut node, 100);
+        // Block 1's coin, the only mature one, pays block 101's transaction;
+        // its change is the wallet's own.
+        let recipient = insecure_dev_destination(0x5a);
+        let sent = node.send_from_dev_wallet(recipient, COIN, 1).unwrap();
+        let change = sent.change_atoms.parse::<u64>().unwrap();
+        chain.extend(mine_default_chain_to(&mut node, 103));
+        assert_eq!(chain[100].transactions.len(), 1);
+        let reward = |height: usize| chain[height - 1].coinbase.outputs[0].value;
+        // An entry reads as verifying exactly when its block is above the
+        // validated height, unless the wallet sent it.
+        let check_history = |snapshot: &WalletSnapshot, validated: u64| {
+            assert!(!snapshot.history.is_empty());
+            assert!(snapshot.history.iter().any(|entry| entry.kind == "sent"));
+            for entry in &snapshot.history {
+                let height = entry.height.unwrap();
+                assert_eq!(
+                    entry.status == "verifying",
+                    height > validated && entry.kind != "sent",
+                    "{entry:?}"
+                );
+            }
+        };
+
+        // Without the work rule nothing waits: blocks 2..=4 are mature.
+        let before = node.wallet_snapshot().unwrap();
+        assert_eq!(before.validated_height, None);
+        assert_eq!(before.balances.verifying_atoms, "0");
+        assert_eq!(before.verifying_utxo_count, 0);
+        assert_eq!(before.spendable_utxo_count, 4);
+
+        // The rule arrives with the checkpoint at block 1, so blocks 2..=103
+        // are stored but not yet checked.
+        let rule = ForgeMatrixV4WorkRule::with_pinned_heights(1, chain[0].block_id(), []).unwrap();
+        install(
+            &mut node,
+            Some(rule),
+            Some(ScriptedEngine::new(crate::honest_work::WorkEngineKind::Cpu)),
+            None,
+        );
+        let waiting = node.wallet_snapshot().unwrap();
+        assert_eq!(waiting.validated_height, Some(1));
+        // Mature coins from blocks 2..=4 wait; the change in block 103 does
+        // not, and neither does anything immature.
+        assert_eq!(
+            waiting.balances.verifying_atoms,
+            (reward(2) + reward(3) + reward(4)).to_string()
+        );
+        assert_eq!(waiting.verifying_utxo_count, 3);
+        assert_eq!(waiting.balances.spendable_atoms, change.to_string());
+        assert_eq!(waiting.spendable_utxo_count, 1);
+        assert_eq!(waiting.immature_utxo_count, before.immature_utxo_count);
+        check_history(&waiting, 1);
+
+        // A payment the change covers goes through; one that needs the
+        // waiting coins is refused, retryably, and changes nothing.
+        let error = node.send_from_dev_wallet(recipient, change, 1).unwrap_err();
+        assert!(matches!(
+            error,
+            NodeError::WalletFundsVerifying { verifying, required }
+                if verifying == reward(2) + reward(3) + reward(4) && required == change + 1
+        ));
+        let client = error.client_error();
+        assert_eq!(
+            (client.code, client.status, client.retryable),
+            ("wallet_funds_verifying", 422, true)
+        );
+        assert!(node.mempool.is_empty());
+        // Consolidation leaves the waiting coins alone, so the change alone
+        // is not enough.
+        assert!(matches!(
+            node.consolidate_dev_wallet(1, 10),
+            Err(NodeError::WalletNotEnoughUtxos(1))
+        ));
+        node.send_from_dev_wallet(recipient, change / 2, 1).unwrap();
+
+        // Once blocks 2 and 3 are checked, their coins can be spent.
+        mark_work_verified_through(&node, 3);
+        let mut partly = node.wallet_snapshot().unwrap();
+        assert_eq!(partly.validated_height, Some(3));
+        assert_eq!(partly.balances.verifying_atoms, reward(4).to_string());
+        assert_eq!(partly.spendable_utxo_count, 2);
+        assert_eq!(partly.reserved_utxo_count, 1);
+        // The pending payment is first; the confirmed entries follow.
+        assert_eq!(partly.history[0].status, "pending");
+        partly.history.remove(0);
+        check_history(&partly, 3);
+
+        // Every active block checked: nothing waits.
+        mark_work_verified_through(&node, 103);
+        let all = node.wallet_snapshot().unwrap();
+        assert_eq!(all.validated_height, Some(103));
+        assert_eq!(all.balances.verifying_atoms, "0");
+        assert_eq!(all.spendable_utxo_count, 3);
+        let mut confirmed = all.clone();
+        confirmed.history.remove(0);
+        check_history(&confirmed, 103);
+
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn wallet_coins_no_snapshot_has_placed_are_placed_from_the_unchecked_blocks() {
+        use crate::work_gate::test_support::{ScriptedEngine, install};
+        use cmfd_consensus::ForgeMatrixV4WorkRule;
+
+        let path = test_dir("wallet-verifying-unscanned");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let mut chain = mine_default_chain_to(&mut node, 100);
+        // Block 1's coin pays block 101's transaction; its change is the
+        // wallet's own.
+        let recipient = insecure_dev_destination(0x5b);
+        let sent = node.send_from_dev_wallet(recipient, COIN, 1).unwrap();
+        let change = sent.change_atoms.parse::<u64>().unwrap();
+        chain.extend(mine_default_chain_to(&mut node, 103));
+        let reward = |height: usize| chain[height - 1].coinbase.outputs[0].value;
+        let rule = ForgeMatrixV4WorkRule::with_pinned_heights(1, chain[0].block_id(), []).unwrap();
+        install(
+            &mut node,
+            Some(rule),
+            Some(ScriptedEngine::new(crate::honest_work::WorkEngineKind::Cpu)),
+            None,
+        );
+        let forget_placements = |node: &mut Node| {
+            node.wallet_history_cache = None;
+            *node.unchecked_outputs.lock().unwrap() = Default::default();
+        };
+        forget_placements(&mut node);
+
+        // No snapshot has scanned the history, so the blocks above the
+        // validated height are read: the change can be spent, and the mature
+        // coins of blocks 2 to 4 wait.
+        node.plan_dev_wallet_payment(recipient, change - 1, 1)
+            .unwrap();
+        assert!(matches!(
+            node.plan_dev_wallet_payment(recipient, change, 1),
+            Err(NodeError::WalletFundsVerifying { verifying, .. })
+                if verifying == reward(2) + reward(3) + reward(4)
+        ));
+        let first_read = node.unchecked_outputs.lock().unwrap().read.clone().unwrap();
+        // Once block 2 is checked, no unchecked block holds its coin. The
+        // blocks read for the lower validated height still answer.
+        mark_work_verified_through(&node, 2);
+        node.plan_dev_wallet_payment(recipient, change + reward(2) - 1, 1)
+            .unwrap();
+        let read = node.unchecked_outputs.lock().unwrap().read.clone().unwrap();
+        assert!(Arc::ptr_eq(&read, &first_read));
+        assert!(matches!(
+            node.plan_dev_wallet_payment(recipient, change + reward(2), 1),
+            Err(NodeError::WalletFundsVerifying { verifying, .. })
+                if verifying == reward(3) + reward(4)
+        ));
+
+        // Beyond the read budget a coin that cannot be placed waits, the
+        // change included.
+        node.wallet_history_inline_scan_bytes = 0;
+        forget_placements(&mut node);
+        assert!(matches!(
+            node.plan_dev_wallet_payment(recipient, 1, 1),
+            Err(NodeError::WalletFundsVerifying { .. })
+        ));
+        // A snapshot's history scan places them again.
+        node.wallet_history_inline_scan_bytes = wallet_history::INLINE_SCAN_BYTES;
+        assert_eq!(node.wallet_snapshot().unwrap().spendable_utxo_count, 2);
+        node.wallet_history_inline_scan_bytes = 0;
+        *node.unchecked_outputs.lock().unwrap() = Default::default();
+        node.plan_dev_wallet_payment(recipient, change + reward(2) - 1, 1)
+            .unwrap();
+
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn wallet_coins_wait_above_the_catch_up_available_height_only() {
+        use crate::work_gate::CatchUpSource;
+        use crate::work_gate::test_support::{ScriptedEngine, install, mark_verified};
+        use cmfd_consensus::ForgeMatrixV4WorkRule;
+
+        let path = test_dir("wallet-catch-up-available");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let mut chain = mine_default_chain_to(&mut node, 100);
+        // Block 1's coin pays block 101's transaction; its change is the
+        // wallet's own.
+        let recipient = insecure_dev_destination(0x5c);
+        let sent = node.send_from_dev_wallet(recipient, COIN, 1).unwrap();
+        let change = sent.change_atoms.parse::<u64>().unwrap();
+        chain.extend(mine_default_chain_to(&mut node, 103));
+        let reward = |height: usize| chain[height - 1].coinbase.outputs[0].value;
+        let check_history = |snapshot: &WalletSnapshot, available: u64| {
+            assert!(snapshot.history.iter().any(|entry| entry.kind == "sent"));
+            for entry in &snapshot.history {
+                let height = entry.height.unwrap();
+                assert_eq!(
+                    entry.status == "verifying",
+                    height > available && entry.kind != "sent",
+                    "{entry:?}"
+                );
+            }
+        };
+        let rule =
+            || ForgeMatrixV4WorkRule::with_pinned_heights(1, chain[0].block_id(), []).unwrap();
+        let sources = || {
+            [0_u8, 1]
+                .map(|group| CatchUpSource {
+                    addr: std::net::SocketAddr::from(([127, 0, 0, 1], 21_100 + u16::from(group))),
+                    group,
+                })
+                .to_vec()
+        };
+        let engine = ScriptedEngine::new(crate::honest_work::WorkEngineKind::Cpu);
+        install(&mut node, Some(rule()), Some(engine.clone()), None);
+        let off = node.wallet_snapshot().unwrap();
+        assert_eq!(off.available_height, None);
+        assert!(
+            serde_json::to_value(&off)
+                .unwrap()
+                .get("available_height")
+                .is_none()
+        );
+
+        // Blocks 2 to 103 were stored with neither a grant nor a check: the
+        // mature coins of blocks 2 to 4 wait, the change does not.
+        assert!(node.enable_wallet_catch_up(sources()).unwrap());
+        node.wallet_catch_up().unwrap().set_depth(3);
+        let waiting = node.wallet_snapshot().unwrap();
+        assert_eq!(
+            (waiting.validated_height, waiting.available_height),
+            (Some(1), Some(1))
+        );
+        assert_eq!(
+            serde_json::to_value(&waiting).unwrap()["available_height"],
+            serde_json::json!(1)
+        );
+        assert_eq!(
+            waiting.balances.verifying_atoms,
+            (reward(2) + reward(3) + reward(4)).to_string()
+        );
+        assert_eq!(waiting.balances.spendable_atoms, change.to_string());
+        check_history(&waiting, 1);
+        assert!(matches!(
+            node.consolidate_dev_wallet(1, 10),
+            Err(NodeError::WalletNotEnoughUtxos(1))
+        ));
+
+        // Grant records for 2 to 99 and 103, and 100 to 102 checked here: a
+        // qualifying run below the tip covers everything under it.
+        let catch_up = node.wallet_catch_up().unwrap();
+        for height in (2..=99).chain([103]) {
+            catch_up
+                .grant(
+                    height as u64,
+                    chain[height - 1].block_id(),
+                    std::time::Instant::now(),
+                )
+                .unwrap();
+        }
+        drop(catch_up);
+        for height in 100..=102 {
+            mark_verified(&node, height, chain[height as usize - 1].block_id());
+        }
+        // Read again from the start, as the next start of the wallet would.
+        install(&mut node, Some(rule()), Some(engine.clone()), None);
+        assert!(node.enable_wallet_catch_up(sources()).unwrap());
+        node.wallet_catch_up().unwrap().set_depth(3);
+        assert_eq!(node.wallet_available_height(), Some(102));
+        assert_eq!(node.work_validated_height(), Some(1));
+        let covered = node.wallet_snapshot().unwrap();
+        assert_eq!(
+            (covered.validated_height, covered.available_height),
+            (Some(1), Some(102))
+        );
+        assert_eq!(covered.balances.verifying_atoms, "0");
+        assert_eq!(covered.spendable_utxo_count, 4);
+        check_history(&covered, 102);
+        {
+            let destination = node.wallet_destination();
+            let coin = |height: usize| OutPoint {
+                txid: chain[height - 1].coinbase_outpoint_id(),
+                index: 0,
+            };
+            let verifying = node.wallet_coin_check();
+            assert!(!verifying(&coin(4), destination));
+            assert!(verifying(&coin(103), destination), "above the run");
+        }
+        // Consolidation uses the same split.
+        node.consolidate_dev_wallet(1, 10).unwrap();
 
         drop(node);
         clean_test_dir(&path);
@@ -17156,7 +22676,7 @@ mod tests {
 
         // Confirm a third-party output so ordinary relay can be distinguished
         // from transactions spending this node's custody wallet.
-        let third_party_key = SigningKey::from_bytes(&[0x7c; 32]).unwrap();
+        let third_party_key = SigningKey::from_slice(&[0x7c; 32]).unwrap();
         let third_party_destination = third_party_key.verifying_key().to_bytes().into();
         let (third_party_funding, _) = node
             .prepare_dev_wallet_payment(third_party_destination, 10, 1)
@@ -17438,6 +22958,293 @@ mod tests {
         clean_test_dir(&path);
     }
 
+    /// Cached history must equal the pre-cache full scan, and a snapshot must
+    /// read only the blocks appended since the previous one.
+    fn check_cached_wallet_history(node: &mut Node) -> (Vec<WalletHistoryEntry>, u64) {
+        let destination = node.wallet_destination();
+        let accepted_height = node.state.next_height().saturating_sub(1);
+        let cached = node
+            .confirmed_wallet_history(destination, accepted_height, None, MAX_WALLET_HISTORY)
+            .unwrap();
+        let reference = node
+            .reference_confirmed_wallet_history(destination, accepted_height, MAX_WALLET_HISTORY)
+            .unwrap();
+        assert_eq!(cached, reference);
+        assert!(node.wallet_history_scan.is_none());
+        let cache = node.wallet_history_cache.as_ref().unwrap();
+        let origins = reference_wallet_output_origins(node);
+        assert_eq!(cache.wallet_output_origins(), &origins);
+        let unspent = node
+            .state
+            .utxos()
+            .iter()
+            .filter(|(_, output)| output.lock == OutputLock::Key(destination))
+            .map(|(outpoint, _)| *outpoint)
+            .collect::<HashSet<_>>();
+        assert_eq!(origins.keys().copied().collect::<HashSet<_>>(), unspent);
+        let reads = cache.blocks_read();
+        (cached, reads)
+    }
+
+    /// Every unspent wallet output, with the height of its block and whether
+    /// the wallet's own coins paid for it, read from the whole active chain.
+    fn reference_wallet_output_origins(
+        node: &Node,
+    ) -> HashMap<OutPoint, wallet_history::WalletOutputOrigin> {
+        let destination = node.wallet_destination();
+        let mut origins = HashMap::new();
+        for position in 1..node.index.active_chain.len() {
+            let block_id = node.index.active_chain[position];
+            let block = read_indexed_block(
+                &node.log,
+                &node.data_dir.join(BLOCK_LOG_FILE),
+                &node.index.blocks[&block_id],
+                block_id,
+                node.params.network_id,
+                false,
+            )
+            .unwrap();
+            let height = block.challenge.height;
+            let credit = |origins: &mut HashMap<_, _>, txid, outputs: &[TxOutput], own_change| {
+                for (index, output) in outputs.iter().enumerate() {
+                    if output.lock == OutputLock::Key(destination) {
+                        let index = index as u32;
+                        let origin = wallet_history::WalletOutputOrigin { height, own_change };
+                        origins.insert(OutPoint { txid, index }, origin);
+                    }
+                }
+            };
+            credit(
+                &mut origins,
+                block.coinbase_outpoint_id(),
+                &block.coinbase.outputs,
+                false,
+            );
+            for transaction in &block.transactions {
+                let mut own_change = false;
+                for input in &transaction.inputs {
+                    own_change |= origins.remove(&input.previous).is_some();
+                }
+                credit(
+                    &mut origins,
+                    transaction.txid(),
+                    &transaction.outputs,
+                    own_change,
+                );
+            }
+        }
+        origins
+    }
+
+    /// Like `check_cached_wallet_history`, but first lets a background scan of
+    /// a long chain finish; the snapshot must stay empty until it does.
+    fn wait_for_cached_wallet_history(node: &mut Node) -> (Vec<WalletHistoryEntry>, u64) {
+        let destination = node.wallet_destination();
+        let accepted_height = node.state.next_height().saturating_sub(1);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let cached = node
+                .confirmed_wallet_history(destination, accepted_height, None, MAX_WALLET_HISTORY)
+                .unwrap();
+            if node.wallet_history_scan.is_none() {
+                break;
+            }
+            assert!(cached.is_empty());
+            assert!(
+                Instant::now() < deadline,
+                "background wallet history scan did not finish"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        check_cached_wallet_history(node)
+    }
+
+    #[test]
+    fn wallet_history_cache_matches_the_full_scan_and_reads_only_new_blocks() {
+        let path = test_dir("wallet-history-cache");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let destination = node.wallet_destination();
+        let mine_at = |node: &mut Node| {
+            let height = node.state.next_height();
+            node.mine_once(
+                destination,
+                DEVNET_GENESIS_TIMESTAMP + height * 60,
+                DEFAULT_MINING_ATTEMPTS,
+            )
+            .unwrap()
+        };
+
+        let blocks = mine_default_chain_to(&mut node, 3);
+        let (history, reads) = check_cached_wallet_history(&mut node);
+        assert_eq!(history.len(), 3);
+        assert!(history.iter().all(|item| item.kind == "mined"));
+        assert_eq!(reads, 3);
+
+        // An external payment to the wallet, confirmed in the next block.
+        let received = spend_coinbase_to(&node, &blocks[0], 1, 0x11, destination, 10);
+        let received_txid = hex::encode(received.txid());
+        node.submit_transaction(received).unwrap();
+        mine_at(&mut node);
+        let (history, reads) = check_cached_wallet_history(&mut node);
+        assert_eq!(reads, 4);
+        let item = history
+            .iter()
+            .find(|item| item.txid == received_txid)
+            .unwrap();
+        assert_eq!(item.kind, "received");
+        assert_eq!(item.height, Some(4));
+
+        // Catch up in batches; every snapshot reads exactly the new blocks.
+        let mut previous_reads = reads;
+        for target in (14..=100).step_by(10) {
+            let before = node.state.next_height();
+            mine_default_chain_to(&mut node, target);
+            let (_, reads) = check_cached_wallet_history(&mut node);
+            assert_eq!(reads - previous_reads, node.state.next_height() - before);
+            previous_reads = reads;
+        }
+
+        // The wallet spends its first, now mature, coinbase output.
+        mine_default_chain_to(&mut node, 102);
+        let (_, reads) = check_cached_wallet_history(&mut node);
+        previous_reads = reads;
+        let first_value = blocks[0].coinbase.outputs[0].value;
+        let mut sent = Transaction {
+            network_id: node.params.network_id,
+            version: TRANSACTION_VERSION,
+            inputs: vec![TxInput {
+                previous: OutPoint {
+                    txid: blocks[0].coinbase_outpoint_id(),
+                    index: 0,
+                },
+                witness: InputWitness::Key {
+                    public_key: [0; 32],
+                    signature: Vec::new(),
+                },
+            }],
+            outputs: vec![TxOutput {
+                value: first_value - 500,
+                lock: OutputLock::Key(insecure_dev_destination(0x22)),
+                spendable_height: node.state.next_height(),
+            }],
+        };
+        sent.sign_all(&[&node.wallet_signing_key]).unwrap();
+        let sent_txid = hex::encode(sent.txid());
+        node.submit_transaction(sent.clone()).unwrap();
+        let spending_block = mine_at(&mut node);
+        let (history, reads) = check_cached_wallet_history(&mut node);
+        assert_eq!(reads - previous_reads, 1);
+        let item = history.iter().find(|item| item.txid == sent_txid).unwrap();
+        assert_eq!(item.kind, "sent");
+        assert_eq!(item.fee_burned_atoms, "500");
+        assert_eq!(
+            item.counterparty,
+            Some(hex::encode(insecure_dev_destination(0x22)))
+        );
+        previous_reads = reads;
+
+        // A tip reorg replaces the spending block: the cache undoes it instead
+        // of rescanning, and the spent output is spendable again afterwards.
+        let spending_height = spending_block.challenge.height;
+        let parent = spending_block.challenge.previous_block;
+        let sibling = mined_child(
+            &node,
+            parent,
+            DEVNET_GENESIS_TIMESTAMP + spending_height * 60 + 1,
+            0x51,
+        );
+        node.submit_block(
+            sibling.clone(),
+            DEVNET_GENESIS_TIMESTAMP + spending_height * 60 + 1,
+        )
+        .unwrap();
+        assert_eq!(node.state.tip(), spending_block.block_id());
+        let sibling_child = mined_child(
+            &node,
+            sibling.block_id(),
+            DEVNET_GENESIS_TIMESTAMP + (spending_height + 1) * 60 + 1,
+            0x52,
+        );
+        node.submit_block(
+            sibling_child.clone(),
+            DEVNET_GENESIS_TIMESTAMP + (spending_height + 1) * 60 + 1,
+        )
+        .unwrap();
+        assert_eq!(node.state.tip(), sibling_child.block_id());
+        let (history, reads) = check_cached_wallet_history(&mut node);
+        assert_eq!(reads - previous_reads, 2);
+        assert!(history.iter().all(|item| item.txid != sent_txid));
+        previous_reads = reads;
+
+        let _ = node.submit_transaction(sent);
+        mine_at(&mut node);
+        let (history, reads) = check_cached_wallet_history(&mut node);
+        assert_eq!(reads - previous_reads, 1);
+        let item = history.iter().find(|item| item.txid == sent_txid).unwrap();
+        assert_eq!(item.height, Some(spending_height + 2));
+
+        // A reorg below the undo window rebuilds the cache from genesis; a long
+        // rebuild runs off the node lock.
+        node.wallet_history_cache
+            .as_mut()
+            .unwrap()
+            .set_undo_depth(2);
+        node.wallet_history_inline_scan_bytes = 0;
+        let fork_height = node.state.next_height() - 4;
+        let mut parent = node.index.active_chain[fork_height as usize];
+        for offset in 0..5_u64 {
+            let timestamp = DEVNET_GENESIS_TIMESTAMP + (fork_height + 1 + offset) * 60 + 2;
+            let block = mined_child(&node, parent, timestamp, 0x61 + offset as u8);
+            node.submit_block(block.clone(), timestamp).unwrap();
+            parent = block.block_id();
+        }
+        assert_eq!(node.state.tip(), parent);
+        let accepted_height = node.state.next_height() - 1;
+        let rebuilt = node
+            .confirmed_wallet_history(destination, accepted_height, None, MAX_WALLET_HISTORY)
+            .unwrap();
+        assert!(rebuilt.is_empty());
+        assert!(node.wallet_history_scan.is_some());
+        let (_, reads) = wait_for_cached_wallet_history(&mut node);
+        assert_eq!(reads, node.index.active_chain.len() as u64 - 1);
+
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn wallet_history_scans_a_long_chain_off_the_node_lock() {
+        let path = test_dir("wallet-history-background");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let destination = node.wallet_destination();
+        let height = 70;
+        mine_default_chain_to(&mut node, height);
+        drop(node);
+
+        let mut node = Node::open(&path).unwrap();
+        node.wallet_history_inline_scan_bytes = 0;
+        let accepted_height = node.state.next_height() - 1;
+        let first = node
+            .confirmed_wallet_history(destination, accepted_height, None, MAX_WALLET_HISTORY)
+            .unwrap();
+        assert!(first.is_empty());
+        assert!(node.wallet_history_scan.is_some());
+        let (history, reads) = wait_for_cached_wallet_history(&mut node);
+        assert_eq!(history.len(), MAX_WALLET_HISTORY.min(height as usize));
+        assert_eq!(reads, height);
+
+        // Later blocks extend the adopted cache inline.
+        node.wallet_history_inline_scan_bytes = wallet_history::INLINE_SCAN_BYTES;
+        mine_default_chain_to(&mut node, height + 2);
+        let (_, reads) = check_cached_wallet_history(&mut node);
+        assert_eq!(reads, height + 2);
+
+        drop(node);
+        clean_test_dir(&path);
+    }
+
     #[test]
     fn wallet_consolidation_uses_at_most_128_smallest_unreserved_mature_outputs() {
         let path = test_dir("wallet-consolidate");
@@ -17495,6 +23302,14 @@ mod tests {
         assert!(matches!(
             node.consolidate_dev_wallet(0, MAX_TRANSACTION_INPUTS),
             Err(NodeError::MempoolFeeTooLow { .. })
+        ));
+        assert!(matches!(
+            node.consolidate_dev_wallet_with_fee_cap(
+                split_total / 50,
+                MAX_TRANSACTION_INPUTS,
+                Some(100),
+            ),
+            Err(NodeError::WalletConsolidationFeeCap { .. })
         ));
         assert!(node.mempool.is_empty());
 

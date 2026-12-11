@@ -9,6 +9,14 @@ use crate::release_gate::{
 /// consensus reset.
 pub const PRODUCTION_RC_SEED_IPV4: Ipv4Addr = Ipv4Addr::new(173, 249, 35, 251);
 pub const PRODUCTION_RC_SEED_PORT: u16 = 19_444;
+/// Additional mainnet cold-start relays, dialled alongside the bootstrap seed
+/// so a fresh node spreads its initial sync instead of loading the seed alone.
+/// Operational infrastructure like the seed above: not part of any identity.
+pub const MAINNET_BOOTSTRAP_RELAYS_IPV4: [Ipv4Addr; 3] = [
+    Ipv4Addr::new(209, 145, 48, 36),
+    Ipv4Addr::new(13, 140, 66, 6),
+    Ipv4Addr::new(107, 214, 187, 2),
+];
 
 /// Compile-time identity and default endpoints for one Common Foundry network.
 ///
@@ -40,6 +48,7 @@ pub enum NetworkProfileKind {
     Devnet,
     ProductionV3Testnet,
     ProductionV4Testnet,
+    DirectProofTestnet,
     Rcnet,
     Mainnet,
 }
@@ -60,6 +69,7 @@ pub enum ProofProfile {
     DevnetV2Reference,
     ProductionV3,
     ProductionV4,
+    ProductionV4Direct,
 }
 
 impl NetworkProfile {
@@ -68,6 +78,7 @@ impl NetworkProfile {
             NetworkProfileKind::Devnet => "Devnet-0",
             NetworkProfileKind::ProductionV3Testnet => "ProductionV3 Testnet-1",
             NetworkProfileKind::ProductionV4Testnet => "ProductionV4 Testnet-1",
+            NetworkProfileKind::DirectProofTestnet => "Compact Proof Testnet-1",
             NetworkProfileKind::Rcnet => "RCNet-1",
             NetworkProfileKind::Mainnet => "Mainnet",
         }
@@ -82,6 +93,7 @@ impl NetworkProfile {
             NetworkProfileKind::ProductionV4Testnet => {
                 "Private ProductionV4 latency test network · Not RCNet or mainnet"
             }
+            NetworkProfileKind::DirectProofTestnet => "Compact proof testnet · Test coins only",
             NetworkProfileKind::Rcnet => "Release-candidate rehearsal network · Not mainnet",
             NetworkProfileKind::Mainnet => "Common Foundry mainnet",
         }
@@ -92,6 +104,9 @@ impl NetworkProfile {
             NetworkProfileKind::Devnet => "Community testing",
             NetworkProfileKind::ProductionV3Testnet => "ProductionV3 end-to-end testing",
             NetworkProfileKind::ProductionV4Testnet => "ProductionV4 latency and admission testing",
+            NetworkProfileKind::DirectProofTestnet => {
+                "Compact proof mining, pool, and sync testing"
+            }
             NetworkProfileKind::Rcnet => "Launch rehearsal",
             NetworkProfileKind::Mainnet => "Mainnet",
         }
@@ -109,6 +124,9 @@ impl NetworkProfile {
             }
             NetworkProfileKind::ProductionV4Testnet => {
                 "Common Foundry Wallet — ProductionV4 Testnet-1"
+            }
+            NetworkProfileKind::DirectProofTestnet => {
+                "Common Foundry Wallet — Compact Proof Testnet-1"
             }
             NetworkProfileKind::Rcnet => "Common Foundry Wallet — RCNet-1",
             NetworkProfileKind::Mainnet => "Common Foundry Wallet — Mainnet",
@@ -135,6 +153,12 @@ impl NetworkProfile {
             (NetworkProfileKind::ProductionV4Testnet, false) => {
                 "ProductionV4 Testnet-1 wallet: back up wallet.key before testing recovery. This is not RCNet or mainnet."
             }
+            (NetworkProfileKind::DirectProofTestnet, true) => {
+                "Compact Proof Testnet-1 uses a known development key. Create a fresh testnet wallet."
+            }
+            (NetworkProfileKind::DirectProofTestnet, false) => {
+                "Compact Proof Testnet-1 wallet: enjoy testing with dedicated test coins."
+            }
             (NetworkProfileKind::Rcnet, true) => {
                 "RCNet-1 wallet uses a known development key. Create a fresh RCNet wallet before testing."
             }
@@ -155,6 +179,7 @@ impl NetworkProfile {
             NetworkProfileKind::Devnet => "commonfoundry-miner-devnet0",
             NetworkProfileKind::ProductionV3Testnet => "commonfoundry-miner-production-v3-testnet1",
             NetworkProfileKind::ProductionV4Testnet => "commonfoundry-miner-production-v4-testnet1",
+            NetworkProfileKind::DirectProofTestnet => "commonfoundry-miner-compact-proof-testnet1",
             NetworkProfileKind::Rcnet => "commonfoundry-miner-rcnet1",
             NetworkProfileKind::Mainnet => "commonfoundry-miner-mainnet",
         }
@@ -175,6 +200,7 @@ impl NetworkProfile {
             ProofProfile::DevnetV2Reference => "ForgeMatrix-v2 tiny full-recompute reference",
             ProofProfile::ProductionV3 => "ForgeMatrix-v3 production Dory",
             ProofProfile::ProductionV4 => "ForgeMatrix-v4 transparent BaseFold",
+            ProofProfile::ProductionV4Direct => "ForgeMatrix-v4 six-commitment direct proof",
         }
     }
 
@@ -193,14 +219,33 @@ impl NetworkProfile {
     pub const fn bootstrap_peer(self) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(self.bootstrap_ipv4), self.p2p_port)
     }
+
+    /// Every compiled cold-start endpoint: the bootstrap seed first, then the
+    /// mainnet relays on the same P2P port. Other networks have only the seed.
+    pub fn bootstrap_peers(self) -> Vec<SocketAddr> {
+        let mut peers = vec![self.bootstrap_peer()];
+        if matches!(self.kind, NetworkProfileKind::Mainnet) {
+            peers.extend(
+                MAINNET_BOOTSTRAP_RELAYS_IPV4
+                    .iter()
+                    .map(|relay| SocketAddr::new(IpAddr::V4(*relay), self.p2p_port)),
+            );
+        }
+        peers
+    }
 }
 
 impl ProofProfile {
+    pub const fn is_forgematrix_v4(self) -> bool {
+        matches!(self, Self::ProductionV4 | Self::ProductionV4Direct)
+    }
+
     pub const fn profile_name(self) -> &'static str {
         match self {
             Self::DevnetV2Reference => "DevnetV2",
             Self::ProductionV3 => "ProductionV3",
             Self::ProductionV4 => "ProductionV4",
+            Self::ProductionV4Direct => "ProductionV4Direct",
         }
     }
 
@@ -338,6 +383,38 @@ pub const PRODUCTION_V4_TESTNET_PROFILE: NetworkProfile = NetworkProfile {
     wallet_data_dir_identity: "production-v4-testnet-1",
 };
 
+/// Public compact-proof canary with a distinct identity from the local pilot.
+#[cfg(feature = "direct-proof-testnet")]
+pub const DIRECT_PROOF_TESTNET_PROFILE: NetworkProfile = NetworkProfile {
+    kind: NetworkProfileKind::DirectProofTestnet,
+    proof: ProofProfile::ProductionV4Direct,
+    name: "CommonFoundry Compact Proof Testnet-1",
+    network_id: [
+        0x8a, 0x34, 0xc0, 0xd9, 0xea, 0xa9, 0x2c, 0x5e, 0xae, 0xc4, 0xaf, 0x7f, 0xe1, 0x46, 0xaf,
+        0xdf, 0xa2, 0xab, 0x68, 0x59, 0x91, 0x8b, 0x7d, 0xeb, 0x0c, 0x97, 0xe0, 0xa1, 0xf6, 0x00,
+        0xd6, 0xd1,
+    ],
+    virtual_genesis_hash: [
+        0xb8, 0xf9, 0x8a, 0xb6, 0xa9, 0xc0, 0x03, 0xda, 0x36, 0x95, 0xce, 0x30, 0x0f, 0x49, 0xcb,
+        0x3b, 0x59, 0xa2, 0x24, 0x5e, 0x72, 0x3d, 0xdc, 0x78, 0xc5, 0xaf, 0x95, 0xcc, 0x8a, 0xf7,
+        0x82, 0x54,
+    ],
+    virtual_genesis_timestamp: 1_793_923_200,
+    initial_target: Some({
+        let mut target = [0xff; 32];
+        target[0] = 1;
+        target
+    }),
+    pow_limit: [0xff; 32],
+    rewards: PRODUCTION_V4_TESTNET_PROFILE.rewards,
+    rpc_port: 23_443,
+    p2p_port: 23_444,
+    pool_port: 23_445,
+    bootstrap_ipv4: Ipv4Addr::new(209, 145, 48, 36),
+    default_data_dir_identity: "commonfoundry-compact-public-testnet1",
+    wallet_data_dir_identity: "compact-public-testnet-1",
+};
+
 /// Isolated rehearsal identity for the first launch-candidate network.
 ///
 /// RCNet-1 is not mainnet. Its immutable identity was derived from the
@@ -431,6 +508,10 @@ pub const COMPILED_NETWORK_PROFILE: NetworkProfile = match (
     (CompiledNetworkProfile::ProductionV4Testnet, ConsensusProofSelection::ProductionV4) => {
         PRODUCTION_V4_TESTNET_PROFILE
     }
+    #[cfg(feature = "direct-proof-testnet")]
+    (CompiledNetworkProfile::DirectProofTestnet, ConsensusProofSelection::ProductionV4Direct) => {
+        DIRECT_PROOF_TESTNET_PROFILE
+    }
     (CompiledNetworkProfile::Rcnet, ConsensusProofSelection::ProductionV4) => RCNET1_PROFILE,
     (CompiledNetworkProfile::Mainnet, ConsensusProofSelection::ProductionV4) => {
         match mainnet_profile_template(crate::release_gate::MAINNET_RELEASE_CONFIGURATION) {
@@ -444,6 +525,39 @@ pub const COMPILED_NETWORK_PROFILE: NetworkProfile = match (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mainnet_dials_the_seed_and_the_relays_other_networks_only_the_seed() {
+        assert_eq!(
+            RCNET1_PROFILE.bootstrap_peers(),
+            vec![crate::seed_peers::PRODUCTION_RC_SEED]
+        );
+        assert_eq!(
+            DEVNET_PROFILE.bootstrap_peers(),
+            vec![DEVNET_PROFILE.bootstrap_peer()]
+        );
+        let mainnet = NetworkProfile {
+            kind: NetworkProfileKind::Mainnet,
+            p2p_port: 29_444,
+            ..RCNET1_PROFILE
+        };
+        assert_eq!(
+            mainnet
+                .bootstrap_peers()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec![
+                "173.249.35.251:29444",
+                "209.145.48.36:29444",
+                "13.140.66.6:29444",
+                "107.214.187.2:29444"
+            ]
+        );
+        assert_eq!(mainnet.bootstrap_peers()[0], mainnet.bootstrap_peer());
+        // Relay endpoints are operational only; the identity fields are untouched.
+        assert_eq!(mainnet.network_id, RCNET1_PROFILE.network_id);
+    }
 
     #[test]
     fn rcnet_is_identity_and_storage_isolated_from_devnet() {
@@ -470,8 +584,8 @@ mod tests {
         );
         assert_ne!(RCNET1_PROFILE.pow_limit, DEVNET_PROFILE.pow_limit);
         assert_ne!(RCNET1_PROFILE.rewards, DEVNET_PROFILE.rewards);
-        assert!(k256::schnorr::VerifyingKey::from_bytes(&RCNET1_PROFILE.rewards.steward).is_ok());
-        assert!(k256::schnorr::VerifyingKey::from_bytes(&RCNET1_PROFILE.rewards.community).is_ok());
+        assert!(k256::schnorr::VerifyingKey::from_slice(&RCNET1_PROFILE.rewards.steward).is_ok());
+        assert!(k256::schnorr::VerifyingKey::from_slice(&RCNET1_PROFILE.rewards.community).is_ok());
         assert_eq!(DEVNET_PROFILE.proof, ProofProfile::DevnetV2Reference);
         assert_eq!(DEVNET_PROFILE.short_name(), "Devnet-0");
         assert_eq!(DEVNET_PROFILE.proof.profile_name(), "DevnetV2");
@@ -544,8 +658,8 @@ mod tests {
             RCNET1_PROFILE.miner_p2p_address()
         );
         assert_eq!(testnet.pow_limit, [0xff; 32]);
-        assert!(k256::schnorr::VerifyingKey::from_bytes(&testnet.rewards.steward).is_ok());
-        assert!(k256::schnorr::VerifyingKey::from_bytes(&testnet.rewards.community).is_ok());
+        assert!(k256::schnorr::VerifyingKey::from_slice(&testnet.rewards.steward).is_ok());
+        assert!(k256::schnorr::VerifyingKey::from_slice(&testnet.rewards.community).is_ok());
     }
 
     #[test]
@@ -553,6 +667,7 @@ mod tests {
         #[cfg(not(any(
             feature = "production-v3-testnet",
             feature = "production-v4-testnet",
+            feature = "direct-proof-testnet",
             feature = "production-rc",
             feature = "production-mainnet"
         )))]
@@ -575,6 +690,18 @@ mod tests {
             assert_eq!(
                 COMPILED_NETWORK_PROFILE.network_id,
                 cmfd_consensus::PRODUCTION_V4_TESTNET_NETWORK_ID
+            );
+        }
+        #[cfg(feature = "direct-proof-testnet")]
+        {
+            assert_eq!(COMPILED_NETWORK_PROFILE, DIRECT_PROOF_TESTNET_PROFILE);
+            assert_eq!(
+                COMPILED_NETWORK_PROFILE.proof,
+                ProofProfile::ProductionV4Direct
+            );
+            assert_eq!(
+                COMPILED_NETWORK_PROFILE.network_id,
+                cmfd_consensus::FORGEMATRIX_V4_DIRECT_TESTNET_NETWORK_ID
             );
         }
         #[cfg(feature = "production-rc")]
@@ -617,7 +744,64 @@ mod tests {
         );
         assert_eq!(testnet.bootstrap_peer().to_string(), "107.214.187.2:22444");
         assert_eq!(testnet.miner_p2p_address().to_string(), "127.0.0.1:23444");
-        assert!(k256::schnorr::VerifyingKey::from_bytes(&testnet.rewards.steward).is_ok());
-        assert!(k256::schnorr::VerifyingKey::from_bytes(&testnet.rewards.community).is_ok());
+        assert!(k256::schnorr::VerifyingKey::from_slice(&testnet.rewards.steward).is_ok());
+        assert!(k256::schnorr::VerifyingKey::from_slice(&testnet.rewards.community).is_ok());
+    }
+
+    #[cfg(feature = "direct-proof-testnet")]
+    #[test]
+    fn direct_proof_testnet_is_isolated_from_existing_networks() {
+        let direct = DIRECT_PROOF_TESTNET_PROFILE;
+        for other in [
+            DEVNET_PROFILE,
+            PRODUCTION_V3_TESTNET_PROFILE,
+            PRODUCTION_V4_TESTNET_PROFILE,
+            RCNET1_PROFILE,
+        ] {
+            assert_ne!(direct.network_id, other.network_id);
+            assert_ne!(direct.virtual_genesis_hash, other.virtual_genesis_hash);
+            assert_ne!(direct.rpc_port, other.rpc_port);
+            assert_ne!(direct.p2p_port, other.p2p_port);
+            assert_ne!(direct.pool_port, other.pool_port);
+            assert_ne!(
+                direct.default_data_dir_identity,
+                other.default_data_dir_identity
+            );
+            assert_ne!(
+                direct.wallet_data_dir_identity,
+                other.wallet_data_dir_identity
+            );
+        }
+        assert_eq!(direct.proof, ProofProfile::ProductionV4Direct);
+        assert_eq!(direct.bootstrap_peer().to_string(), "209.145.48.36:23444");
+        assert_eq!(direct.initial_target.unwrap()[0], 1);
+        #[cfg(feature = "direct-proof-testnet-audit")]
+        {
+            let work =
+                cmfd_consensus::work_rule::forgematrix_v4_work_rule(direct.network_id).unwrap();
+            assert_eq!(work.checkpoint_block_id(), direct.virtual_genesis_hash);
+            assert_eq!(work.activation_height(), 1);
+            assert!(work.requires_recomputation(1));
+            assert_eq!(
+                crate::work_gate::WorkGate::compiled_checkpoint(
+                    direct.proof.is_forgematrix_v4(),
+                    direct.network_id
+                ),
+                Some((0, direct.virtual_genesis_hash))
+            );
+        }
+        #[cfg(not(feature = "direct-proof-testnet-audit"))]
+        {
+            assert!(
+                cmfd_consensus::work_rule::forgematrix_v4_work_rule(direct.network_id).is_none()
+            );
+            assert_eq!(
+                crate::work_gate::WorkGate::compiled_checkpoint(
+                    direct.proof.is_forgematrix_v4(),
+                    direct.network_id
+                ),
+                None
+            );
+        }
     }
 }

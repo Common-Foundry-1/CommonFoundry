@@ -16,11 +16,11 @@ Run `prepare-dependencies.sh` once in a clean Ubuntu-22.04 WSL environment, then
 Both scripts fail closed if their pinned checkout identities do not match. The build emits the
 three Rust tools plus `cmfd-v4-replay` and `cmfd-v4-fixed-row-cache` under `target/release`.
 
-For a prospective **single worker set with native SM89 and SM120 code images**, run
+For a prospective **single worker set with native SM86, SM89 and SM120 code images**, run
 `build.sh --dual-arch` from the same pinned dependency checkouts. This opt-in mode passes
-`CUDA_ARCHS=89;120` to the Rust/SP1 build, gives the fixed-row-cache tool explicit
-`compute_89 -> sm_89` and `compute_120 -> sm_120` `nvcc -gencode` targets, and writes to
-`target/dual-sm89-sm120/release`. Its separate Cargo target directory prevents a cached
+`CUDA_ARCHS=86;89;120` to the Rust/SP1 build, gives the fixed-row-cache tool explicit
+`compute_86 -> sm_86`, `compute_89 -> sm_89` and `compute_120 -> sm_120` `nvcc -gencode`
+targets, and writes to `target/dual-sm86-sm89-sm120/release`. Its separate Cargo target directory prevents a cached
 SM120-only dependency from being packaged as a dual-architecture worker. The ordinary
 `build.sh` command keeps its full proof tools SM120-only. Both modes print
 SHA-256 digests of their actual worker bytes after successful compilation; this output is
@@ -86,6 +86,32 @@ candidate worker, compare full-model search/replay outputs to the qualified
 reference, and verify a complete resulting proof separately. These checks are
 not substitutes for physical older-card or accepted-share qualification.
 Broader replay support does not widen the full proof worker's supported targets.
+
+Batched search (`RUNBATCH`) uses a fused kernel on SM80 and newer: one int8
+Tensor Core GEMM per layer with the layer reduce done in registers, so the
+int32 accumulators never reach memory. Per-nonce `RUN search` and `RUN full`
+keep the classic path, so proving is unchanged. Before a `--server` worker
+reports ready, it replays three fixed lanes through both paths on its GPU and
+requires identical final activations (`fused_self_check=EXACT`); any
+difference or failure disables the fused kernel for that process.
+`CMFD_FUSED=-1` forces the classic path and `CMFD_FUSED=<n>` picks a fused tile
+configuration; `CMFD_GEMM=<1..7>` overrides the classic GEMM tile for tuning.
+The default configuration follows the card's L2 cache size (13, or 0 for 8 MB
+or less; `CMFD_MODE=eco` picks 13 there too), and `CMFD_SUBBATCH=<n>` sets the
+lanes per kernel launch (0 = the whole batch). On an RTX 4070 Ti SUPER the
+default is configuration 17, a 192 x 256 tile that takes the lanes of a batch
+three at a time; on an RTX 4090 it is configuration 18, the same tile with all
+layers of a lane group in one cooperative launch, in lane groups of 9 (a
+refused launch runs configuration 17 layer by layer). The miner searches 33
+lanes per batch, and a batch or lane group that is not a multiple of three runs
+configuration 13, which the self-check covers as well.
+`RUNBATCHDIGEST` returns 32-byte GPU final-activation digests per lane. The
+miner's pool search uses it once the running worker has returned, for one
+fixed batch, the same digests as the miner computes from that worker's final
+activations; a difference or failure keeps the search on `RUNBATCH` and CPU
+digests. Share verification does not use it. The
+fused kernel and these batch changes come from FreeForgeMiner (MIT, see
+`THIRD_PARTY_NOTICES.md`).
 
 The online proving path is:
 

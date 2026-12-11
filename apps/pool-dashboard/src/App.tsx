@@ -9,6 +9,7 @@ import {
   Cpu,
   ExternalLink,
   Gauge,
+  Gift,
   Percent,
   Pickaxe,
   RefreshCw,
@@ -18,6 +19,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { fetchPoolDashboard } from "./api";
+import { addressErrorSentence, decode, hrpForNetwork } from "./lib/addressCodec";
 import mark from "./assets/common-foundry-mark.png";
 import type { DashboardDocument, PoolWorker } from "./types";
 
@@ -28,12 +30,22 @@ type WorkerSort =
   | "accepted_shares"
   | "stale_shares"
   | "rejected_shares"
+  | "low_difficulty_shares"
   | "pool_blocks"
   | "earned_atoms_last_24h"
   | "estimated_24h_earnings_atoms";
 type Platform = "windows" | "linux";
 
 const REFRESH_FALLBACK_SECONDS = 10;
+
+/** A payout address in either form as hex, or why it cannot be read. */
+function readPayoutAddress(hrp: string, text: string): { hex: string } | { error: string } {
+  try {
+    return { hex: decode(hrp, /^[0-9a-fA-F]{64}$/.test(text) ? text.toLowerCase() : text).hex };
+  } catch (error) {
+    return { error: addressErrorSentence(error) };
+  }
+}
 const ATOMS_PER_CMFD = 100_000_000;
 const COINBASE_MATURITY = 100;
 
@@ -57,6 +69,20 @@ function formatWorkRate(value: number) {
 function shortHex(value: string, lead = 10, tail = 8) {
   if (value.length <= lead + tail + 1) return value;
   return `${value.slice(0, lead)}…${value.slice(-tail)}`;
+}
+
+function leadingZeroBits(targetHex: string) {
+  let bits = 0;
+  for (const digit of targetHex) {
+    const nibble = Number.parseInt(digit, 16);
+    if (Number.isNaN(nibble)) return bits;
+    if (nibble === 0) {
+      bits += 4;
+      continue;
+    }
+    return bits + Math.clz32(nibble) - 28;
+  }
+  return bits;
 }
 
 function humanState(value: string) {
@@ -152,6 +178,13 @@ export function App() {
   useEffect(() => {
     const controller = new AbortController();
     void load(controller.signal);
+    return () => controller.abort();
+  }, [load]);
+
+  // Only the timer follows the snapshot's interval: the first snapshot sets
+  // it, and that must not fetch again at once.
+  useEffect(() => {
+    const controller = new AbortController();
     const seconds = document?.refresh_interval_seconds ?? REFRESH_FALLBACK_SECONDS;
     const timer = window.setInterval(() => void load(controller.signal), seconds * 1000);
     return () => {
@@ -225,12 +258,16 @@ export function App() {
     (sum, payout) => sum + (payout.confirmations > 0 ? payout.amount_atoms : 0),
     0,
   );
+  const bonusRateBps = typeof pool.bonus_rate_bps === "number" && pool.bonus_rate_bps > 0 ? pool.bonus_rate_bps : null;
+  const showBonus = bonusRateBps !== null || ledger.blocks.some((block) => (block.bonus_atoms ?? 0) > 0);
   const pin = document.certificate_sha256;
+  const addressPrefix = hrpForNetwork(pool.network_short_name);
+  const payout = payoutAddress ? readPayoutAddress(addressPrefix, payoutAddress) : null;
   const connectConfig = [
     `Pool URL: ${document.public_pool_url}`,
     `Certificate pin: ${pin}`,
     `Worker: ${workerName.trim() || "rig-01"}`,
-    `Payout address: ${payoutAddress.trim() || "PASTE_YOUR_64_CHARACTER_WALLET_ADDRESS"}`,
+    `Payout address: ${payout && "hex" in payout ? payout.hex : "PASTE_YOUR_64_CHARACTER_WALLET_ADDRESS"}`,
   ].join("\n");
 
   return (
@@ -269,6 +306,7 @@ export function App() {
             </span>
             <span>Height {formatCount(pool.accepted_height)}</span>
             <span title={pool.current_job_id}>Job {shortHex(pool.current_job_id, 8, 6)}</span>
+            <span title={`Share target ${pool.share_target} · every worker mines at this fixed difficulty`}>Share difficulty {leadingZeroBits(pool.share_target)} bits</span>
           </div>
         </section>
 
@@ -294,12 +332,21 @@ export function App() {
           <Stat icon={<WalletCards />} label="Earned · 24h" value={formatAtoms(pool.credited_atoms_last_24h)} detail="actual PPLNS credit" />
           <Stat icon={<Pickaxe />} label="Estimated · 24h" value={pool.estimated_24h_credited_atoms === null ? "Collecting data" : formatAtoms(pool.estimated_24h_credited_atoms)} detail={pool.estimated_24h_credited_atoms === null ? `${formatCount(pool.earnings_observation_seconds)}s observed · 15m minimum` : "paced from observed earnings and average work rate"} />
           <Stat icon={<Blocks />} label="Pool blocks" value={formatCount(ledger.canonical_pool_blocks)} detail={`${formatCount(ledger.orphaned_pool_blocks)} orphaned`} />
+          <Stat icon={<Pickaxe />} label="Round effort" value={pool.expected_shares_per_block ? `${Math.round(((pool.round_accepted_shares ?? 0) / pool.expected_shares_per_block) * 100)}%` : "N/A"} detail={`${formatCount(pool.round_accepted_shares ?? 0)} of ${formatCount(pool.expected_shares_per_block ?? 0)} expected shares since the last pool block`} />
           <Stat
             icon={<Percent />}
             label="Operator fee"
             value={pool.operator_fee_bps === null ? "N/A" : `${(pool.operator_fee_bps / 100).toFixed(2)}%`}
             detail={`${formatAtoms(ledger.operator_fee_atoms)} from matured blocks`}
           />
+          {bonusRateBps !== null ? (
+            <Stat
+              icon={<Gift />}
+              label="Mining bonus"
+              value={`+${(bonusRateBps / 100).toFixed(2)}%`}
+              detail={`${formatAtoms(pool.bonus_reserve_atoms ?? 0)} reserve of ${formatAtoms(pool.bonus_funded_atoms ?? 0)} funded · ${formatAtoms(pool.bonus_credited_atoms ?? 0)} credited · sponsor ${pool.bonus_sponsor ? shortHex(pool.bonus_sponsor, 8, 6) : "—"}`}
+            />
+          ) : null}
           <Stat icon={<WalletCards />} label="Confirmed payouts" value={formatAtoms(confirmedPayouts)} detail={settlementStatus} tone={payoutsHeld ? "warn" : undefined} />
         </section>
 
@@ -324,6 +371,7 @@ export function App() {
                       <SortableHead label="Accepted" sortKey="accepted_shares" active={workerSort} ascending={sortAscending} onSort={selectSort} numeric />
                       <SortableHead label="Stale" sortKey="stale_shares" active={workerSort} ascending={sortAscending} onSort={selectSort} numeric />
                       <SortableHead label="Rejected" sortKey="rejected_shares" active={workerSort} ascending={sortAscending} onSort={selectSort} numeric />
+                      <SortableHead label="Low diff" sortKey="low_difficulty_shares" active={workerSort} ascending={sortAscending} onSort={selectSort} numeric />
                       <SortableHead label="Blocks" sortKey="pool_blocks" active={workerSort} ascending={sortAscending} onSort={selectSort} numeric />
                       <SortableHead label="Earned · 24h" sortKey="earned_atoms_last_24h" active={workerSort} ascending={sortAscending} onSort={selectSort} numeric />
                       <SortableHead label="Estimated · 24h" sortKey="estimated_24h_earnings_atoms" active={workerSort} ascending={sortAscending} onSort={selectSort} numeric />
@@ -384,12 +432,19 @@ export function App() {
               Payout address
               <input
                 value={payoutAddress}
-                maxLength={64}
+                maxLength={90}
                 spellCheck={false}
-                placeholder="64-character wallet receive address"
+                placeholder={`Hex or ${addressPrefix}1… wallet receive address`}
+                aria-invalid={payout !== null && "error" in payout}
+                aria-describedby={payout ? "payout-address-status" : undefined}
                 onChange={(event) => setPayoutAddress(event.target.value.trim())}
               />
             </label>
+            {payout && (
+              <p id="payout-address-status" className={"error" in payout ? "connect-field-error" : "connect-note"}>
+                {"error" in payout ? payout.error : `Copied as the hex key ${shortHex(payout.hex, 10, 8)}.`}
+              </p>
+            )}
             <button className="primary-button full-width" type="button" onClick={() => void copy("connection config", connectConfig)}>
               {copied === "connection config" ? <Check size={17} aria-hidden="true" /> : <Copy size={17} aria-hidden="true" />}
               {copied === "connection config" ? "Configuration copied" : "Copy connection details"}
@@ -411,7 +466,7 @@ export function App() {
           ) : (
             <div className="table-scroll">
               <table>
-                <thead><tr><th>Height</th><th>Block</th><th>State</th><th className="numeric">Confirmations</th><th className="numeric">Miner reward</th><th className="numeric">Operator fee</th><th className="numeric">PPLNS distribution</th></tr></thead>
+                <thead><tr><th>Height</th><th>Block</th><th>State</th><th className="numeric">Confirmations</th><th className="numeric">Miner reward</th><th className="numeric">Operator fee</th><th className="numeric">PPLNS distribution</th>{showBonus ? <th className="numeric">Bonus</th> : null}</tr></thead>
                 <tbody>
                   {ledger.blocks.map((block) => (
                     <tr key={block.block_id}>
@@ -432,6 +487,9 @@ export function App() {
                             ? `Maturing ${Math.min(block.confirmations, COINBASE_MATURITY)}/${COINBASE_MATURITY}`
                             : "—"}
                       </td>
+                      {showBonus ? (
+                        <td className="numeric">{block.bonus_atoms == null ? "—" : formatAtoms(block.bonus_atoms)}</td>
+                      ) : null}
                     </tr>
                   ))}
                 </tbody>
@@ -449,12 +507,13 @@ export function App() {
           {heldAccounts.length > 0 ? (
             <div className="table-scroll">
               <table aria-label="Held payout accounts">
-                <thead><tr><th>Recipient on hold</th><th className="numeric">Held unreserved credit</th><th className="numeric">Reserved payments</th></tr></thead>
+                <thead><tr><th>Recipient on hold</th><th className="numeric">Held unreserved credit</th><th className="numeric">Reserved payments</th>{showBonus ? <th className="numeric">Bonus</th> : null}</tr></thead>
                 <tbody>{heldAccounts.map((payout) => (
                   <tr key={payout.payout}>
                     <td><code title={payout.payout}>{shortHex(payout.payout)}</code></td>
                     <td className="numeric">{formatAtoms(payout.held_payout_atoms ?? 0)}</td>
                     <td className="numeric">{formatAtoms(payout.reserved_payout_atoms - payout.confirmed_payout_atoms)}</td>
+                    {showBonus ? <td className="numeric">{formatAtoms(payout.bonus_atoms ?? 0)}</td> : null}
                   </tr>
                 ))}</tbody>
               </table>
@@ -560,7 +619,8 @@ function WorkerRow({ worker }: { worker: PoolWorker }) {
       <td className="numeric" title="Average miner-reported Forge Work rate">{formatWorkRate(worker.reported_average_work_rate_fw_per_second)}</td>
       <td className="numeric strong-cell">{formatCount(worker.accepted_shares)}</td>
       <td className="numeric">{formatCount(worker.stale_shares)}</td>
-      <td className="numeric">{formatCount(worker.rejected_shares)}</td>
+      <td className="numeric" title={`${formatCount(worker.stale_shares)} stale · ${formatCount(worker.low_difficulty_shares)} low difficulty · ${formatCount(worker.duplicate_shares)} duplicate · ${formatCount(worker.invalid_proof_shares)} invalid proof (reasons counted since pool start)`}>{formatCount(worker.rejected_shares)}</td>
+      <td className="numeric" title="Shares below the pool share target since pool start">{formatCount(worker.low_difficulty_shares)}</td>
       <td className="numeric">{formatCount(worker.pool_blocks)}</td>
       <td className="numeric strong-cell">{formatAtoms(worker.earned_atoms_last_24h)}</td>
       <td className="numeric">{worker.estimated_24h_earnings_atoms === null ? "Collecting" : formatAtoms(worker.estimated_24h_earnings_atoms)}</td>

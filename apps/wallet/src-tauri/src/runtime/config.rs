@@ -31,8 +31,36 @@ pub(crate) struct NodeRuntimeConfig {
     /// network-identity override. Normal double-click storage is unchanged.
     pub(super) data_dir: Option<PathBuf>,
     pub(super) wallet_passphrase_file: Option<PathBuf>,
+    /// Newest active blocks that keep their proofs; older blocks keep their
+    /// header and transactions only. `None` (`--no-prune`) keeps every proof.
+    pub(super) prune_keep_blocks: Option<u64>,
+    /// Threads the block check uses; `None` for every logical processor,
+    /// at most 16.
+    pub(super) work_threads: Option<u64>,
+    /// How much of the chain the wallet re-executes before it shows coins as
+    /// available (`--work-check`).
+    pub(super) work_check: WorkCheck,
     pub(super) production_v3: ProductionV3RuntimeOptions,
+    /// `--no-auto-update`: no update checks or downloads in this run, whatever
+    /// the saved "Update automatically" setting says. Parsed in every build so
+    /// one launcher works for any wallet; only mainnet builds have an updater.
+    pub(super) no_auto_update: bool,
 }
+
+/// `--work-check`: `standard` (the default) lets a wallet that is far behind
+/// take blocks that two Common Foundry relays run by different providers both
+/// list, and checks the newest blocks and then the rest in the background;
+/// `full` checks every block before it is accepted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum WorkCheck {
+    #[default]
+    Standard,
+    Full,
+}
+
+/// About twelve hours of blocks. The wallet keeps every transaction, so only
+/// peers syncing old blocks and deep reorganizations need more.
+pub(super) const DEFAULT_PRUNE_KEEP_BLOCKS: u64 = 720;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct ProductionV3RuntimeOptions {
@@ -65,7 +93,10 @@ impl ProductionV3RuntimeOptions {
     }
 }
 
-pub(crate) const DEFAULT_BOOTSTRAP_PEER: SocketAddr = COMPILED_NETWORK_PROFILE.bootstrap_peer();
+/// Every compiled cold-start endpoint: the bootstrap seed and, on mainnet, the relays.
+pub(crate) fn default_bootstrap_peers() -> Vec<SocketAddr> {
+    COMPILED_NETWORK_PROFILE.bootstrap_peers()
+}
 
 impl NodeRuntimeConfig {
     pub(crate) fn webview_data_directory(&self) -> Option<PathBuf> {
@@ -74,17 +105,27 @@ impl NodeRuntimeConfig {
             .map(|directory| directory.join("webview-profile"))
     }
 
+    /// `--no-auto-update`: no update checks, downloads or forwarding in this
+    /// run.
+    pub(crate) fn no_auto_update(&self) -> bool {
+        self.no_auto_update
+    }
+
     #[cfg(test)]
     pub(super) fn default_for_test() -> Self {
         Self {
             p2p_bind: COMPILED_NETWORK_PROFILE.p2p_address(),
-            peers: vec![COMPILED_NETWORK_PROFILE.bootstrap_peer()],
+            peers: default_bootstrap_peers(),
             allow_public_peers: true,
             peers_explicit: false,
             verbose: 0,
             data_dir: None,
             wallet_passphrase_file: None,
+            prune_keep_blocks: Some(DEFAULT_PRUNE_KEEP_BLOCKS),
+            work_threads: None,
+            work_check: WorkCheck::Standard,
             production_v3: ProductionV3RuntimeOptions::default(),
+            no_auto_update: false,
         }
     }
 
@@ -118,7 +159,11 @@ impl NodeRuntimeConfig {
         let mut verbose: u8 = 0;
         let mut data_dir = None;
         let mut wallet_passphrase_file = None;
+        let mut prune_keep_blocks = None;
+        let mut work_threads = None;
+        let mut work_check = None;
         let mut production_v3 = ProductionV3RuntimeOptions::default();
+        let mut no_auto_update = false;
         let mut arguments = arguments.into_iter().map(Into::into);
 
         while let Some(argument) = arguments.next() {
@@ -192,6 +237,57 @@ impl NodeRuntimeConfig {
                         "--wallet-passphrase-file",
                         arguments.next(),
                     )?;
+                }
+                "--prune-keep-blocks" => {
+                    has_control_arg = true;
+                    if prune_keep_blocks.is_some() {
+                        return Err(ConfigError::ConflictingPruneOptions);
+                    }
+                    let value = arguments
+                        .next()
+                        .ok_or(ConfigError::MissingValue("--prune-keep-blocks"))?;
+                    let keep = value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|keep| *keep >= cmfd_node::MIN_PRUNE_KEEP_BLOCKS)
+                        .ok_or(ConfigError::InvalidPruneKeepBlocks)?;
+                    prune_keep_blocks = Some(Some(keep));
+                }
+                "--work-threads" => {
+                    has_control_arg = true;
+                    set_positive_integer_option(
+                        &mut work_threads,
+                        "--work-threads",
+                        arguments.next(),
+                    )?;
+                }
+                "--work-check" => {
+                    has_control_arg = true;
+                    if work_check.is_some() {
+                        return Err(ConfigError::DuplicateOption("--work-check"));
+                    }
+                    let value = arguments
+                        .next()
+                        .ok_or(ConfigError::MissingValue("--work-check"))?;
+                    work_check = Some(match value.as_str() {
+                        "standard" => WorkCheck::Standard,
+                        "full" => WorkCheck::Full,
+                        _ => return Err(ConfigError::InvalidWorkCheck),
+                    });
+                }
+                "--no-prune" => {
+                    has_control_arg = true;
+                    if prune_keep_blocks.is_some() {
+                        return Err(ConfigError::ConflictingPruneOptions);
+                    }
+                    prune_keep_blocks = Some(None);
+                }
+                "--no-auto-update" => {
+                    has_control_arg = true;
+                    if no_auto_update {
+                        return Err(ConfigError::DuplicateOption("--no-auto-update"));
+                    }
+                    no_auto_update = true;
                 }
                 "--production-v3-bank" => {
                     has_control_arg = true;
@@ -354,7 +450,11 @@ impl NodeRuntimeConfig {
             verbose,
             data_dir,
             wallet_passphrase_file,
+            prune_keep_blocks: prune_keep_blocks.unwrap_or(Some(DEFAULT_PRUNE_KEEP_BLOCKS)),
+            work_threads,
+            work_check: work_check.unwrap_or_default(),
             production_v3,
+            no_auto_update,
         }
         .with_default_bootstrap();
         // The desktop wallet keeps its embedded node on a concrete local
@@ -374,7 +474,7 @@ impl NodeRuntimeConfig {
 
     fn with_default_bootstrap(mut self) -> Self {
         if self.peers.is_empty() {
-            self.peers.push(DEFAULT_BOOTSTRAP_PEER);
+            self.peers.extend(default_bootstrap_peers());
             self.allow_public_peers = true;
         }
         self
@@ -525,6 +625,9 @@ pub(crate) enum ConfigError {
     InvalidSha256(&'static str),
     InvalidPositiveInteger(&'static str),
     InvalidDataDirectory,
+    InvalidPruneKeepBlocks,
+    InvalidWorkCheck,
+    ConflictingPruneOptions,
     MalformedProductionV3Argument,
     InvalidPeerConfiguration(String),
     HelpWithArguments,
@@ -569,6 +672,14 @@ impl fmt::Display for ConfigError {
             Self::InvalidDataDirectory => formatter.write_str(
                 "--data-dir requires an absolute local directory, not a root, relative path, parent traversal or Windows network/device path",
             ),
+            Self::InvalidPruneKeepBlocks => write!(
+                formatter,
+                "--prune-keep-blocks requires a whole number of at least {}",
+                cmfd_node::MIN_PRUNE_KEEP_BLOCKS
+            ),
+            Self::InvalidWorkCheck => formatter.write_str("--work-check requires standard or full"),
+            Self::ConflictingPruneOptions => formatter
+                .write_str("give --prune-keep-blocks or --no-prune once, not both or twice"),
             Self::MalformedProductionV3Argument => formatter.write_str(
                 "ProductionV3 options require an exact supported name and a separate value",
             ),
@@ -614,14 +725,173 @@ mod tests {
         let config = parsed_run_config(Vec::<&str>::new());
 
         assert_eq!(config.p2p_bind, COMPILED_NETWORK_PROFILE.p2p_address());
-        assert_eq!(config.peers, vec![DEFAULT_BOOTSTRAP_PEER]);
+        assert_eq!(config.peers, default_bootstrap_peers());
         assert!(config.allow_public_peers);
         assert!(!config.peers_explicit);
         assert_eq!(config.verbose, 0);
         assert_eq!(config.data_dir, None);
         assert_eq!(config.webview_data_directory(), None);
         assert_eq!(config.wallet_passphrase_file, None);
+        assert_eq!(config.prune_keep_blocks, Some(DEFAULT_PRUNE_KEEP_BLOCKS));
+        assert_eq!(config.work_check, WorkCheck::Standard);
         assert!(!config.production_v3.is_configured());
+    }
+
+    #[test]
+    fn the_work_check_is_standard_unless_full_is_asked_for() {
+        assert_eq!(parsed_run_config([]).work_check, WorkCheck::Standard);
+        assert_eq!(
+            parsed_run_config(["--work-check", "standard"]).work_check,
+            WorkCheck::Standard
+        );
+        assert_eq!(
+            parsed_run_config(["--work-check", "full"]).work_check,
+            WorkCheck::Full
+        );
+        for value in ["", "Full", "strict", "fast", "--no-prune"] {
+            assert!(matches!(
+                NodeRuntimeConfig::parse(["--work-check", value]),
+                Err(ConfigError::InvalidWorkCheck)
+            ));
+        }
+        assert!(matches!(
+            NodeRuntimeConfig::parse(["--work-check"]),
+            Err(ConfigError::MissingValue("--work-check"))
+        ));
+        for arguments in [
+            ["--work-check", "full", "--work-check", "full"],
+            ["--work-check", "full", "--work-check", "standard"],
+        ] {
+            assert!(matches!(
+                NodeRuntimeConfig::parse(arguments),
+                Err(ConfigError::DuplicateOption("--work-check"))
+            ));
+        }
+        assert!(matches!(
+            NodeRuntimeConfig::parse(["--work-check=full"]),
+            Err(ConfigError::UnknownArgument(_))
+        ));
+        assert!(matches!(
+            NodeRuntimeConfig::parse(["--help", "--work-check", "full"]),
+            Err(ConfigError::HelpWithArguments)
+        ));
+        assert_eq!(
+            ConfigError::InvalidWorkCheck.to_string(),
+            "--work-check requires standard or full"
+        );
+    }
+
+    #[test]
+    fn proof_pruning_is_on_by_default_adjustable_and_can_be_turned_off() {
+        assert_eq!(
+            parsed_run_config(["--prune-keep-blocks", "4320"]).prune_keep_blocks,
+            Some(4320)
+        );
+        assert_eq!(
+            parsed_run_config(["--prune-keep-blocks", "288"]).prune_keep_blocks,
+            Some(cmfd_node::MIN_PRUNE_KEEP_BLOCKS)
+        );
+        assert_eq!(parsed_run_config(["--no-prune"]).prune_keep_blocks, None);
+        assert_eq!(parsed_run_config([]).work_threads, None);
+        assert_eq!(
+            parsed_run_config(["--work-threads", "2"]).work_threads,
+            Some(2)
+        );
+        for value in ["0", "-1", "two"] {
+            assert!(matches!(
+                NodeRuntimeConfig::parse(["--work-threads", value]),
+                Err(ConfigError::InvalidPositiveInteger("--work-threads"))
+            ));
+        }
+        assert!(matches!(
+            NodeRuntimeConfig::parse(["--work-threads", "2", "--work-threads", "3"]),
+            Err(ConfigError::DuplicateOption("--work-threads"))
+        ));
+        for value in ["287", "0", "-1", "twelve", ""] {
+            assert!(matches!(
+                NodeRuntimeConfig::parse(["--prune-keep-blocks", value]),
+                Err(ConfigError::InvalidPruneKeepBlocks)
+            ));
+        }
+        assert!(matches!(
+            NodeRuntimeConfig::parse(["--prune-keep-blocks"]),
+            Err(ConfigError::MissingValue("--prune-keep-blocks"))
+        ));
+        for arguments in [
+            vec!["--no-prune", "--no-prune"],
+            vec!["--no-prune", "--prune-keep-blocks", "720"],
+            vec!["--prune-keep-blocks", "720", "--no-prune"],
+            vec!["--prune-keep-blocks", "720", "--prune-keep-blocks", "800"],
+        ] {
+            assert!(matches!(
+                NodeRuntimeConfig::parse(arguments),
+                Err(ConfigError::ConflictingPruneOptions)
+            ));
+        }
+        assert!(matches!(
+            NodeRuntimeConfig::parse(["--help", "--no-prune"]),
+            Err(ConfigError::HelpWithArguments)
+        ));
+    }
+
+    #[test]
+    fn no_auto_update_is_off_by_default_and_given_at_most_once() {
+        assert!(!parsed_run_config(Vec::<&str>::new()).no_auto_update);
+        let mut expected = parsed_run_config(["--verbose"]);
+        expected.no_auto_update = true;
+        assert_eq!(
+            parsed_run_config(["--no-auto-update", "--verbose"]),
+            expected
+        );
+        assert_eq!(
+            parsed_run_config(["--verbose", "--no-auto-update"]),
+            expected
+        );
+        assert!(matches!(
+            NodeRuntimeConfig::parse(["--no-auto-update", "--no-auto-update"]),
+            Err(ConfigError::DuplicateOption("--no-auto-update"))
+        ));
+        assert_eq!(
+            ConfigError::DuplicateOption("--no-auto-update").to_string(),
+            "--no-auto-update may only be specified once"
+        );
+        for invalid in ["--no-auto-update=1", "--no-auto-updates", "--auto-update"] {
+            assert!(matches!(
+                NodeRuntimeConfig::parse([invalid]),
+                Err(ConfigError::UnknownArgument(argument)) if argument == invalid
+            ));
+        }
+    }
+
+    #[test]
+    fn no_auto_update_cannot_be_combined_with_command_flags() {
+        for arguments in [
+            ["--help", "--no-auto-update"],
+            ["--no-auto-update", "--help"],
+        ] {
+            assert!(matches!(
+                NodeRuntimeConfig::parse(arguments),
+                Err(ConfigError::HelpWithArguments)
+            ));
+        }
+        for arguments in [
+            ["--version", "--no-auto-update"],
+            ["--no-auto-update", "--version"],
+        ] {
+            assert!(matches!(
+                NodeRuntimeConfig::parse(arguments),
+                Err(ConfigError::VersionWithArguments)
+            ));
+        }
+        for arguments in [
+            ["runtime-identity", "--no-auto-update"],
+            ["--no-auto-update", "runtime-identity"],
+        ] {
+            assert!(matches!(
+                NodeRuntimeConfig::parse(arguments),
+                Err(ConfigError::RuntimeIdentityWithArguments)
+            ));
+        }
     }
 
     #[test]
@@ -660,7 +930,7 @@ mod tests {
             Some(PathBuf::from(directory).join("webview-profile"))
         );
         assert_eq!(config.p2p_bind, COMPILED_NETWORK_PROFILE.p2p_address());
-        assert_eq!(config.peers, vec![DEFAULT_BOOTSTRAP_PEER]);
+        assert_eq!(config.peers, default_bootstrap_peers());
         let equals = format!("--data-dir={directory}");
         assert_eq!(
             NodeRuntimeConfig::parse([equals.clone()]).unwrap(),

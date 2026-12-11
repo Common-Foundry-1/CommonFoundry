@@ -50,8 +50,8 @@ use cpu_slop_algebra::AbstractField as CpuAbstractField;
 use memmap2::{Mmap, MmapOptions};
 use rayon::prelude::*;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use slop_algebra::{AbstractExtensionField, AbstractField, PrimeField32};
-use slop_alloc::{Buffer, CpuBackend};
+use slop_algebra::{AbstractField, PrimeField32};
+use slop_alloc::{Buffer, CpuBackend, RawBuffer};
 use slop_basefold::FriConfig;
 use slop_challenger::{CanObserve, FieldChallenger, IopCtx};
 use slop_multilinear::{Mle, Point};
@@ -60,14 +60,16 @@ use sp1_gpu_basefold::FriCudaProver;
 use sp1_gpu_commit::commit_multilinears;
 use sp1_gpu_cudart::{
     args, cuda_memory_info, dot_along_dim_view, run_sync_in_place, DeviceBuffer, DevicePoint,
-    DeviceTensor, TaskScope,
+    DeviceTensor, PinnedAllocator, TaskScope, PINNED_ALLOCATOR,
 };
 use sp1_gpu_jagged_sumcheck::{
     cubic_transition_sumcheck, simple_hadamard_sumcheck, triple_hadamard_sumcheck,
 };
 use sp1_gpu_merkle_tree::{CudaTcsProver, Poseidon2SP1Field16CudaProver};
 use sp1_gpu_sys::kernels::cmfd_weight_output_reduction_kernel;
-use sp1_gpu_utils::{AbstractChipLayoutWithHeights, Ext, Felt, JaggedTraceMle, TestGC};
+use sp1_gpu_utils::{
+    AbstractChipLayoutWithHeights, Ext, Felt, JaggedTraceMle, TestGC, TraceDenseData,
+};
 
 #[path = "../real_v4_opening.rs"]
 mod real_v4_opening;
@@ -94,6 +96,10 @@ const SHIFT_PROOF_DOMAIN: &[u8] = b"CommonFoundry/ForgeMatrix/V4/ShiftProof/v1";
 const CUBIC_POINT_DOMAIN: &[u8] = b"CommonFoundry/ForgeMatrix/V4/CubicPoint/v1";
 const CUBIC_PROOF_DOMAIN: &[u8] = b"CommonFoundry/ForgeMatrix/V4/CubicProof/v1";
 const FINAL_POINT_DOMAIN: &[u8] = b"CommonFoundry/ForgeMatrix/V4/FinalPoint/v1";
+/// Memory the host must still have available after the server preloads its
+/// fixed data. Smaller hosts (for example WSL solo miners) keep file mappings.
+const PRELOAD_RESERVE_BYTES: u64 = 16 << 30;
+const PIN_COPY_CHUNK_BYTES: usize = 1 << 24;
 
 type GpuChallenger = <TestGC as IopCtx>::Challenger;
 type GpuDigest = <TestGC as IopCtx>::Digest;
@@ -122,8 +128,206 @@ struct PreparedProver {
     cpu_fixed: [CpuDigest; 3],
     gpu_fixed: [GpuDigest; 3],
     base_input: Vec<u8>,
-    encoded_banks: [Mmap; 3],
+    encoded_banks: [EncodedBank; 3],
     fixed_maps: [real_v4_opening::FixedArtifactMaps; 3],
+}
+
+/// One encoded model bank on the GPU: uploaded for this proof, or kept resident
+/// by the persistent server (`CMFD_V4_PROOF_RESIDENT_BANKS=1`). Read-only either way.
+enum DeviceBank<'a> {
+    Owned(DeviceBuffer<u8>),
+    Resident(&'a DeviceBuffer<u8>),
+}
+
+impl DeviceBank<'_> {
+    fn get(&self) -> &DeviceBuffer<u8> {
+        match self {
+            Self::Owned(buffer) => buffer,
+            Self::Resident(buffer) => buffer,
+        }
+    }
+}
+
+/// Page-locked host staging for the three dynamic traces, kept for the life of the
+/// persistent server (about 1.6 GiB of locked RAM). On by default whenever the
+/// encoded banks were pinned at start-up; `CMFD_V4_PROOF_PINNED_TRACES=0` turns it
+/// off and `=1` turns it on without preloaded banks.
+/// Each proof copies a trace into it in parallel and uploads it by DMA, instead of
+/// building a fresh pageable buffer and uploading through the driver's bounce copy.
+struct TraceStaging {
+    buffers: [RawBuffer<u8, PinnedAllocator>; 3],
+    layout: [TraceLayout; 3],
+}
+
+/// The jagged metadata of one bank's dynamic trace; identical for every proof.
+struct TraceLayout {
+    dense: TraceDenseData<Felt, CpuBackend>,
+    col_index: Buffer<u32, CpuBackend>,
+    start_indices: Buffer<u32, CpuBackend>,
+    column_heights: Buffer<u32, CpuBackend>,
+}
+
+const TRACE_DENSE_VALUES: usize = (DYNAMIC_COLUMNS + 1) * ROWS;
+
+fn pinned_traces_enabled(prepared: &PreparedProver) -> bool {
+    match std::env::var("CMFD_V4_PROOF_PINNED_TRACES").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => prepared
+            .encoded_banks
+            .iter()
+            .all(|bank| matches!(bank, EncodedBank::Pinned(_))),
+    }
+}
+
+fn dynamic_trace_layout(bank: usize) -> AbstractChipLayoutWithHeights {
+    AbstractChipLayoutWithHeights::new(vec![(
+        format!("v4-bank-{bank}-dynamic"),
+        1,
+        DYNAMIC_COLUMNS,
+        ROWS,
+    )])
+}
+
+impl TraceStaging {
+    fn new() -> Result<Self> {
+        let bytes = TRACE_DENSE_VALUES * size_of::<Felt>();
+        let mut zeros = Some(Buffer::from(vec![Felt::zero(); TRACE_DENSE_VALUES]));
+        let mut layouts = Vec::with_capacity(3);
+        for bank in 0..3 {
+            let trace = JaggedTraceMle::from_chip_layout(
+                zeros.take().expect("dense buffer is returned after each bank"),
+                &dynamic_trace_layout(bank),
+                LOG_ROWS,
+            );
+            let JaggedTraceMle(inner) = trace;
+            let mut dense = inner.dense_data;
+            zeros = Some(std::mem::replace(&mut dense.dense, Buffer::from(Vec::new())));
+            layouts.push(TraceLayout {
+                dense,
+                col_index: inner.col_index,
+                start_indices: inner.start_indices,
+                column_heights: inner.column_heights,
+            });
+        }
+        let mut buffers = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let buffer = RawBuffer::<u8, PinnedAllocator>::try_with_capacity_in(bytes, PINNED_ALLOCATOR)
+                .map_err(|_| anyhow::anyhow!("cannot pin dynamic trace staging"))?;
+            // SAFETY: the allocation holds `bytes` bytes; the zero row prefix is written
+            // once here and never changed, the values are rewritten by every proof.
+            unsafe { std::ptr::write_bytes(buffer.ptr() as *mut u8, 0, ROWS * size_of::<Felt>()) };
+            buffers.push(buffer);
+        }
+        Ok(Self {
+            buffers: buffers.try_into().map_err(|_| anyhow::anyhow!("staging count"))?,
+            layout: layouts.try_into().map_err(|_| anyhow::anyhow!("layout count"))?,
+        })
+    }
+
+    /// Copies one bank's values behind the zero rows and uploads the dense trace.
+    fn upload(
+        &mut self,
+        bank: usize,
+        values: &[Felt],
+        scope: &TaskScope,
+    ) -> Result<(JaggedTraceMle<Felt, TaskScope>, f64)> {
+        ensure!(
+            values.len() == TRACE_DENSE_VALUES - ROWS,
+            "wrong dynamic trace value count"
+        );
+        let started = Instant::now();
+        // SAFETY: each buffer holds TRACE_DENSE_VALUES page-aligned Felt slots and is
+        // only touched by this server thread between proofs.
+        let dense = unsafe {
+            std::slice::from_raw_parts_mut(self.buffers[bank].ptr() as *mut Felt, TRACE_DENSE_VALUES)
+        };
+        let chunk = PIN_COPY_CHUNK_BYTES / size_of::<Felt>();
+        dense[ROWS..]
+            .par_chunks_mut(chunk)
+            .zip(values.par_chunks(chunk))
+            .for_each(|(destination, source)| destination.copy_from_slice(source));
+        let copy_seconds = started.elapsed().as_secs_f64();
+        let layout = &self.layout[bank];
+        let device = DeviceBuffer::from_host_slice(dense, scope)?;
+        let dense_data = TraceDenseData {
+            dense: device.into_inner(),
+            preprocessed_offset: layout.dense.preprocessed_offset,
+            preprocessed_cols: layout.dense.preprocessed_cols,
+            preprocessed_padding: layout.dense.preprocessed_padding,
+            main_padding: layout.dense.main_padding,
+            prep_padding_col_count: layout.dense.prep_padding_col_count,
+            main_padding_col_count: layout.dense.main_padding_col_count,
+            preprocessed_table_index: layout.dense.preprocessed_table_index.clone(),
+            main_table_index: layout.dense.main_table_index.clone(),
+        };
+        let trace = JaggedTraceMle::new(
+            dense_data,
+            DeviceBuffer::from_host(&layout.col_index, scope)?.into_inner(),
+            DeviceBuffer::from_host(&layout.start_indices, scope)?.into_inner(),
+            DeviceBuffer::from_host(&layout.column_heights, scope)?.into_inner(),
+        );
+        Ok((trace, copy_seconds))
+    }
+}
+
+/// `CMFD_V4_PROOF_RESIDENT_BANKS=1` uploads the three encoded banks once when the
+/// server starts and reuses them for every proof (about 6.4 GiB of extra VRAM).
+fn resident_banks_enabled() -> bool {
+    std::env::var("CMFD_V4_PROOF_RESIDENT_BANKS").as_deref() == Ok("1")
+}
+
+/// Host bytes of one encoded model bank: the file mapping, or a page-locked
+/// copy so each proof's relation upload is a direct DMA that never waits on
+/// the page cache.
+enum EncodedBank {
+    Mapped(Mmap),
+    Pinned(PinnedBank),
+}
+
+struct PinnedBank {
+    buffer: RawBuffer<u8, PinnedAllocator>,
+    len: usize,
+}
+
+impl EncodedBank {
+    /// Keeps the mapping when the driver cannot pin that much memory.
+    fn pin(map: Mmap) -> Self {
+        let Ok(buffer) =
+            RawBuffer::<u8, PinnedAllocator>::try_with_capacity_in(map.len(), PINNED_ALLOCATOR)
+        else {
+            return Self::Mapped(map);
+        };
+        let destination = buffer.ptr() as usize;
+        map.par_chunks(PIN_COPY_CHUNK_BYTES)
+            .enumerate()
+            .for_each(|(index, chunk)| unsafe {
+                // SAFETY: the chunks are disjoint ranges of the map.len()-byte allocation.
+                std::ptr::copy_nonoverlapping(
+                    chunk.as_ptr(),
+                    (destination as *mut u8).add(index * PIN_COPY_CHUNK_BYTES),
+                    chunk.len(),
+                );
+            });
+        Self::Pinned(PinnedBank {
+            buffer,
+            len: map.len(),
+        })
+    }
+}
+
+impl std::ops::Deref for EncodedBank {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Mapped(map) => &map[..],
+            // SAFETY: `pin` initialized all `len` bytes, which are never written again.
+            Self::Pinned(bank) => unsafe {
+                std::slice::from_raw_parts(bank.buffer.ptr(), bank.len)
+            },
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -150,7 +354,8 @@ fn main() -> Result<()> {
             "usage: --server EXPECTED_NETWORK_ID MODEL ARTIFACT_DIRECTORY"
         );
         let expected_network_id = parse_expected_network_id(&args[1])?;
-        let prepared = prepare_prover(Path::new(&args[2]), Path::new(&args[3]))?;
+        let preload = !preload_disabled(std::env::var("CMFD_V4_PROOF_PRELOAD").ok().as_deref());
+        let prepared = prepare_prover(Path::new(&args[2]), Path::new(&args[3]), preload)?;
         run_sync_in_place(move |scope| {
             run_persistent_server(&prepared, expected_network_id, &scope)
         })??;
@@ -172,7 +377,7 @@ fn run_one_shot(args: Vec<OsString>) -> Result<()> {
     let dynamic_record_path = PathBuf::from(&args[6]);
     let final_path = PathBuf::from(&args[7]);
     let output_path = PathBuf::from(&args[8]);
-    let prepared = prepare_prover(&model_path, &artifact_dir)?;
+    let prepared = prepare_prover(&model_path, &artifact_dir, false)?;
     let expected = read_dynamic_commitment_record(&dynamic_record_path)?;
     run_sync_in_place(move |scope| {
         prove_job(
@@ -183,6 +388,9 @@ fn run_one_shot(args: Vec<OsString>) -> Result<()> {
             &final_path,
             &output_path,
             Some(expected),
+            true,
+            None,
+            None,
             &scope,
         )
     })??;
@@ -255,7 +463,10 @@ mod network_tests {
     }
 }
 
-fn prepare_prover(model_path: &Path, artifact_dir: &Path) -> Result<PreparedProver> {
+/// `preload` (server mode) keeps the fixed data read by every proof in memory:
+/// the encoded banks in pinned host memory and the fixed Merkle trees on the
+/// heap, when the host has room. Proof bytes do not depend on where they live.
+fn prepare_prover(model_path: &Path, artifact_dir: &Path, preload: bool) -> Result<PreparedProver> {
     let fixed_record: ForgeMatrixV4FixedArtifactRecordV1 = serde_json::from_reader(File::open(
         artifact_dir.join("FORGEMATRIX-V4-FIXED-ARTIFACT-RECORD-V1.json"),
     )?)?;
@@ -266,14 +477,39 @@ fn prepare_prover(model_path: &Path, artifact_dir: &Path) -> Result<PreparedProv
     );
     let fixed_words: [[u32; 8]; 3] =
         std::array::from_fn(|bank| fixed_record.banks()[bank].commitment_words());
+    let preload = preload
+        && host_can_preload(
+            3 * BANK_BYTES as u64
+                + fixed_record
+                    .banks()
+                    .iter()
+                    .map(|bank| bank.tree_bytes())
+                    .sum::<u64>(),
+        );
     let model_bank_prep_started = Instant::now();
     let base_input = read_base_input(model_path)?;
-    let encoded_banks: [Mmap; 3] = (0..3)
+    let encoded_banks: [EncodedBank; 3] = (0..3)
         .into_par_iter()
         .map(|bank| map_encoded_bank(model_path, bank))
         .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .map(|map| {
+            if preload {
+                EncodedBank::pin(map)
+            } else {
+                EncodedBank::Mapped(map)
+            }
+        })
+        .collect::<Vec<_>>()
         .try_into()
         .map_err(|_| anyhow::anyhow!("wrong model-bank count"))?;
+    eprintln!(
+        "fixed_data_preload={preload} pinned_banks={}",
+        encoded_banks
+            .iter()
+            .filter(|bank| matches!(bank, EncodedBank::Pinned(_)))
+            .count()
+    );
     eprintln!(
         "model_bank_prep_total_seconds={:.6}",
         model_bank_prep_started.elapsed().as_secs_f64()
@@ -282,8 +518,11 @@ fn prepare_prover(model_path: &Path, artifact_dir: &Path) -> Result<PreparedProv
     let fixed_maps: [real_v4_opening::FixedArtifactMaps; 3] = (0..3)
         .map(|bank| {
             let started = Instant::now();
-            let maps =
-                real_v4_opening::FixedArtifactMaps::open(artifact_dir, fixed_record.banks()[bank])?;
+            let maps = real_v4_opening::FixedArtifactMaps::open(
+                artifact_dir,
+                fixed_record.banks()[bank],
+                preload,
+            )?;
             eprintln!(
                 "fixed_artifact_prep bank={bank} seconds={:.6}",
                 started.elapsed().as_secs_f64()
@@ -307,11 +546,103 @@ fn prepare_prover(model_path: &Path, artifact_dir: &Path) -> Result<PreparedProv
     })
 }
 
+/// `CMFD_V4_PROOF_PRELOAD=0` in the worker's environment keeps the server on
+/// file mappings, for hosts that cannot spare the pinned banks and trees even
+/// though `host_can_preload` would allow them. The node passes its own
+/// environment through to the worker.
+fn preload_disabled(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|value| value.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+fn host_can_preload(bytes: u64) -> bool {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|meminfo| mem_available_bytes(&meminfo))
+        .is_some_and(|available| available >= bytes.saturating_add(PRELOAD_RESERVE_BYTES))
+}
+
+fn mem_available_bytes(meminfo: &str) -> Option<u64> {
+    let kib = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    kib.checked_mul(1024)
+}
+
+#[cfg(test)]
+mod preload_tests {
+    use super::*;
+
+    #[test]
+    fn reads_mem_available_only() {
+        let meminfo = "MemTotal:       65000000 kB\nMemFree:          100000 kB\nMemAvailable:   58000000 kB\n";
+        assert_eq!(mem_available_bytes(meminfo), Some(58_000_000 * 1024));
+        assert_eq!(mem_available_bytes("MemTotal:       65000000 kB\n"), None);
+        assert_eq!(mem_available_bytes("MemAvailable:   lots kB\n"), None);
+    }
+
+    #[test]
+    fn preload_is_disabled_only_by_an_explicit_setting() {
+        assert!(!preload_disabled(None));
+        assert!(!preload_disabled(Some("")));
+        assert!(!preload_disabled(Some("1")));
+        assert!(!preload_disabled(Some("maybe")));
+        assert!(preload_disabled(Some("0")));
+        assert!(preload_disabled(Some(" OFF ")));
+        assert!(preload_disabled(Some("false")));
+        assert!(preload_disabled(Some("no")));
+    }
+}
+
 fn run_persistent_server(
     prepared: &PreparedProver,
     expected_network_id: [u8; 32],
     scope: &TaskScope,
 ) -> Result<()> {
+    let resident = if resident_banks_enabled() {
+        // Opt-in: about 6.4 GiB of VRAM for the life of the server.
+        let started = Instant::now();
+        let banks = [
+            DeviceBuffer::from_host_slice(&prepared.encoded_banks[0], scope)?,
+            DeviceBuffer::from_host_slice(&prepared.encoded_banks[1], scope)?,
+            DeviceBuffer::from_host_slice(&prepared.encoded_banks[2], scope)?,
+        ];
+        scope.synchronize_blocking()?;
+        eprintln!(
+            "resident_banks=3 upload_seconds={:.6}",
+            started.elapsed().as_secs_f64()
+        );
+        Some(banks)
+    } else {
+        None
+    };
+    let mut staging = if pinned_traces_enabled(prepared) {
+        let started = Instant::now();
+        match TraceStaging::new() {
+            Ok(staging) => {
+                eprintln!(
+                    "pinned_traces=3 setup_seconds={:.6}",
+                    started.elapsed().as_secs_f64()
+                );
+                Some(staging)
+            }
+            // Proving still works without staging, only slower.
+            Err(error) => {
+                eprintln!("pinned_traces=0 reason={error}");
+                None
+            }
+        }
+    } else {
+        eprintln!("pinned_traces=0");
+        None
+    };
     println!("CMFD_V4_PROOF_READY");
     std::io::stdout().flush()?;
     for line in BufReader::new(std::io::stdin().lock()).lines() {
@@ -325,6 +656,8 @@ fn run_persistent_server(
             fields.len() == 5 && fields[0] == "RUN" && fields[1..].iter().all(|v| !v.is_empty()),
             "invalid persistent proof command"
         );
+        // No worker self-check here: the node decodes the written proof and runs
+        // the consensus verifier on it before it builds and submits a block.
         prove_job(
             prepared,
             expected_network_id,
@@ -333,6 +666,9 @@ fn run_persistent_server(
             Path::new(fields[3]),
             Path::new(fields[4]),
             None,
+            false,
+            resident.as_ref(),
+            staging.as_mut(),
             scope,
         )?;
         println!("CMFD_V4_PROOF_DONE");
@@ -367,6 +703,9 @@ fn prove_job(
     final_path: &Path,
     output_path: &Path,
     expected_dynamic_words: Option<[[u32; 8]; 3]>,
+    self_check: bool,
+    resident: Option<&[DeviceBuffer<u8>; 3]>,
+    staging: Option<&mut TraceStaging>,
     scope: &TaskScope,
 ) -> Result<()> {
     let frozen: FrozenProductionV4Template = serde_json::from_reader(File::open(template_path)?)?;
@@ -397,6 +736,7 @@ fn prove_job(
         ),
     };
 
+    let load_started = Instant::now();
     let mut dynamic_maps = Vec::with_capacity(3);
     for bank in 0..3 {
         let path = PathBuf::from(format!(
@@ -416,7 +756,13 @@ fn prove_job(
         .iter()
         .map(montgomery_values)
         .collect::<Result<Vec<_>>>()?;
-    let (dynamic_traces, dynamic_words) = prepare_dynamic_traces(&dynamic_values, scope)?;
+    let (dynamic_traces, dynamic_words) = prepare_dynamic_traces(&dynamic_values, staging, scope)?;
+    // Not part of online_seconds: the time from the RUN command to a written proof
+    // is this plus online_seconds.
+    eprintln!(
+        "trace_load_and_commit_seconds={:.6}",
+        load_started.elapsed().as_secs_f64()
+    );
     if let Some(expected) = expected_dynamic_words {
         ensure!(
             expected == dynamic_words,
@@ -440,12 +786,15 @@ fn prove_job(
         &prepared.fixed_maps,
         initial_activation,
         output_path,
+        self_check,
+        resident,
         scope,
     )
 }
 
 fn prepare_dynamic_traces(
     values: &[&[Felt]],
+    mut staging: Option<&mut TraceStaging>,
     scope: &TaskScope,
 ) -> Result<(PreparedDynamicTraces, DynamicCommitmentWords)> {
     ensure!(values.len() == 3, "wrong dynamic trace count");
@@ -453,17 +802,24 @@ fn prepare_dynamic_traces(
     let mut words = Vec::with_capacity(3);
     for (bank, values) in values.iter().enumerate() {
         let started = Instant::now();
-        let mut dense = Vec::with_capacity((DYNAMIC_COLUMNS + 1) * ROWS);
-        dense.resize(ROWS, Felt::zero());
-        dense.extend_from_slice(values);
-        let layout = AbstractChipLayoutWithHeights::new(vec![(
-            format!("v4-bank-{bank}-dynamic"),
-            1,
-            DYNAMIC_COLUMNS,
-            ROWS,
-        )]);
-        let trace = JaggedTraceMle::from_chip_layout(Buffer::from(dense), &layout, LOG_ROWS)
-            .into_device(scope);
+        let (trace, dense_seconds) = match staging.as_deref_mut() {
+            Some(staging) => staging.upload(bank, values, scope)?,
+            None => {
+                let mut dense = Vec::with_capacity(TRACE_DENSE_VALUES);
+                dense.resize(ROWS, Felt::zero());
+                dense.extend_from_slice(values);
+                let dense_seconds = started.elapsed().as_secs_f64();
+                let trace = JaggedTraceMle::from_chip_layout(
+                    Buffer::from(dense),
+                    &dynamic_trace_layout(bank),
+                    LOG_ROWS,
+                )
+                .into_device(scope);
+                (trace, dense_seconds)
+            }
+        };
+        scope.synchronize_blocking()?;
+        let upload_seconds = started.elapsed().as_secs_f64() - dense_seconds;
         let prover = FriCudaProver::<TestGC, _, Felt>::new(
             Poseidon2SP1Field16CudaProver::new(scope),
             FriConfig::new(LOG_BLOWUP, QUERIES, POW_BITS),
@@ -477,7 +833,7 @@ fn prepare_dynamic_traces(
         );
         traces.push(trace);
         eprintln!(
-            "bank={bank} fused_commit_seconds={:.6}",
+            "bank={bank} fused_commit_seconds={:.6} dense_build_seconds={dense_seconds:.6} trace_upload_seconds={upload_seconds:.6}",
             started.elapsed().as_secs_f64()
         );
     }
@@ -500,12 +856,14 @@ fn prove_complete_proof(
     gpu_dynamic: [GpuDigest; 3],
     base_input: &[u8],
     final_activation: Vec<CpuFelt>,
-    encoded_banks: &[Mmap; 3],
+    encoded_banks: &[EncodedBank; 3],
     dynamic_maps: Vec<Mmap>,
     dynamic_traces: [JaggedTraceMle<Felt, TaskScope>; 3],
     fixed_maps: &[real_v4_opening::FixedArtifactMaps; 3],
     initial_activation: Vec<Felt>,
     output_path: &Path,
+    self_check: bool,
+    resident: Option<&[DeviceBuffer<u8>; 3]>,
     scope: &TaskScope,
 ) -> Result<()> {
     let (baseline_free, total_device_bytes) = cuda_memory_info()?;
@@ -518,7 +876,8 @@ fn prove_complete_proof(
             if let Ok((free, _)) = cuda_memory_info() {
                 sampler_minimum.fetch_min(free, Ordering::Relaxed);
             }
-            thread::sleep(Duration::from_millis(50));
+            // Parked rather than slept so stopping it does not wait out the interval.
+            thread::park_timeout(Duration::from_millis(50));
         }
     });
     let online_started = Instant::now();
@@ -542,7 +901,7 @@ fn prove_complete_proof(
             statement,
             base_input,
             &encoded_banks[0],
-            dynamic_values[0],
+            resident.map(|banks| &banks[0]),
             dynamic_device,
             &initial_activation,
             &mut cpu_challenger,
@@ -563,7 +922,7 @@ fn prove_complete_proof(
             statement,
             base_input,
             &encoded_banks[1],
-            dynamic_values[1],
+            resident.map(|banks| &banks[1]),
             next_dynamic_device,
             boundary,
             &mut cpu_challenger,
@@ -577,7 +936,7 @@ fn prove_complete_proof(
     openings.push(real_v4_opening::prove_real_bank_opening(
         0,
         &fixed_maps[0],
-        encoded_device,
+        encoded_device.get(),
         dynamic_device,
         gpu_fixed[0],
         gpu_dynamic[0],
@@ -593,7 +952,7 @@ fn prove_complete_proof(
             statement,
             base_input,
             &encoded_banks[2],
-            dynamic_values[2],
+            resident.map(|banks| &banks[2]),
             final_dynamic_device,
             boundary,
             &mut cpu_challenger,
@@ -607,7 +966,7 @@ fn prove_complete_proof(
     openings.push(real_v4_opening::prove_real_bank_opening(
         1,
         &fixed_maps[1],
-        next_encoded_device,
+        next_encoded_device.get(),
         next_dynamic_device,
         gpu_fixed[1],
         gpu_dynamic[1],
@@ -640,7 +999,7 @@ fn prove_complete_proof(
     openings.push(real_v4_opening::prove_real_bank_opening(
         2,
         &fixed_maps[2],
-        final_encoded_device,
+        final_encoded_device.get(),
         final_dynamic_device,
         gpu_fixed[2],
         gpu_dynamic[2],
@@ -668,7 +1027,46 @@ fn prove_complete_proof(
         canonical.len() == FORGEMATRIX_V4_TRANSPARENT_PROOF_BYTES,
         "complete proof has the wrong byte length"
     );
-    let decoded = decode_forgematrix_v4_transparent_proof(&canonical)?;
+    let online_seconds = if self_check {
+        self_check_complete_proof(statement, cpu_fixed, base_input, &canonical, online_started)?
+    } else {
+        online_started.elapsed().as_secs_f64()
+    };
+    std::fs::write(output_path, &canonical)?;
+    sampling.store(false, Ordering::Relaxed);
+    sampling_thread.thread().unpark();
+    sampling_thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("GPU memory sampler panicked"))?;
+    let peak_process_bytes = baseline_free.saturating_sub(minimum_free.load(Ordering::Relaxed));
+    eprintln!(
+        "gpu_memory total_bytes={} baseline_free_bytes={} peak_process_bytes={} peak_process_gib={:.3}",
+        total_device_bytes,
+        baseline_free,
+        peak_process_bytes,
+        peak_process_bytes as f64 / (1_u64 << 30) as f64,
+    );
+    eprintln!(
+        "real_complete_proof={} bytes={} online_seconds={:.6} output={}",
+        if self_check { "VERIFIED" } else { "WRITTEN" },
+        canonical.len(),
+        online_seconds,
+        output_path.display()
+    );
+    Ok(())
+}
+
+/// Standalone qualification checks on the finished proof: canonical codec,
+/// CPU verification and mutation rejection. Returns the online seconds measured
+/// right after verification. Server mode skips this; its node verifies the proof.
+fn self_check_complete_proof(
+    statement: ForgeMatrixV4TranscriptStatement,
+    cpu_fixed: [CpuDigest; 3],
+    base_input: &[u8],
+    canonical: &[u8],
+    online_started: Instant,
+) -> Result<f64> {
+    let decoded = decode_forgematrix_v4_transparent_proof(canonical)?;
     ensure!(
         encode_forgematrix_v4_transparent_proof(&decoded)? == canonical,
         "complete proof codec is not canonical"
@@ -707,7 +1105,7 @@ fn prove_complete_proof(
         decode_forgematrix_v4_transparent_proof(&canonical[..canonical.len() - 1]).is_err(),
         "truncated complete proof was accepted"
     );
-    let mut changed_bytes = canonical.clone();
+    let mut changed_bytes = canonical.to_vec();
     let last = changed_bytes.len() - 1;
     changed_bytes[last] ^= 1;
     ensure!(
@@ -720,35 +1118,16 @@ fn prove_complete_proof(
         "mutated complete-proof byte was accepted"
     );
     eprintln!("complete_mutations=REJECTED final,matrix,opening,truncation,byte");
-    std::fs::write(output_path, &canonical)?;
-    sampling.store(false, Ordering::Relaxed);
-    sampling_thread
-        .join()
-        .map_err(|_| anyhow::anyhow!("GPU memory sampler panicked"))?;
-    let peak_process_bytes = baseline_free.saturating_sub(minimum_free.load(Ordering::Relaxed));
-    eprintln!(
-        "gpu_memory total_bytes={} baseline_free_bytes={} peak_process_bytes={} peak_process_gib={:.3}",
-        total_device_bytes,
-        baseline_free,
-        peak_process_bytes,
-        peak_process_bytes as f64 / (1_u64 << 30) as f64,
-    );
-    eprintln!(
-        "real_complete_proof=VERIFIED bytes={} online_seconds={:.6} output={}",
-        canonical.len(),
-        online_seconds,
-        output_path.display()
-    );
-    Ok(())
+    Ok(online_seconds)
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn prove_bank_relations(
+fn prove_bank_relations<'a>(
     bank: usize,
     statement: ForgeMatrixV4TranscriptStatement,
     base_input: &[u8],
     encoded_bank: &[u8],
-    dynamic_values: &[Felt],
+    resident: Option<&'a DeviceBuffer<u8>>,
     dynamic: JaggedTraceMle<Felt, TaskScope>,
     boundary_activation: &[Felt],
     cpu_challenger: &mut cmfd_consensus::forgematrix_v4_basefold::ForgeMatrixV4Challenger,
@@ -758,12 +1137,18 @@ fn prove_bank_relations(
     [ForgeMatrixV4RelationRepetitionProof; 2],
     Vec<CpuOpeningClaim>,
     Vec<CpuOpeningClaim>,
-    DeviceBuffer<u8>,
+    DeviceBank<'a>,
     JaggedTraceMle<Felt, TaskScope>,
 )> {
     let upload_started = Instant::now();
-    let encoded_device = DeviceBuffer::from_host_slice(encoded_bank, scope)?;
-    scope.synchronize_blocking()?;
+    let encoded_device = match resident {
+        Some(buffer) => DeviceBank::Resident(buffer),
+        None => {
+            let uploaded = DeviceBuffer::from_host_slice(encoded_bank, scope)?;
+            scope.synchronize_blocking()?;
+            DeviceBank::Owned(uploaded)
+        }
+    };
     eprintln!(
         "bank={bank} relation_upload_seconds={:.6}",
         upload_started.elapsed().as_secs_f64()
@@ -816,7 +1201,7 @@ fn prove_bank_relations(
         gpu_challenger.observe_ext_element(mask_evaluation);
         let matrix_claim = preactivation_evaluation - mask_evaluation;
 
-        let weights = reduce_weights(&encoded_device, &gpu_matrix_point.2, scope)?;
+        let weights = reduce_weights(encoded_device.get(), &gpu_matrix_point.2, scope)?;
         let boundary = reduce_initial_activation(boundary_activation, &gpu_matrix_point.1);
         let mut input_values = Vec::with_capacity(LAYERS * WIDTH);
         input_values.extend_from_slice(&boundary);
@@ -959,20 +1344,14 @@ fn prove_bank_relations(
         );
         observe_bytes(gpu_challenger, CUBIC_PROOF_DOMAIN);
         let cubic_started = Instant::now();
-        let preactivation = dynamic_values[..BANK_VALUES]
-            .par_iter()
-            .map(|value| Ext::from_base(*value))
-            .collect::<Vec<_>>();
-        let next_activation = dynamic_values[BANK_VALUES..]
-            .par_iter()
-            .map(|value| Ext::from_base(*value))
-            .collect::<Vec<_>>();
+        let preactivation = lift_dynamic_half(&dynamic_tensor, 0, scope)?;
+        let next_activation = lift_dynamic_half(&dynamic_tensor, BANK_VALUES, scope)?;
         let equality: Mle<Ext, TaskScope> = DevicePoint::from_host(&gpu_cubic_point, scope)?
             .partial_lagrange()
             .into();
         let (cubic_sumcheck, cubic_endpoints) = cubic_transition_sumcheck(
-            upload_ext(preactivation, scope),
-            upload_ext(next_activation, scope),
+            preactivation,
+            next_activation,
             equality,
             &mut *gpu_challenger,
             Ext::zero(),
@@ -1134,6 +1513,34 @@ fn reduce_batches(
     }
     scope.synchronize_blocking()?;
     Ok(result.to_host()?)
+}
+
+/// Lifts half of the device-resident base-field dynamic trace (pre-activations at offset 0,
+/// next activations at `BANK_VALUES`) into an extension-field MLE on the GPU.
+///
+/// A width-one dot with `Ext::one()` writes `[x, 0, 0, 0]` for each canonical Montgomery word
+/// `x`, which are the same words the host `Ext::from_base` lift used to upload. The cubic
+/// sumcheck inputs, and therefore the transcript and proof, are unchanged; this only removes
+/// a 2 GiB host conversion and pageable upload per repetition.
+fn lift_dynamic_half(
+    dynamic: &TensorView<'_, Felt, TaskScope>,
+    offset: usize,
+    scope: &TaskScope,
+) -> Result<Mle<Ext, TaskScope>> {
+    ensure!(
+        offset + BANK_VALUES <= dynamic.total_len(),
+        "dynamic trace lift is out of range"
+    );
+    let one = DeviceTensor::from_host(&Tensor::from(vec![Ext::one()]), scope)?;
+    let view = unsafe {
+        TensorView::from_raw_parts(
+            dynamic.as_ptr().add(offset),
+            Dimensions::try_from([1, BANK_VALUES])?,
+            scope.clone(),
+        )
+    };
+    let lifted = dot_along_dim_view(view, one.as_view(), 0);
+    Ok(Mle::new(lifted.reshape([1, BANK_VALUES])))
 }
 
 fn reduce_weights(

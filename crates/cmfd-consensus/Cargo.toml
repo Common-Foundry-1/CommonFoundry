@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[build-dependencies]
+autocfg = "1.5"
+
 [dependencies]
 anyhow.workspace = true
 ark-bls12-381 = { version = "=0.5.0", optional = true }
@@ -26,6 +29,8 @@ fs2 = { workspace = true, optional = true }
 getrandom.workspace = true
 hex.workspace = true
 k256.workspace = true
+matrixmultiply = { version = "=0.3.11", optional = true }
+miniz_oxide = { version = "=0.8.9", optional = true }
 primitive-types.workspace = true
 p3-blake3 = { version = "=0.6.3", optional = true }
 p3-blake3-air = { version = "=0.6.3", optional = true }
@@ -81,6 +86,9 @@ dory-bls12-381-prototype = [
 dory-v3-consensus-adapter = ["dory-bls12-381-prototype", "whir-prototype"]
 dory-opening-prototype = ["dep:ark-serialize", "dep:dory-pcs"]
 gpu-proof-prover = ["whir-prototype", "dep:cmfd-proof-accel", "dep:fs2"]
+forgematrix-v4-executor = ["dep:matrixmultiply", "dep:windows-sys", "dep:libc"]
+# Sparse work rules for tests and local qualification; never in a release build.
+work-rule-test-support = []
 forgematrix-v4-verifier = [
     "dep:slop-algebra",
     "dep:slop-basefold",
@@ -91,6 +99,16 @@ forgematrix-v4-verifier = [
     "dep:slop-sumcheck",
     "dep:slop-tensor",
 ]
+direct-proof-testnet = [
+    "forgematrix-v4-verifier",
+    "forgematrix-v4-executor",
+    "dep:bincode",
+    "dep:miniz_oxide",
+]
+direct-proof-testnet-audit = ["direct-proof-testnet"]
+# Compile the shared compact codec and the pinned height-aware mainnet rules.
+# This does not select the node's separate compact-testnet network profile.
+compact-mainnet = ["direct-proof-testnet"]
 production-whir-candidate = ["whir-prototype"]
 remainder-prototype = [
     "dep:bincode",
@@ -139,6 +157,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_Memory",
     "Win32_System_WindowsProgramming",
 ], optional = true }
 
@@ -152,6 +171,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "cmfd-consensus"
 path = "src/main.rs"
+
+[[example]]
+name = "forgematrix_v4_execute"
+required-features = ["forgematrix-v4-executor", "forgematrix-v4-verifier"]
 
 [[example]]
 name = "forgematrix_v4_fixed_record"

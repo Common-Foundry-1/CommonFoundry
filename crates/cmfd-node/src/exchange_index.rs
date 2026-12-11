@@ -6,13 +6,13 @@
 //! instance and chain revision.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use blake3::Hasher;
-use cmfd_consensus::{Block, OutputLock};
+use cmfd_consensus::OutputLock;
 use k256::schnorr::VerifyingKey;
 use thiserror::Error;
 
@@ -32,6 +32,14 @@ pub(crate) const MAX_WATCH_LABEL_BYTES: usize = 128;
 pub(crate) const MAX_WATCH_REGISTRATION_BATCH: usize = 1_000;
 
 const MAX_INDEXED_CHAIN_BLOCKS: usize = 4_000_000;
+/// Registration reads only the blocks the node's address history lists for
+/// the new keys, so a block arriving mid-read is rare and simply retried.
+const REGISTRATION_ATTEMPTS: usize = 3;
+/// Blocks read per incremental synchronize pass. Each pass persists before
+/// the next starts, so an index that fell far behind (a slow restart, a client
+/// that stopped polling) catches up across calls instead of re-reading the
+/// whole gap on every call and losing it to the next block.
+const MAX_BLOCKS_PER_SYNCHRONIZE: usize = 64;
 const MAX_EXCHANGE_INDEX_BYTES: usize = 512 * 1024 * 1024;
 const SNAPSHOT_MAGIC: [u8; 8] = *b"CMFDEXI\0";
 const MARKER_MAGIC: [u8; 8] = *b"CMFDEXM\0";
@@ -79,6 +87,8 @@ pub(crate) enum ExchangeIndexError {
     InvalidPageLimit,
     #[error("the active chain changed while the exchange index was scanning")]
     ChainChanged,
+    #[error("indexed blocks above the validated height are not yet checked")]
+    WorkCheckPending,
     #[error(transparent)]
     Node(#[from] NodeError),
 }
@@ -101,13 +111,14 @@ impl ExchangeIndexError {
             Self::InvalidCursor => "deposit_cursor_ahead",
             Self::InvalidPageLimit => "invalid_deposit_event_page_limit",
             Self::ChainChanged => "exchange_index_chain_changed",
+            Self::WorkCheckPending => "work_check_pending",
             Self::Node(error) => error.client_error().code,
         }
     }
 
     pub(crate) fn retryable(&self) -> bool {
         match self {
-            Self::ChainChanged => true,
+            Self::ChainChanged | Self::WorkCheckPending => true,
             Self::Node(error) => error.client_error().retryable,
             _ => false,
         }
@@ -158,6 +169,7 @@ impl ExchangeIndexError {
             Self::ChainChanged => {
                 "active chain changed during the deposit scan; retry the request".to_owned()
             }
+            Self::WorkCheckPending => "this node indexed blocks above its validated height before it checked their work; registration waits until they are checked, retry later".to_owned(),
             Self::Node(error) => error.client_error().message,
         }
     }
@@ -399,6 +411,37 @@ impl ExchangeDepositIndex {
                 return Err(ExchangeIndexError::DuplicateBatchDestination);
             }
         }
+        // A block arriving during the short indexed read is retried here;
+        // an attempt that already persisted leaves nothing pending.
+        let mut attempt = 1;
+        loop {
+            match self.register_pending(shared, registrations) {
+                Err(ExchangeIndexError::ChainChanged) if attempt < REGISTRATION_ATTEMPTS => {
+                    attempt += 1;
+                }
+                result => break result?,
+            }
+        }
+
+        let watches = registrations
+            .iter()
+            .map(|registration| {
+                let stored = self
+                    .state
+                    .watches
+                    .get(&registration.label)
+                    .expect("validated batch registration must be present");
+                self.watch_view(&registration.label, stored)
+            })
+            .collect();
+        Ok(RegisterWatchDestinationsResult { watches })
+    }
+
+    fn register_pending(
+        &mut self,
+        shared: &Arc<Mutex<Node>>,
+        registrations: &[WatchDestinationRegistration],
+    ) -> Result<(), ExchangeIndexError> {
         self.synchronize(shared)?;
 
         let existing_destinations = self
@@ -425,11 +468,11 @@ impl ExchangeDepositIndex {
         }
 
         if !pending.is_empty() {
-            let plan = self.capture_registration_plan(shared)?;
             let watches = pending
                 .iter()
                 .map(|registration| (registration.destination, registration.label.clone()))
                 .collect::<BTreeMap<_, _>>();
+            let plan = self.capture_registration_plan(shared, watches.keys())?;
             let deposits = execute_deposit_scan(&plan, shared, &watches)?;
             let mut candidate = self.state.clone();
             let tip_height = indexed_tip_height(&plan.active_chain)?;
@@ -455,19 +498,7 @@ impl ExchangeDepositIndex {
             self.persist_candidate(candidate)?;
             self.recheck_shared_plan(shared, &plan)?;
         }
-
-        let watches = registrations
-            .iter()
-            .map(|registration| {
-                let stored = self
-                    .state
-                    .watches
-                    .get(&registration.label)
-                    .expect("validated batch registration must be present");
-                self.watch_view(&registration.label, stored)
-            })
-            .collect();
-        Ok(RegisterWatchDestinationsResult { watches })
+        Ok(())
     }
 
     pub(crate) fn get_watch_destination(
@@ -532,23 +563,52 @@ impl ExchangeDepositIndex {
     ) -> Result<ChainReadPlan, ExchangeIndexError> {
         let node = lock_node(shared)?;
         self.check_node_binding(&node)?;
-        let active_chain = checked_active_chain(&node)?;
+        let mut active_chain = checked_active_chain(&node, &self.state.indexed_chain)?;
         let common = common_prefix_len(&self.state.indexed_chain, &active_chain);
         let read_blocks = !self.state.watches.is_empty();
+        if read_blocks && active_chain.len() - common > MAX_BLOCKS_PER_SYNCHRONIZE {
+            active_chain.truncate(common + MAX_BLOCKS_PER_SYNCHRONIZE);
+        }
         capture_chain_plan(&node, active_chain, common, read_blocks)
     }
 
-    fn capture_registration_plan(
+    /// Plans the active-history read for new watches. The node's full-history
+    /// address index lists every retained block with a key output to (or key
+    /// spend by) each destination, so only those blocks are read; a fresh key
+    /// reads none.
+    fn capture_registration_plan<'a>(
         &self,
         shared: &Arc<Mutex<Node>>,
+        destinations: impl Iterator<Item = &'a [u8; 32]>,
     ) -> Result<ChainReadPlan, ExchangeIndexError> {
         let node = lock_node(shared)?;
         self.check_node_binding(&node)?;
-        let active_chain = checked_active_chain(&node)?;
+        let active_chain = checked_active_chain(&node, &self.state.indexed_chain)?;
         if active_chain != self.state.indexed_chain {
             return Err(ExchangeIndexError::ChainChanged);
         }
-        capture_chain_plan(&node, active_chain, 1, true)
+        // A new watch would scan held blocks above the validated height, and
+        // the index would never rescan them for it once they are checked.
+        if active_chain.len() > served_chain_length(&node) {
+            return Err(ExchangeIndexError::WorkCheckPending);
+        }
+        let served_length = u64::try_from(active_chain.len())
+            .map_err(|_| ExchangeIndexError::Capacity("indexed chain"))?;
+        let mut positions = BTreeSet::new();
+        for destination in destinations {
+            for height in node
+                .index
+                .addresses
+                .active_heights(destination, &node.index)
+                .filter(|height| *height < served_length)
+            {
+                positions.insert(
+                    usize::try_from(height)
+                        .map_err(|_| ExchangeIndexError::Capacity("indexed chain"))?,
+                );
+            }
+        }
+        capture_chain_plan_at(&node, active_chain, positions)
     }
 
     fn check_node_binding(&self, node: &Node) -> Result<(), ExchangeIndexError> {
@@ -565,11 +625,13 @@ impl ExchangeDepositIndex {
         Ok(())
     }
 
+    /// The planned chain must still be a prefix of the active chain: blocks
+    /// appended behind it while the plan was read do not change what was
+    /// read, a reorganization of any planned block does.
     fn recheck_plan(&self, node: &Node, plan: &ChainReadPlan) -> Result<(), ExchangeIndexError> {
         self.check_node_binding(node)?;
         if node.instance_id != plan.node_instance_id
-            || node.chain_revision != plan.chain_revision
-            || node.index.active_chain != plan.active_chain
+            || !node.index.active_chain.starts_with(&plan.active_chain)
         {
             return Err(ExchangeIndexError::ChainChanged);
         }
@@ -699,26 +761,45 @@ struct PlannedBlock {
 
 struct ChainReadPlan {
     node_instance_id: u64,
-    chain_revision: u64,
     active_chain: Vec<[u8; 32]>,
     blocks: Vec<PlannedBlock>,
-    log: Option<File>,
+    log: Option<crate::LogReadHandle>,
     log_path: PathBuf,
     network_id: [u8; 32],
     require_v2: bool,
 }
 
-fn checked_active_chain(node: &Node) -> Result<Vec<[u8; 32]>, ExchangeIndexError> {
+/// The number of active blocks, from the virtual genesis, the exchange RPC
+/// serves: up to the validated height on a network with a work rule.
+fn served_chain_length(node: &Node) -> usize {
+    usize::try_from(node.exchange_served_cap())
+        .unwrap_or(usize::MAX)
+        .saturating_add(1)
+        .min(node.index.active_chain.len())
+}
+
+/// The chain the index follows, given the chain it has indexed. It advances
+/// only along the served chain. Indexed blocks above the validated height
+/// that are still active are held: they are neither removed nor extended
+/// until they are checked, so a validated height that falls behind (a
+/// restart, a revocation) does not retract deposits. A reorganization still
+/// removes the blocks it replaced.
+fn checked_active_chain(
+    node: &Node,
+    indexed_chain: &[[u8; 32]],
+) -> Result<Vec<[u8; 32]>, ExchangeIndexError> {
     if node.index.active_chain.is_empty() || node.index.active_chain[0] != node.params.genesis_hash
     {
         return Err(ExchangeIndexError::Node(NodeError::CorruptLog(
             "active chain is missing its virtual genesis".to_owned(),
         )));
     }
-    if node.index.active_chain.len() > MAX_INDEXED_CHAIN_BLOCKS {
+    let length =
+        served_chain_length(node).max(common_prefix_len(indexed_chain, &node.index.active_chain));
+    if length > MAX_INDEXED_CHAIN_BLOCKS {
         return Err(ExchangeIndexError::Capacity("indexed chain"));
     }
-    Ok(node.index.active_chain.clone())
+    Ok(node.index.active_chain[..length].to_vec())
 }
 
 fn capture_chain_plan(
@@ -732,37 +813,53 @@ fn capture_chain_plan(
             "chain scan starts above the captured tip",
         ));
     }
+    let end = if read_blocks {
+        active_chain.len()
+    } else {
+        start
+    };
+    capture_chain_plan_at(node, active_chain, start..end)
+}
+
+/// Plans authenticated reads of the given active-chain positions, ascending.
+fn capture_chain_plan_at(
+    node: &Node,
+    active_chain: Vec<[u8; 32]>,
+    positions: impl IntoIterator<Item = usize>,
+) -> Result<ChainReadPlan, ExchangeIndexError> {
     let mut blocks = Vec::new();
-    if read_blocks {
-        blocks.reserve(active_chain.len().saturating_sub(start));
-        for (position, block_id) in active_chain.iter().copied().enumerate().skip(start) {
-            if position == 0 {
-                continue;
-            }
-            let indexed = node.index.blocks.get(&block_id).ok_or_else(|| {
-                ExchangeIndexError::Node(NodeError::CorruptLog(
-                    "active exchange scan refers to an absent block".to_owned(),
-                ))
-            })?;
-            let height = u64::try_from(position)
-                .map_err(|_| ExchangeIndexError::Capacity("indexed chain"))?;
-            if indexed.block_id() != block_id || indexed.height() != height {
-                return Err(ExchangeIndexError::Node(NodeError::CorruptLog(
-                    "active exchange scan block metadata is inconsistent".to_owned(),
-                )));
-            }
-            blocks.push(PlannedBlock {
-                height,
-                block_id,
-                locator: indexed.locator,
-            });
+    for position in positions {
+        if position == 0 {
+            continue;
         }
+        let block_id = *active_chain
+            .get(position)
+            .ok_or(ExchangeIndexError::Corrupt(
+                "chain scan position is above the captured tip",
+            ))?;
+        let indexed = node.index.blocks.get(&block_id).ok_or_else(|| {
+            ExchangeIndexError::Node(NodeError::CorruptLog(
+                "active exchange scan refers to an absent block".to_owned(),
+            ))
+        })?;
+        let height =
+            u64::try_from(position).map_err(|_| ExchangeIndexError::Capacity("indexed chain"))?;
+        if indexed.block_id() != block_id || indexed.height() != height {
+            return Err(ExchangeIndexError::Node(NodeError::CorruptLog(
+                "active exchange scan block metadata is inconsistent".to_owned(),
+            )));
+        }
+        blocks.push(PlannedBlock {
+            height,
+            block_id,
+            locator: indexed.locator,
+        });
     }
     let log_path = node.data_dir.join(BLOCK_LOG_FILE);
     let log = if blocks.is_empty() {
         None
     } else {
-        Some(node.log.try_clone().map_err(|source| {
+        Some(node.clone_log_for_read().map_err(|source| {
             ExchangeIndexError::Node(super::io_error(
                 "clone retained block log for exchange deposit scan",
                 &log_path,
@@ -772,7 +869,6 @@ fn capture_chain_plan(
     };
     Ok(ChainReadPlan {
         node_instance_id: node.instance_id,
-        chain_revision: node.chain_revision,
         active_chain,
         blocks,
         log,
@@ -862,7 +958,7 @@ fn reconcile_state(
 fn collect_block_deposits(
     deposits: &mut Vec<ActiveDeposit>,
     watches: &BTreeMap<[u8; 32], String>,
-    block: &Block,
+    block: &crate::StoredBlock,
 ) -> Result<(), ExchangeIndexError> {
     let block_hash = block.block_id();
     let block_height = block.challenge.height;
@@ -1033,7 +1129,7 @@ fn validate_label(label: &str) -> Result<(), ExchangeIndexError> {
 }
 
 fn validate_destination(destination: [u8; 32]) -> Result<(), ExchangeIndexError> {
-    VerifyingKey::from_bytes(&destination)
+    VerifyingKey::from_slice(&destination)
         .map(|_| ())
         .map_err(|_| ExchangeIndexError::InvalidDestination)
 }
@@ -1607,7 +1703,7 @@ fn persist_slot(path: &Path, bytes: &[u8]) -> Result<(), ExchangeIndexError> {
             .map_err(|source| index_io("write exchange deposit index", &temporary, source))?;
         file.sync_all()
             .map_err(|source| index_io("sync exchange deposit index", &temporary, source))?;
-        publish_snapshot(&temporary, path)
+        publish_snapshot(&file, &temporary, path)
             .map_err(|source| index_io("publish exchange deposit index", path, source))?;
         sync_parent_directory(path)
             .map_err(|error| node_io_as_index(error, "sync exchange deposit index directory", path))
@@ -1618,42 +1714,20 @@ fn persist_slot(path: &Path, bytes: &[u8]) -> Result<(), ExchangeIndexError> {
     result
 }
 
+/// Renames the synced temporary file over the slot in one step, then flushes
+/// it through its still-open handle, so the file and its new name are
+/// committed before this returns. std renames over a slot another handle
+/// holds open (a virus scan, a backup tool), which `MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING` refuses with error 5; this is the publish of
+/// the startup snapshot slots (startup_snapshot.rs `publish_slot`).
 #[cfg(windows)]
-fn publish_snapshot(temporary: &Path, path: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-
-    let temporary = temporary
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let path = path
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    // SAFETY: both arguments are valid, NUL-terminated UTF-16 paths for the
-    // duration of the call. The flags request atomic replacement plus a
-    // write-through publication before success is reported.
-    if unsafe {
-        MoveFileExW(
-            temporary.as_ptr(),
-            path.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    } == 0
-    {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+fn publish_snapshot(file: &fs::File, temporary: &Path, path: &Path) -> io::Result<()> {
+    fs::rename(temporary, path)?;
+    file.sync_all()
 }
 
 #[cfg(not(windows))]
-fn publish_snapshot(temporary: &Path, path: &Path) -> io::Result<()> {
+fn publish_snapshot(_file: &fs::File, temporary: &Path, path: &Path) -> io::Result<()> {
     fs::rename(temporary, path)
 }
 
@@ -1787,19 +1861,24 @@ mod tests {
 
     use super::*;
     use crate::{DEFAULT_MINING_ATTEMPTS, DEVNET_PROFILE, unix_time_seconds};
+    use cmfd_consensus::Block;
 
     static NEXT_TEST_DIRECTORY: AtomicU64 = AtomicU64::new(1);
 
     fn test_dir(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
+        let dir = std::env::temp_dir().join(format!(
             "cmfd-exchange-index-{label}-{}-{}",
             std::process::id(),
             NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed)
-        ))
+        ));
+        // A directory left by an earlier run under the same process id
+        // would hold its index.
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
     }
 
     fn random_destination() -> [u8; 32] {
-        k256::schnorr::SigningKey::random(&mut k256::elliptic_curve::rand_core::OsRng)
+        <k256::schnorr::SigningKey as k256::elliptic_curve::Generate>::generate()
             .verifying_key()
             .to_bytes()
             .into()
@@ -1868,6 +1947,64 @@ mod tests {
             coinbase,
             transactions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn registration_reads_only_blocks_that_touch_the_new_keys() {
+        let path = test_dir("indexed-history");
+        let now = unix_time_seconds().unwrap();
+        let mut node = Node::open_with_profile(&path, DEVNET_PROFILE).unwrap();
+        let paid = random_destination();
+        let other = node.wallet_destination();
+        for (offset, destination) in [other, paid, other, paid].into_iter().enumerate() {
+            node.mine_once(destination, now + offset as u64, DEFAULT_MINING_ATTEMPTS)
+                .unwrap();
+        }
+        let shared = Arc::new(Mutex::new(node));
+        let mut index = ExchangeDepositIndex::open_and_sync(&shared).unwrap();
+
+        let fresh = random_destination();
+        let plan = index
+            .capture_registration_plan(&shared, [fresh].iter())
+            .unwrap();
+        assert!(plan.blocks.is_empty(), "a fresh key must not read history");
+        let plan = index
+            .capture_registration_plan(&shared, [paid, fresh].iter())
+            .unwrap();
+        assert_eq!(
+            plan.blocks
+                .iter()
+                .map(|block| block.height)
+                .collect::<Vec<_>>(),
+            vec![2, 4]
+        );
+
+        index
+            .register_watch_destinations(
+                &shared,
+                &[
+                    WatchDestinationRegistration {
+                        label: "paid".to_owned(),
+                        destination: paid,
+                    },
+                    WatchDestinationRegistration {
+                        label: "fresh".to_owned(),
+                        destination: fresh,
+                    },
+                ],
+            )
+            .unwrap();
+        let page = index.get_deposit_events(0, 100).unwrap();
+        assert_eq!(
+            page.events
+                .iter()
+                .map(|event| (event.deposit.label.as_str(), event.deposit.block_height))
+                .collect::<Vec<_>>(),
+            vec![("paid", 2), ("paid", 4)]
+        );
+        drop(index);
+        drop(shared);
+        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
@@ -2353,6 +2490,115 @@ mod tests {
     }
 
     #[test]
+    fn synchronize_catches_up_in_bounded_persisted_passes() {
+        let path = test_dir("bounded-catch-up");
+        let watched = random_destination();
+        let node = Node::open_with_profile(&path, DEVNET_PROFILE).unwrap();
+        let shared = Arc::new(Mutex::new(node));
+        let mut index = ExchangeDepositIndex::open_and_sync(&shared).unwrap();
+        index
+            .register_watch_destination(&shared, "account-001", watched)
+            .unwrap();
+        let generation = index.state.generation;
+        // Nobody polls while the chain grows well past one pass.
+        let behind = 2 * MAX_BLOCKS_PER_SYNCHRONIZE + 5;
+        let now = unix_time_seconds().unwrap();
+        {
+            let mut node = shared.lock().unwrap();
+            for offset in 0..behind as u64 {
+                node.mine_once(watched, now + offset, DEFAULT_MINING_ATTEMPTS)
+                    .unwrap();
+            }
+        }
+        let pass = MAX_BLOCKS_PER_SYNCHRONIZE as u64;
+
+        // Each call indexes at most one pass and persists it before returning.
+        let first = index.synchronize(&shared).unwrap();
+        assert_eq!(first.indexed_tip_height, pass);
+        assert_eq!(first.high_watermark, pass);
+        assert_eq!(index.state.generation, generation + 1);
+        let second = index.synchronize(&shared).unwrap();
+        assert_eq!(second.indexed_tip_height, 2 * pass);
+        assert_eq!(index.state.generation, generation + 2);
+        let third = index.synchronize(&shared).unwrap();
+        assert_eq!(third.indexed_tip_height, behind as u64);
+        assert_eq!(third.high_watermark, behind as u64);
+        assert_eq!(index.state.generation, generation + 3);
+        // Caught up: a further call reads nothing and persists nothing.
+        assert_eq!(
+            index.synchronize(&shared).unwrap().indexed_tip_height,
+            behind as u64
+        );
+        assert_eq!(index.state.generation, generation + 3);
+        let page = index.get_deposit_events(0, MAX_DEPOSIT_EVENT_PAGE).unwrap();
+        assert_eq!(
+            page.events
+                .iter()
+                .map(|event| event.deposit.block_height)
+                .collect::<Vec<_>>(),
+            (1..=behind as u64).collect::<Vec<_>>()
+        );
+
+        drop(index);
+        drop(shared);
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn recheck_accepts_blocks_appended_behind_the_plan_but_not_a_reorganization() {
+        let path = test_dir("recheck-prefix");
+        let watched = random_destination();
+        let other = random_destination();
+        let node = Node::open_with_profile(&path, DEVNET_PROFILE).unwrap();
+        let genesis = node.params.genesis_hash;
+        let t1 = DEVNET_PROFILE.virtual_genesis_timestamp + 60;
+        let t2 = t1 + 60;
+        let t3 = t2 + 60;
+        let shared = Arc::new(Mutex::new(node));
+        let mut index = ExchangeDepositIndex::open_and_sync(&shared).unwrap();
+        index
+            .register_watch_destination(&shared, "account-001", watched)
+            .unwrap();
+        let a1 = {
+            let mut node = shared.lock().unwrap();
+            let a1 = mined_child_to(&node, genesis, t1, watched);
+            node.submit_block(a1.clone(), t1).unwrap();
+            a1
+        };
+
+        // Plan the read of a1, then let the chain grow behind it.
+        let plan = index.capture_incremental_plan(&shared).unwrap();
+        assert_eq!(plan.active_chain, vec![genesis, a1.block_id()]);
+        {
+            let mut node = shared.lock().unwrap();
+            let a2 = mined_child_to(&node, a1.block_id(), t2, other);
+            node.submit_block(a2, t2).unwrap();
+        }
+        index.recheck_shared_plan(&shared, &plan).unwrap();
+
+        // A reorganization that replaces a planned block invalidates the plan.
+        {
+            let mut node = shared.lock().unwrap();
+            let b1 = mined_child_to(&node, genesis, t1, other);
+            node.submit_block(b1.clone(), t1).unwrap();
+            let b2 = mined_child_to(&node, b1.block_id(), t2, other);
+            node.submit_block(b2.clone(), t2).unwrap();
+            let b3 = mined_child_to(&node, b2.block_id(), t3, other);
+            node.submit_block(b3, t3).unwrap();
+        }
+        assert!(matches!(
+            index.recheck_shared_plan(&shared, &plan),
+            Err(ExchangeIndexError::ChainChanged)
+        ));
+        // The next synchronize follows the reorganization normally.
+        assert_eq!(index.synchronize(&shared).unwrap().indexed_tip_height, 3);
+
+        drop(index);
+        drop(shared);
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
     fn event_pages_are_stable_exclusive_and_bounded_by_the_high_watermark() {
         let genesis = [1_u8; 32];
         let block = [2_u8; 32];
@@ -2507,6 +2753,36 @@ mod tests {
         ));
 
         drop(shared);
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn a_slot_publish_replaces_a_slot_another_handle_holds_open() {
+        let path = test_dir("publish-open");
+        fs::create_dir_all(&path).unwrap();
+        let slot = snapshot_path(&path, 0);
+        persist_slot(&slot, b"first").unwrap();
+        // A virus scan or a backup tool reading the old slot.
+        let reader = fs::File::open(&slot).unwrap();
+        persist_slot(&slot, b"second").unwrap();
+        drop(reader);
+        assert_eq!(fs::read(&slot).unwrap(), b"second");
+        let names = || {
+            let mut names: Vec<_> = fs::read_dir(&path)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(), [format!("{EXCHANGE_INDEX_FILE_PREFIX}.0.bin")]);
+        // A publish that cannot replace its target keeps the target and
+        // removes its temporary.
+        let blocked = snapshot_path(&path, 1);
+        fs::create_dir(&blocked).unwrap();
+        assert!(persist_slot(&blocked, b"third").is_err());
+        assert!(blocked.is_dir());
+        assert_eq!(names().len(), 2);
         let _ = fs::remove_dir_all(path);
     }
 }

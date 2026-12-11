@@ -19,19 +19,59 @@ use cmfd_consensus::{
     decode_block, decode_transaction, encode_block, encode_transaction,
     max_block_bytes_for_network, merkle_root,
 };
-use k256::elliptic_curve::rand_core::{OsRng, RngCore};
 use thiserror::Error;
 
 pub const PEER_MAGIC: [u8; 4] = *b"CMFP";
 pub const PEER_PROTOCOL_VERSION: u16 = 4;
+/// Version 4 plus DEFLATE-compressed block frames. Every node accepts frames
+/// of both versions; a node sends version 5 only to peers it knows accept it
+/// (its configured static peers and peers that already sent it version 5),
+/// because a version-4 peer treats any unknown version as a protocol
+/// violation.
+pub const PEER_PROTOCOL_VERSION_COMPRESSED: u16 = 5;
 pub const PEER_FRAME_HEADER_BYTES: usize = 20;
 pub const MAX_PEER_PAYLOAD_BYTES: usize = MAX_BLOCK_BYTES;
 pub const MAX_HEADER_LOCATORS: usize = 32;
+
+/// Operational opt-in for a corroborating headers query, not a block download.
+/// Old peers ignore this unknown locator and use the real locators after it.
+/// Keeping the existing GetHeaders/Inventory encoding avoids an unknown-message
+/// failure or a consensus identity change during a rolling upgrade.
+pub(crate) fn header_inventory_marker() -> [u8; 32] {
+    blake3::derive_key(
+        "CommonFoundry/P2P/HeaderInventory/Locator/v1",
+        b"headers-only",
+    )
+}
+
+pub(crate) fn corroboration_locator(locator: &[[u8; 32]]) -> Vec<[u8; 32]> {
+    let marker = header_inventory_marker();
+    let mut real = Vec::new();
+    for id in locator {
+        if *id != marker && !real.contains(id) {
+            real.push(*id);
+        }
+    }
+    if real.len() >= MAX_HEADER_LOCATORS {
+        let last = *real.last().expect("nonempty locator");
+        real.truncate(MAX_HEADER_LOCATORS - 2);
+        real.push(last);
+    }
+    let mut result = Vec::with_capacity(real.len() + 1);
+    result.push(marker);
+    result.extend(real);
+    result
+}
 pub const MAX_INVENTORY_ITEMS: usize = 1_024;
 pub const MAX_GOSSIP_PEERS: usize = 32;
 pub const MAX_CONFIGURED_PEERS: usize = 64;
 pub const MAX_MESSAGES_PER_PEER: u64 = 4_096;
 pub const MAX_BYTES_PER_PEER: u64 = 64 * 1024 * 1024;
+/// Block frames (`Block`, `SubmitBlock` and their compressed forms) are
+/// counted per session instead of against the byte budget: one block is
+/// already a third of that budget, which held every sync session to a single
+/// block and made initial sync a session-per-block crawl.
+pub const MAX_BLOCKS_PER_SESSION: u64 = 16;
 pub const MAX_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const MAX_TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -80,6 +120,11 @@ pub const MINING_TEMPLATE_KIND: u8 = 13;
 // ordinary synchronization remains compatible during a rolling upgrade.
 pub const GET_PEERS_KIND: u8 = 14;
 pub const PEERS_KIND: u8 = 15;
+/// Version 5 only: `Block` and `SubmitBlock` carrying a DEFLATE-compressed
+/// canonical block encoding (about 30% smaller for ProductionV4 proofs).
+pub const COMPRESSED_BLOCK_KIND: u8 = 20;
+pub const COMPRESSED_SUBMIT_BLOCK_KIND: u8 = 21;
+const BLOCK_COMPRESSION_LEVEL: u32 = 6;
 
 const BLOCK_CHALLENGE_BYTES: usize = 32 + 32 + 32 + 8 + 8 + 32;
 
@@ -99,6 +144,48 @@ pub struct PeerHello {
     pub height: u64,
     /// Canonical unsigned U512 chain work, encoded most-significant byte first.
     pub cumulative_work: ChainWork,
+}
+
+pub(crate) fn scheduled_peer_fingerprint(
+    network_id: [u8; 32],
+    current: [u8; 32],
+    height: u64,
+) -> [u8; 32] {
+    #[cfg(feature = "compact-mainnet")]
+    {
+        use cmfd_consensus::compact_mainnet_fork::*;
+        if network_id == COMPACT_MAINNET_NETWORK_ID
+            && current == CompactMainnetForkIdentity::pinned().fingerprint()
+            && height < COMPACT_MAINNET_ACTIVATION_HEIGHT
+        {
+            return COMPACT_MAINNET_PREDECESSOR_FINGERPRINT;
+        }
+    }
+    let _ = (network_id, height);
+    current
+}
+
+pub(crate) fn compatible_fork_hellos(local: &PeerHello, remote: &PeerHello) -> bool {
+    if local.network_id != remote.network_id {
+        return false;
+    }
+    #[cfg(feature = "compact-mainnet")]
+    {
+        use cmfd_consensus::compact_mainnet_fork::*;
+        if local.network_id == COMPACT_MAINNET_NETWORK_ID && remote.network_id == local.network_id {
+            let fork = CompactMainnetForkIdentity::pinned().fingerprint();
+            let known = |fingerprint| {
+                fingerprint == fork || fingerprint == COMPACT_MAINNET_PREDECESSOR_FINGERPRINT
+            };
+            if known(local.consensus_fingerprint) && known(remote.consensus_fingerprint) {
+                return (local.consensus_fingerprint != COMPACT_MAINNET_PREDECESSOR_FINGERPRINT
+                    || local.height < COMPACT_MAINNET_ACTIVATION_HEIGHT)
+                    && (remote.consensus_fingerprint != COMPACT_MAINNET_PREDECESSOR_FINGERPRINT
+                        || remote.height < COMPACT_MAINNET_ACTIVATION_HEIGHT);
+            }
+        }
+    }
+    local.consensus_fingerprint == remote.consensus_fingerprint
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,7 +300,15 @@ pub struct PeerLimits {
     pub total_timeout: Duration,
     pub max_peers: usize,
     pub max_messages_per_peer: u64,
+    /// Budget for every frame except block frames, which have their own count.
     pub max_bytes_per_peer: u64,
+    /// Block frames (sent or received) allowed in one session, in either
+    /// direction and whether requested or pushed. Bounds a session's transfer
+    /// at `max_blocks_per_session` blocks on top of the byte budget.
+    pub max_blocks_per_session: u64,
+    /// Send protocol version 5 (compressed block frames) to this peer. Only
+    /// set for peers known to accept it; see `PEER_PROTOCOL_VERSION_COMPRESSED`.
+    pub compress_blocks: bool,
 }
 
 impl Default for PeerLimits {
@@ -222,9 +317,13 @@ impl Default for PeerLimits {
             connect_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(10),
             total_timeout: Duration::from_secs(5 * 60),
-            max_peers: 16,
+            // Public seeds saturated at 16 concurrent sessions and silently
+            // refused honest peers. Per-IP limits still bound any one source.
+            max_peers: 64,
             max_messages_per_peer: 512,
             max_bytes_per_peer: 32 * 1024 * 1024,
+            max_blocks_per_session: MAX_BLOCKS_PER_SESSION,
+            compress_blocks: false,
         }
     }
 }
@@ -240,6 +339,8 @@ impl PeerLimits {
             || self.max_messages_per_peer > MAX_MESSAGES_PER_PEER
             || self.max_bytes_per_peer < MIN_SESSION_HANDSHAKE_BYTES
             || self.max_bytes_per_peer > MAX_BYTES_PER_PEER
+            || self.max_blocks_per_session == 0
+            || self.max_blocks_per_session > MAX_BLOCKS_PER_SESSION
             || self.connect_timeout > MAX_CONNECT_TIMEOUT
             || self.idle_timeout > MAX_IDLE_TIMEOUT
             || self.total_timeout > MAX_TOTAL_TIMEOUT
@@ -299,6 +400,8 @@ impl StaticPeerConfig {
 
 #[derive(Debug, Error)]
 pub enum PeerError {
+    #[error("peer frame allocation failed")]
+    AllocationFailed,
     #[error("peer frame is truncated: need {needed} bytes, have {remaining}")]
     Truncated { needed: usize, remaining: usize },
     #[error("peer frame magic is invalid")]
@@ -309,6 +412,8 @@ pub enum PeerError {
     NonZeroFlags,
     #[error("unknown peer message kind {0}")]
     UnknownKind(u8),
+    #[error("compressed block payload is corrupt or not canonical")]
+    CorruptCompressedBlock,
     #[error("peer address family or canonical encoding is invalid")]
     InvalidPeerAddressEncoding,
     #[error("peer discovery listening port must be nonzero")]
@@ -351,6 +456,11 @@ pub enum PeerError {
     SequenceExhausted,
     #[error("per-peer message or byte budget exhausted")]
     PeerBudgetExceeded,
+    /// A frame within its protocol size limit would exceed this session's
+    /// byte budget. Peers may run different valid budgets, so this ends the
+    /// session without implying that the frame stream was abusive.
+    #[error("per-peer session byte budget reached")]
+    PeerByteBudgetReached,
     #[error("peer limits are zero, unusable for a mutual hello, or exceed hard protocol bounds")]
     InvalidLimits,
     #[error(
@@ -371,6 +481,8 @@ pub enum PeerError {
     IdleTimeout,
     #[error("peer block-submission response exceeded its dedicated timeout")]
     SubmitBlockResponseTimeout,
+    #[error("peer did not resume after the bounded downloaded-block validation wait")]
+    BlockValidationWaitTimeout,
     #[error("peer connection was cancelled")]
     Cancelled,
     #[error("peer closed the connection")]
@@ -393,7 +505,7 @@ pub fn process_node_nonce() -> [u8; 32] {
     static NONCE: OnceLock<[u8; 32]> = OnceLock::new();
     *NONCE.get_or_init(|| {
         let mut nonce = [0_u8; 32];
-        OsRng.fill_bytes(&mut nonce);
+        getrandom::fill(&mut nonce).expect("OS randomness is unavailable");
         if nonce == [0; 32] {
             nonce[31] = 1;
         }
@@ -510,7 +622,21 @@ fn encode_peer_frame_for_network(
     frame: &PeerFrame,
     expected_network_id: [u8; 32],
 ) -> Result<Vec<u8>, PeerError> {
-    let (kind, payload) = encode_message(&frame.message)?;
+    encode_peer_frame_for_network_version(frame, expected_network_id, PEER_PROTOCOL_VERSION)
+}
+
+fn encode_peer_frame_for_network_version(
+    frame: &PeerFrame,
+    expected_network_id: [u8; 32],
+    version: u16,
+) -> Result<Vec<u8>, PeerError> {
+    if !matches!(
+        version,
+        PEER_PROTOCOL_VERSION | PEER_PROTOCOL_VERSION_COMPRESSED
+    ) {
+        return Err(PeerError::UnsupportedVersion(version));
+    }
+    let (kind, payload) = encode_message(&frame.message, version)?;
     let payload_limit = peer_payload_limit(kind, expected_network_id);
     if payload.len() > payload_limit {
         return Err(PeerError::PayloadTooLarge {
@@ -524,7 +650,7 @@ fn encode_peer_frame_for_network(
     })?;
     let mut encoded = Vec::with_capacity(PEER_FRAME_HEADER_BYTES + payload.len());
     encoded.extend_from_slice(&PEER_MAGIC);
-    encoded.extend_from_slice(&PEER_PROTOCOL_VERSION.to_le_bytes());
+    encoded.extend_from_slice(&version.to_le_bytes());
     encoded.push(kind);
     encoded.push(0);
     encoded.extend_from_slice(&frame.sequence.to_le_bytes());
@@ -537,6 +663,14 @@ pub fn decode_peer_frame(
     bytes: &[u8],
     expected_network_id: [u8; 32],
 ) -> Result<PeerFrame, PeerError> {
+    decode_peer_frame_with_version(bytes, expected_network_id).map(|(frame, _)| frame)
+}
+
+/// Decodes a version-4 or version-5 frame and reports which version it used.
+pub fn decode_peer_frame_with_version(
+    bytes: &[u8],
+    expected_network_id: [u8; 32],
+) -> Result<(PeerFrame, u16), PeerError> {
     if bytes.len() < PEER_FRAME_HEADER_BYTES {
         return Err(PeerError::Truncated {
             needed: PEER_FRAME_HEADER_BYTES,
@@ -547,7 +681,10 @@ pub fn decode_peer_frame(
         return Err(PeerError::InvalidMagic);
     }
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if version != PEER_PROTOCOL_VERSION {
+    if !matches!(
+        version,
+        PEER_PROTOCOL_VERSION | PEER_PROTOCOL_VERSION_COMPRESSED
+    ) {
         return Err(PeerError::UnsupportedVersion(version));
     }
     let kind = bytes[6];
@@ -580,19 +717,55 @@ pub fn decode_peer_frame(
     if bytes.len() > expected_len {
         return Err(PeerError::TrailingBytes(bytes.len() - expected_len));
     }
-    let message = decode_message(kind, &bytes[PEER_FRAME_HEADER_BYTES..], expected_network_id)?;
-    Ok(PeerFrame { sequence, message })
+    let message = decode_message(
+        kind,
+        &bytes[PEER_FRAME_HEADER_BYTES..],
+        expected_network_id,
+        version,
+    )?;
+    Ok((PeerFrame { sequence, message }, version))
 }
 
 fn peer_payload_limit(kind: u8, network_id: [u8; 32]) -> usize {
     match kind {
         TRANSACTION_KIND => MAX_TRANSACTION_BYTES,
-        BLOCK_KIND | SUBMIT_BLOCK_KIND => max_block_bytes_for_network(network_id),
+        BLOCK_KIND | SUBMIT_BLOCK_KIND | COMPRESSED_BLOCK_KIND | COMPRESSED_SUBMIT_BLOCK_KIND => {
+            max_block_bytes_for_network(network_id)
+        }
         _ => MAX_PEER_PAYLOAD_BYTES,
     }
 }
 
-fn encode_message(message: &PeerMessage) -> Result<(u8, Vec<u8>), PeerError> {
+fn compress_block_payload(block: &[u8]) -> Result<Vec<u8>, PeerError> {
+    let mut encoder = flate2::write::DeflateEncoder::new(
+        Vec::with_capacity(block.len() / 2),
+        flate2::Compression::new(BLOCK_COMPRESSION_LEVEL),
+    );
+    encoder
+        .write_all(block)
+        .and_then(|()| encoder.finish())
+        .map_err(|_| PeerError::CorruptCompressedBlock)
+}
+
+/// Inflates at most `max_bytes` of canonical block encoding; a payload that
+/// would inflate further is rejected before it is decoded.
+fn decompress_block_payload(payload: &[u8], max_bytes: usize) -> Result<Vec<u8>, PeerError> {
+    let mut block = Vec::new();
+    flate2::read::DeflateDecoder::new(payload)
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut block)
+        .map_err(|_| PeerError::CorruptCompressedBlock)?;
+    if block.len() > max_bytes {
+        return Err(PeerError::PayloadTooLarge {
+            actual: block.len(),
+            max: max_bytes,
+        });
+    }
+    Ok(block)
+}
+
+fn encode_message(message: &PeerMessage, version: u16) -> Result<(u8, Vec<u8>), PeerError> {
+    let compressed = version == PEER_PROTOCOL_VERSION_COMPRESSED;
     match message {
         PeerMessage::Hello(hello) => {
             validate_hello(hello)?;
@@ -625,6 +798,14 @@ fn encode_message(message: &PeerMessage) -> Result<(u8, Vec<u8>), PeerError> {
             Ok((INVENTORY_KIND, payload))
         }
         PeerMessage::GetBlock { block_id } => Ok((GET_BLOCK_KIND, block_id.to_vec())),
+        PeerMessage::Block(block) if compressed => Ok((
+            COMPRESSED_BLOCK_KIND,
+            compress_block_payload(&encode_block(block)?)?,
+        )),
+        PeerMessage::SubmitBlock(block) if compressed => Ok((
+            COMPRESSED_SUBMIT_BLOCK_KIND,
+            compress_block_payload(&encode_block(block)?)?,
+        )),
         PeerMessage::Block(block) => Ok((BLOCK_KIND, encode_block(block)?)),
         PeerMessage::SubmitBlock(block) => Ok((SUBMIT_BLOCK_KIND, encode_block(block)?)),
         PeerMessage::BlockSubmissionResult(result) => {
@@ -684,8 +865,26 @@ fn decode_message(
     kind: u8,
     payload: &[u8],
     expected_network_id: [u8; 32],
+    version: u16,
 ) -> Result<PeerMessage, PeerError> {
     match kind {
+        COMPRESSED_BLOCK_KIND | COMPRESSED_SUBMIT_BLOCK_KIND
+            if version == PEER_PROTOCOL_VERSION_COMPRESSED =>
+        {
+            let encoded = decompress_block_payload(
+                payload,
+                max_block_bytes_for_network(expected_network_id),
+            )?;
+            let block = decode_block(&encoded, expected_network_id)?;
+            if encode_block(&block)? != encoded {
+                return Err(PeerError::NonCanonicalBlock);
+            }
+            Ok(if kind == COMPRESSED_BLOCK_KIND {
+                PeerMessage::Block(block)
+            } else {
+                PeerMessage::SubmitBlock(block)
+            })
+        }
         HELLO_KIND => {
             let mut reader = PayloadReader::new(payload);
             let hello = PeerHello {
@@ -1193,7 +1392,12 @@ pub struct PeerSession {
     next_inbound_sequence: u64,
     messages_used: u64,
     bytes_used: u64,
+    block_frames_used: u64,
     limits: PeerLimits,
+    /// Version written on every outbound frame.
+    outbound_version: u16,
+    /// Version of the remote hello frame, once received.
+    remote_version: Option<u16>,
 }
 
 impl PeerSession {
@@ -1208,12 +1412,24 @@ impl PeerSession {
             next_inbound_sequence: 0,
             messages_used: 0,
             bytes_used: 0,
+            block_frames_used: 0,
             limits,
+            outbound_version: if limits.compress_blocks {
+                PEER_PROTOCOL_VERSION_COMPRESSED
+            } else {
+                PEER_PROTOCOL_VERSION
+            },
+            remote_version: None,
         })
     }
 
     pub fn limits(&self) -> PeerLimits {
         self.limits
+    }
+
+    /// The remote peer sent version-5 frames, so it accepts compressed blocks.
+    pub fn remote_compresses_blocks(&self) -> bool {
+        self.remote_version == Some(PEER_PROTOCOL_VERSION_COMPRESSED)
     }
 
     pub fn local_hello(&self) -> PeerHello {
@@ -1251,12 +1467,14 @@ impl PeerSession {
         let next_sequence = sequence
             .checked_add(1)
             .ok_or(PeerError::SequenceExhausted)?;
-        let encoded = encode_peer_frame_for_network(
+        let encoded = encode_peer_frame_for_network_version(
             &PeerFrame { sequence, message },
             self.local_hello.network_id,
+            self.outbound_version,
         )?;
-        self.ensure_budget(encoded.len())?;
-        self.charge(encoded.len());
+        let kind = frame_kind(&encoded);
+        self.ensure_budget(encoded.len(), kind)?;
+        self.charge(encoded.len(), kind);
         self.next_outbound_sequence = next_sequence;
         if sequence == 0 {
             self.hello_sent = true;
@@ -1265,8 +1483,9 @@ impl PeerSession {
     }
 
     pub fn accept_inbound(&mut self, bytes: &[u8]) -> Result<PeerMessage, PeerError> {
-        self.ensure_budget(bytes.len())?;
-        let frame = decode_peer_frame(bytes, self.local_hello.network_id)?;
+        let kind = frame_kind(bytes);
+        self.ensure_budget(bytes.len(), kind)?;
+        let (frame, version) = decode_peer_frame_with_version(bytes, self.local_hello.network_id)?;
         if frame.sequence != self.next_inbound_sequence {
             return Err(PeerError::UnexpectedSequence {
                 expected: self.next_inbound_sequence,
@@ -1283,7 +1502,7 @@ impl PeerSession {
                 if self.remote_hello.is_some() {
                     return Err(PeerError::DuplicateHello);
                 }
-                if hello.consensus_fingerprint != self.local_hello.consensus_fingerprint {
+                if !compatible_fork_hellos(&self.local_hello, hello) {
                     return Err(PeerError::WrongConsensusFingerprint);
                 }
                 if hello.node_nonce == self.local_hello.node_nonce {
@@ -1295,37 +1514,82 @@ impl PeerSession {
             _ => {}
         }
 
-        self.charge(bytes.len());
+        self.charge(bytes.len(), kind);
         self.next_inbound_sequence = next_sequence;
         if let PeerMessage::Hello(hello) = frame.message {
             self.remote_hello = Some(hello);
+            self.remote_version = Some(version);
+            // A peer that greets us with version 5 decodes compressed blocks, so
+            // answer it in kind for the rest of this session. Nothing is kept
+            // about its address: several nodes may share one address (NAT).
+            if version == PEER_PROTOCOL_VERSION_COMPRESSED {
+                self.outbound_version = PEER_PROTOCOL_VERSION_COMPRESSED;
+            }
             Ok(PeerMessage::Hello(hello))
         } else {
             Ok(frame.message)
         }
     }
 
-    fn ensure_budget(&self, frame_bytes: usize) -> Result<(), PeerError> {
+    fn ensure_budget(&self, frame_bytes: usize, kind: u8) -> Result<(), PeerError> {
         let next_messages = self
             .messages_used
             .checked_add(1)
             .ok_or(PeerError::PeerBudgetExceeded)?;
+        if next_messages > self.limits.max_messages_per_peer {
+            return Err(PeerError::PeerBudgetExceeded);
+        }
+        if is_block_frame_kind(kind) {
+            let next_blocks = self
+                .block_frames_used
+                .checked_add(1)
+                .ok_or(PeerError::PeerBudgetExceeded)?;
+            if next_blocks > self.limits.max_blocks_per_session {
+                return Err(PeerError::PeerByteBudgetReached);
+            }
+            return Ok(());
+        }
         let next_bytes = self
             .bytes_used
             .checked_add(frame_bytes as u64)
             .ok_or(PeerError::PeerBudgetExceeded)?;
-        if next_messages > self.limits.max_messages_per_peer
-            || next_bytes > self.limits.max_bytes_per_peer
-        {
-            return Err(PeerError::PeerBudgetExceeded);
+        if next_bytes > self.limits.max_bytes_per_peer {
+            return Err(PeerError::PeerByteBudgetReached);
         }
         Ok(())
     }
 
-    fn charge(&mut self, frame_bytes: usize) {
+    fn charge(&mut self, frame_bytes: usize, kind: u8) {
         self.messages_used += 1;
-        self.bytes_used += frame_bytes as u64;
+        if is_block_frame_kind(kind) {
+            self.block_frames_used += 1;
+        } else {
+            self.bytes_used += frame_bytes as u64;
+        }
     }
+
+    #[cfg(test)]
+    pub(crate) fn block_frames_used(&self) -> u64 {
+        self.block_frames_used
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes_used(&self) -> u64 {
+        self.bytes_used
+    }
+}
+
+/// Message kind byte of an encoded frame; 0 for anything too short to carry one
+/// (such frames fail header validation before they are ever charged).
+fn frame_kind(frame: &[u8]) -> u8 {
+    frame.get(6).copied().unwrap_or(0)
+}
+
+fn is_block_frame_kind(kind: u8) -> bool {
+    matches!(
+        kind,
+        BLOCK_KIND | SUBMIT_BLOCK_KIND | COMPRESSED_BLOCK_KIND | COMPRESSED_SUBMIT_BLOCK_KIND
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1579,6 +1843,11 @@ impl PeerConnection {
         &self.session
     }
 
+    /// The remote peer's hello arrived as a version-5 frame.
+    pub fn remote_compresses_blocks(&self) -> bool {
+        self.session.remote_compresses_blocks()
+    }
+
     pub(crate) fn try_clone_stream(&self) -> Result<TcpStream, PeerError> {
         self.stream.try_clone().map_err(PeerError::Io)
     }
@@ -1622,6 +1891,20 @@ impl PeerConnection {
         self.receive_before(Some(deadline))
     }
 
+    /// A peer that requested a block may need to verify its proof and replay
+    /// fork state before requesting the next item. Keep this one receive
+    /// bounded by both the block-validation budget and the session lifetime.
+    pub(crate) fn receive_after_served_block(&mut self) -> Result<PeerMessage, PeerError> {
+        let deadline = Instant::now()
+            .checked_add(SUBMIT_BLOCK_RESPONSE_BUDGET)
+            .ok_or(PeerError::InvalidLimits)?;
+        self.receive_before(Some(deadline))
+            .map_err(|error| match error {
+                PeerError::SubmitBlockResponseTimeout => PeerError::BlockValidationWaitTimeout,
+                other => other,
+            })
+    }
+
     fn receive_before(
         &mut self,
         submit_response_deadline: Option<Instant>,
@@ -1630,6 +1913,12 @@ impl PeerConnection {
         validate_frame_header(&header)?;
         let payload_len =
             u32::from_le_bytes(header[16..20].try_into().expect("fixed frame header")) as usize;
+        if self.session.remote_hello.is_none() && header[6] != HELLO_KIND {
+            return Err(PeerError::RemoteHelloRequired);
+        }
+        if self.session.remote_hello.is_some() && header[6] == HELLO_KIND {
+            return Err(PeerError::DuplicateHello);
+        }
         let payload_limit = peer_payload_limit(header[6], self.session.local_hello.network_id);
         if payload_len > payload_limit {
             return Err(PeerError::PayloadTooLarge {
@@ -1638,8 +1927,11 @@ impl PeerConnection {
             });
         }
         let frame_len = PEER_FRAME_HEADER_BYTES + payload_len;
-        self.session.ensure_budget(frame_len)?;
-        let mut bytes = Vec::with_capacity(frame_len);
+        self.session.ensure_budget(frame_len, header[6])?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(frame_len)
+            .map_err(|_| PeerError::AllocationFailed)?;
         bytes.extend_from_slice(&header);
         bytes.extend_from_slice(&self.read_exact_bounded(payload_len, submit_response_deadline)?);
         self.session.accept_inbound(&bytes)
@@ -1650,7 +1942,11 @@ impl PeerConnection {
         length: usize,
         submit_response_deadline: Option<Instant>,
     ) -> Result<Vec<u8>, PeerError> {
-        let mut bytes = vec![0_u8; length];
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(length)
+            .map_err(|_| PeerError::AllocationFailed)?;
+        bytes.resize(length, 0);
         let mut offset = 0;
         let mut last_progress = Instant::now();
         while offset < length {
@@ -1855,27 +2151,39 @@ fn validate_frame_header(header: &[u8]) -> Result<(), PeerError> {
         return Err(PeerError::InvalidMagic);
     }
     let version = u16::from_le_bytes([header[4], header[5]]);
-    if version != PEER_PROTOCOL_VERSION {
+    if !matches!(
+        version,
+        PEER_PROTOCOL_VERSION | PEER_PROTOCOL_VERSION_COMPRESSED
+    ) {
         return Err(PeerError::UnsupportedVersion(version));
     }
-    if !matches!(
+    let compressed_kind = matches!(
         header[6],
-        HELLO_KIND
-            | GET_HEADERS_KIND
-            | INVENTORY_KIND
-            | GET_BLOCK_KIND
-            | BLOCK_KIND
-            | GET_MEMPOOL_KIND
-            | TRANSACTION_INVENTORY_KIND
-            | GET_TRANSACTION_KIND
-            | TRANSACTION_KIND
-            | SUBMIT_BLOCK_KIND
-            | BLOCK_SUBMISSION_RESULT_KIND
-            | GET_MINING_TEMPLATE_KIND
-            | MINING_TEMPLATE_KIND
-            | GET_PEERS_KIND
-            | PEERS_KIND
-    ) {
+        COMPRESSED_BLOCK_KIND | COMPRESSED_SUBMIT_BLOCK_KIND
+    );
+    if compressed_kind && version != PEER_PROTOCOL_VERSION_COMPRESSED {
+        return Err(PeerError::UnknownKind(header[6]));
+    }
+    if !compressed_kind
+        && !matches!(
+            header[6],
+            HELLO_KIND
+                | GET_HEADERS_KIND
+                | INVENTORY_KIND
+                | GET_BLOCK_KIND
+                | BLOCK_KIND
+                | GET_MEMPOOL_KIND
+                | TRANSACTION_INVENTORY_KIND
+                | GET_TRANSACTION_KIND
+                | TRANSACTION_KIND
+                | SUBMIT_BLOCK_KIND
+                | BLOCK_SUBMISSION_RESULT_KIND
+                | GET_MINING_TEMPLATE_KIND
+                | MINING_TEMPLATE_KIND
+                | GET_PEERS_KIND
+                | PEERS_KIND
+        )
+    {
         return Err(PeerError::UnknownKind(header[6]));
     }
     if header[7] != 0 {
@@ -2095,7 +2403,7 @@ mod tests {
             Err(PeerError::InvalidMagic)
         ));
         let mut bad_version = encoded.clone();
-        bad_version[4..6].copy_from_slice(&(PEER_PROTOCOL_VERSION + 1).to_le_bytes());
+        bad_version[4..6].copy_from_slice(&(PEER_PROTOCOL_VERSION_COMPRESSED + 1).to_le_bytes());
         assert!(matches!(
             decode_peer_frame(&bad_version, NETWORK_ID),
             Err(PeerError::UnsupportedVersion(_))
@@ -2787,7 +3095,7 @@ mod tests {
     }
 
     #[test]
-    fn transport_rejects_oversize_before_payload_allocation() {
+    fn transport_rejects_block_frame_before_hello_and_payload_allocation() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let writer = thread::spawn(move || {
@@ -2806,13 +3114,13 @@ mod tests {
         let mut connection = PeerConnection::from_stream(stream, session).unwrap();
         assert!(matches!(
             connection.receive(),
-            Err(PeerError::PayloadTooLarge { .. })
+            Err(PeerError::RemoteHelloRequired)
         ));
         writer.join().unwrap();
     }
 
     #[test]
-    fn transport_applies_the_smaller_transaction_limit_before_allocation() {
+    fn transport_rejects_transaction_frame_before_hello_and_payload_allocation() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let writer = thread::spawn(move || {
@@ -2831,10 +3139,7 @@ mod tests {
         let mut connection = PeerConnection::from_stream(stream, session).unwrap();
         assert!(matches!(
             connection.receive(),
-            Err(PeerError::PayloadTooLarge {
-                max: MAX_TRANSACTION_BYTES,
-                ..
-            })
+            Err(PeerError::RemoteHelloRequired)
         ));
         writer.join().unwrap();
     }
@@ -2865,5 +3170,282 @@ mod tests {
         };
         assert!(matches!(error, PeerError::TotalTimeout));
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn compressed_block_frames_round_trip_only_in_version_5() {
+        let block = sample_block();
+        let network_id = block.challenge.network_id;
+        let raw = encode_block(&block).unwrap();
+        for message in [
+            PeerMessage::Block(block.clone()),
+            PeerMessage::SubmitBlock(block.clone()),
+        ] {
+            let frame = PeerFrame {
+                sequence: 3,
+                message: message.clone(),
+            };
+            let v5 = encode_peer_frame_for_network_version(
+                &frame,
+                network_id,
+                PEER_PROTOCOL_VERSION_COMPRESSED,
+            )
+            .unwrap();
+            let v4 = encode_peer_frame_for_network(&frame, network_id).unwrap();
+            assert_eq!(&v5[4..6], &PEER_PROTOCOL_VERSION_COMPRESSED.to_le_bytes());
+            let expected_kind = if matches!(message, PeerMessage::Block(_)) {
+                COMPRESSED_BLOCK_KIND
+            } else {
+                COMPRESSED_SUBMIT_BLOCK_KIND
+            };
+            assert_eq!(v5[6], expected_kind);
+            assert!(
+                v5.len() < v4.len(),
+                "compressed {} vs raw {}",
+                v5.len(),
+                v4.len()
+            );
+            assert_eq!(v4.len(), PEER_FRAME_HEADER_BYTES + raw.len());
+            let (decoded, version) = decode_peer_frame_with_version(&v5, network_id).unwrap();
+            assert_eq!(version, PEER_PROTOCOL_VERSION_COMPRESSED);
+            assert_eq!(decoded.sequence, 3);
+            assert!(matches!(
+                (&decoded.message, &message),
+                (PeerMessage::Block(a), PeerMessage::Block(b))
+                    | (PeerMessage::SubmitBlock(a), PeerMessage::SubmitBlock(b)) if a == b
+            ));
+            // The same compressed kind inside a version-4 frame is unknown there.
+            let mut downgraded = v5.clone();
+            downgraded[4..6].copy_from_slice(&PEER_PROTOCOL_VERSION.to_le_bytes());
+            assert!(matches!(
+                decode_peer_frame(&downgraded, network_id),
+                Err(PeerError::UnknownKind(kind)) if kind == expected_kind
+            ));
+            assert!(matches!(
+                validate_frame_header(&downgraded[..PEER_FRAME_HEADER_BYTES]),
+                Err(PeerError::UnknownKind(_))
+            ));
+            validate_frame_header(&v5[..PEER_FRAME_HEADER_BYTES]).unwrap();
+            // Version-4 frames decode unchanged and report their version.
+            let (decoded, version) = decode_peer_frame_with_version(&v4, network_id).unwrap();
+            assert_eq!(version, PEER_PROTOCOL_VERSION);
+            assert!(matches!(
+                decoded.message,
+                PeerMessage::Block(_) | PeerMessage::SubmitBlock(_)
+            ));
+        }
+        assert!(matches!(
+            encode_peer_frame_for_network_version(
+                &PeerFrame {
+                    sequence: 0,
+                    message: PeerMessage::GetMempool
+                },
+                network_id,
+                6
+            ),
+            Err(PeerError::UnsupportedVersion(6))
+        ));
+    }
+
+    #[test]
+    fn compressed_block_payloads_are_bounded_and_canonical() {
+        let block = sample_block();
+        let network_id = block.challenge.network_id;
+        let max = max_block_bytes_for_network(network_id);
+        // A stream that inflates past the block limit is rejected before decoding.
+        let bomb = compress_block_payload(&vec![0_u8; max + 1]).unwrap();
+        assert!(matches!(
+            decompress_block_payload(&bomb, max),
+            Err(PeerError::PayloadTooLarge { max: limit, .. }) if limit == max
+        ));
+        assert!(matches!(
+            decode_message(
+                COMPRESSED_BLOCK_KIND,
+                &bomb,
+                network_id,
+                PEER_PROTOCOL_VERSION_COMPRESSED
+            ),
+            Err(PeerError::PayloadTooLarge { .. })
+        ));
+        assert!(matches!(
+            decode_message(
+                COMPRESSED_BLOCK_KIND,
+                b"not deflate",
+                network_id,
+                PEER_PROTOCOL_VERSION_COMPRESSED
+            ),
+            Err(PeerError::CorruptCompressedBlock)
+        ));
+        // Trailing garbage after a canonical block is not canonical.
+        let mut padded = encode_block(&block).unwrap();
+        padded.push(0);
+        let compressed = compress_block_payload(&padded).unwrap();
+        assert!(
+            decode_message(
+                COMPRESSED_BLOCK_KIND,
+                &compressed,
+                network_id,
+                PEER_PROTOCOL_VERSION_COMPRESSED
+            )
+            .is_err()
+        );
+        let exact = compress_block_payload(&encode_block(&block).unwrap()).unwrap();
+        assert!(matches!(
+            decode_message(COMPRESSED_SUBMIT_BLOCK_KIND, &exact, network_id, PEER_PROTOCOL_VERSION_COMPRESSED),
+            Ok(PeerMessage::SubmitBlock(decoded)) if decoded == block
+        ));
+    }
+
+    #[test]
+    fn block_frames_count_per_session_instead_of_against_the_byte_budget() {
+        for invalid in [0, MAX_BLOCKS_PER_SESSION + 1] {
+            let limits = PeerLimits {
+                max_blocks_per_session: invalid,
+                ..PeerLimits::default()
+            };
+            assert!(matches!(limits.validate(), Err(PeerError::InvalidLimits)));
+        }
+        let one_block = PeerLimits {
+            max_blocks_per_session: 1,
+            ..PeerLimits::default()
+        };
+        let mut sender = PeerSession::new(hello(1, 1, 1), one_block).unwrap();
+        let mut receiver = PeerSession::new(hello(2, 2, 2), one_block).unwrap();
+        let sender_hello = sender.encode_hello().unwrap();
+        let receiver_hello = receiver.encode_hello().unwrap();
+        receiver.accept_inbound(&sender_hello).unwrap();
+        sender.accept_inbound(&receiver_hello).unwrap();
+        let bytes_after_handshake = sender.bytes_used();
+        assert!(bytes_after_handshake > 0);
+        assert_eq!(sender.block_frames_used(), 0);
+
+        let block = sample_block();
+        let first = sender
+            .encode_outbound(PeerMessage::Block(block.clone()))
+            .unwrap();
+        assert_eq!(first[6], BLOCK_KIND);
+        // A block frame is counted, not charged against the byte budget.
+        assert_eq!(sender.block_frames_used(), 1);
+        assert_eq!(sender.bytes_used(), bytes_after_handshake);
+        assert!(matches!(
+            receiver.accept_inbound(&first),
+            Ok(PeerMessage::Block(received)) if received == block
+        ));
+        assert_eq!(receiver.block_frames_used(), 1);
+
+        // The second block frame exceeds the per-session allowance on both ends.
+        assert!(matches!(
+            sender.encode_outbound(PeerMessage::Block(block.clone())),
+            Err(PeerError::PeerByteBudgetReached)
+        ));
+        let mut generous = PeerSession::new(hello(3, 3, 3), PeerLimits::default()).unwrap();
+        let generous_hello = generous.encode_hello().unwrap();
+        let mut strict = PeerSession::new(hello(4, 4, 4), one_block).unwrap();
+        let strict_hello = strict.encode_hello().unwrap();
+        generous.accept_inbound(&strict_hello).unwrap();
+        strict.accept_inbound(&generous_hello).unwrap();
+        let frame = generous
+            .encode_outbound(PeerMessage::Block(block.clone()))
+            .unwrap();
+        strict.accept_inbound(&frame).unwrap();
+        let frame = generous
+            .encode_outbound(PeerMessage::Block(block.clone()))
+            .unwrap();
+        assert!(matches!(
+            strict.accept_inbound(&frame),
+            Err(PeerError::PeerByteBudgetReached)
+        ));
+
+        // Control frames still consume the byte budget as before.
+        sender.encode_outbound(PeerMessage::GetMempool).unwrap();
+        assert!(sender.bytes_used() > bytes_after_handshake);
+        assert_eq!(sender.block_frames_used(), 1);
+
+        // The default allowance admits a whole sync batch in one session.
+        let mut bulk = PeerSession::new(hello(5, 5, 5), PeerLimits::default()).unwrap();
+        let mut sink = PeerSession::new(hello(6, 6, 6), PeerLimits::default()).unwrap();
+        let bulk_hello = bulk.encode_hello().unwrap();
+        let sink_hello = sink.encode_hello().unwrap();
+        sink.accept_inbound(&bulk_hello).unwrap();
+        bulk.accept_inbound(&sink_hello).unwrap();
+        for _ in 0..MAX_BLOCKS_PER_SESSION {
+            let frame = bulk
+                .encode_outbound(PeerMessage::Block(block.clone()))
+                .unwrap();
+            sink.accept_inbound(&frame).unwrap();
+        }
+        assert_eq!(sink.block_frames_used(), MAX_BLOCKS_PER_SESSION);
+        assert!(sink.bytes_used() < 64 * 1024);
+        assert!(matches!(
+            bulk.encode_outbound(PeerMessage::Block(block)),
+            Err(PeerError::PeerByteBudgetReached)
+        ));
+    }
+
+    #[test]
+    fn sessions_mirror_a_version_5_hello_for_the_rest_of_the_session() {
+        let compressed = PeerLimits {
+            compress_blocks: true,
+            ..PeerLimits::default()
+        };
+        let mut new_node = PeerSession::new(hello(1, 1, 1), compressed).unwrap();
+        let mut old_node = PeerSession::new(hello(2, 2, 2), PeerLimits::default()).unwrap();
+        let new_hello = new_node.encode_hello().unwrap();
+        let old_hello = old_node.encode_hello().unwrap();
+        assert_eq!(
+            &new_hello[4..6],
+            &PEER_PROTOCOL_VERSION_COMPRESSED.to_le_bytes()
+        );
+        assert_eq!(&old_hello[4..6], &PEER_PROTOCOL_VERSION.to_le_bytes());
+        old_node.accept_inbound(&new_hello).unwrap();
+        new_node.accept_inbound(&old_hello).unwrap();
+        assert!(old_node.remote_compresses_blocks());
+        assert!(!new_node.remote_compresses_blocks());
+        let block = sample_block();
+        let from_new = new_node
+            .encode_outbound(PeerMessage::Block(block.clone()))
+            .unwrap();
+        let from_old = old_node
+            .encode_outbound(PeerMessage::Block(block.clone()))
+            .unwrap();
+        assert_eq!(from_new[6], COMPRESSED_BLOCK_KIND);
+        // The old node was greeted with version 5 and now answers in kind.
+        assert_eq!(from_old[6], COMPRESSED_BLOCK_KIND);
+        assert_eq!(
+            &from_old[4..6],
+            &PEER_PROTOCOL_VERSION_COMPRESSED.to_le_bytes()
+        );
+        assert!(
+            matches!(old_node.accept_inbound(&from_new), Ok(PeerMessage::Block(b)) if b == block)
+        );
+        assert!(
+            matches!(new_node.accept_inbound(&from_old), Ok(PeerMessage::Block(b)) if b == block)
+        );
+    }
+
+    #[test]
+    fn corroboration_locator_is_wire_compatible_bounded_and_keeps_fallback() {
+        let locator: Vec<_> = (1u8..=32).map(|byte| [byte; 32]).collect();
+        let marked = corroboration_locator(&locator);
+        println!(
+            "corroboration_marker={}",
+            hex::encode(header_inventory_marker())
+        );
+        assert_eq!(marked.len(), MAX_HEADER_LOCATORS);
+        assert_eq!(marked.first(), Some(&header_inventory_marker()));
+        assert_eq!(marked.get(1), locator.first());
+        assert_eq!(marked.last(), locator.last());
+        validate_identifiers(&marked, MAX_HEADER_LOCATORS, "header locator", true).unwrap();
+        let twice = corroboration_locator(&marked);
+        assert_eq!(twice, marked, "the marker is never duplicated");
+        let frame = PeerFrame {
+            sequence: 1,
+            message: PeerMessage::GetHeaders {
+                locator: marked,
+                stop: [0; 32],
+            },
+        };
+        let encoded = encode_peer_frame_for_network(&frame, NETWORK_ID).unwrap();
+        assert_eq!(decode_peer_frame(&encoded, NETWORK_ID).unwrap(), frame);
     }
 }

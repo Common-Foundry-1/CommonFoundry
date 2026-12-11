@@ -146,6 +146,103 @@ credit, and payout status. The dashboard is deliberately loopback-only. Publish
 it through an authenticated reverse proxy or tunnel if remote viewing is
 needed.
 
+Proof time matters: a chain-winning share is only worth a block if its proof
+is written before another block arrives. With the encoded banks preloaded (the
+default), the proof worker keeps three page-locked trace buffers, about 1.6 GiB
+of locked RAM, and copies each block's traces through them instead of building
+fresh pageable buffers; on an RTX 4090 that cut the time from the proof
+request to a written proof from about 11.2 s to 9.4 s.
+`CMFD_V4_PROOF_PINNED_TRACES=0` turns it off. `CMFD_V4_PROOF_RESIDENT_BANKS=1`
+(`proof_resident_banks` in `pool.json`) also keeps the 6.4 GiB of encoded banks
+on the GPU between proofs, for about 8.9 s in total; it needs that much more
+VRAM, so use it on 24 GB and larger cards. The worker logs
+`trace_load_and_commit_seconds` and `online_seconds` for every proof; their sum
+is the proof time.
+
+The proof worker runs on the pool process's default CUDA device unless
+`--production-v4-pool-proof-gpu` names a GPU (`proof_gpu` in `pool.json`). A
+proof needs about 7 GiB of free VRAM while a replay worker keeps about 6.5 GiB
+resident, so on 16 GB cards the proof GPU must not also run a replay worker;
+the pool logs a warning when it does. A proof-worker failure on a chain-winning
+share is retried once after the worker restarts. While a share is proved, its
+replay worker is free for other shares and for block work checks, and no
+replay worker lock is held while the proof worker is taken. On a single-GPU
+pool (and always under WSL) the proof therefore runs beside that GPU's share
+replays; the extra GPU load during a proof has not been measured yet.
+
+With `--work-engine auto` (the default) the node re-executes each new block's
+work on an idle replay worker and falls back to the CPU engine. It uses a
+replay worker for this only while the worker runs the release's
+`cmfd-v4-replay` file: the file's SHA-256 is checked at startup and again each
+time a replay worker starts. Any other replay worker still serves shares; the
+pool then prints a warning and checks blocks on the CPU engine only. The
+startup report's `work_checks_use_replay_workers` and the node status's
+`work_rule.engines` (`cpu+gpu` or `cpu`) show which applies. Mainnet packaging
+refuses a replay worker whose SHA-256 differs from the one compiled into the
+node. For a block the pool finds, the replay worker that replayed it also
+replays one known answer before it is released (waiting at most 2 s; a
+worker that takes longer is restarted), so the node can use the pool's own
+result without borrowing that worker again. A worker that gets that known
+answer wrong is retired until its known answers pass again, and the block is
+checked on another worker or on the CPU. The pool's CPU engine reads the
+model bank from disk for each block it checks; `--work-bank resident` holds
+the bank in memory instead (about 6 GiB more), if the proof worker can spare
+it.
+
+Run the release's `cmfd-v4-replay` for shares and block checks alike: one
+`--production-v4-pool-replay-worker` path serves both, and the release check
+applies to that file. With any other replay worker, shares still work, but
+every block is checked on the CPU. On the first start the pool then hands out
+no work for hours while it checks the stored blocks, and afterwards each new
+block waits one CPU check (about 6 to 36 s, depending on the CPU and the bank
+mode) before the pool moves its template to it, so the pool mines on the old
+tip meanwhile and loses some of the blocks it finds. If a pool has to check on
+the CPU, `--work-bank resident` (with at least 8 GiB of free RAM) and more
+`--work-threads` shorten each check.
+
+On the first start after an upgrade, `pool-serve` checks every block it stored
+since the release checkpoint before it opens the miner port: minutes with the
+release replay worker, hours on the CPU. Its progress is in
+`<data-dir>/logs/cmfd-node.log.<date>` ("checking stored blocks"). Do not
+restart it to hurry it; progress is kept, but every start loads the model bank
+and repeats the known answers. A pool unit should carry
+`RestartPreventExitStatus=3 4`: status 3 means block admission has halted and
+waits for an operator (the log names the block and the next step), and status
+4 means the start was refused for a reason a restart does not change (a stored
+chain that conflicts with the release checkpoint or needs a resync, a
+work-status store that cannot be opened, or a release file that is not the
+pinned one). In both cases fix what the log names, then reset the unit's
+failed state and start it.
+
+New blocks reach a pool fastest over direct links. Give `pool-serve` static
+peers (`--peer`) to the other pools' P2P listeners and to the relays
+`13.140.66.6:29444`, `209.145.48.36:29444` and `107.214.187.2:29444` (public addresses also need
+`--allow-public-peers`), instead of depending on the seed alone. The packaged
+Linux service takes the relays from `mainnet_relays` in `pool.json`.
+
+`work_checks_use_replay_workers` and `work_rule.engines` say which engines are
+installed, not whether they are healthy. Before a pool takes miners, also
+check that the startup `work_rule` line shows `"qualified": true` and
+`"gpu_qualified": true` (the CPU and GPU known answers ran and passed).
+`pool-serve` has no status endpoint, so watch its log afterwards: a replay
+worker retired later (a wrong known answer, or a restart from a file that no
+longer matches the release build) writes an error line `work engine worker
+retired` with target `work_rule`. On a single-GPU pool, a block whose work does
+not match can then no longer be confirmed by a second engine until the worker
+is back. A `cmfd-node run` node reports the same in `/v1/status` as
+`work_rule.independent_engines` and `work_rule.alarms.engine_failures`.
+
+`pool-serve` accepts 256 simultaneous miner connections by default and at most
+64 from one source address. Change them with `--pool-max-connections` (1 to
+4096) and `--pool-max-connections-per-source` (1 to 256); the service
+launcher reads the same values from `max_connections` and
+`max_connections_per_source` in `pool.json`. The official miner opens one
+connection per GPU (one `cmfd-miner pool` process per card), so with it the
+total is a GPU count and the per-source limit caps the GPUs behind one
+public address; a miner that drives a whole rig from one process uses one
+connection per rig. The dashboard shows the configured capacity next to the
+active connection count.
+
 The operator console is separately available at <http://127.0.0.1:19448> after
 running the supplied operator-dashboard launcher. It binds exclusively to
 `127.0.0.1`, validates the browser host and origin, and requires an in-memory
@@ -188,6 +285,71 @@ The operator fee remains in the pool wallet as operator revenue. It is separate
 from `PayoutFeeAtoms` / `CMFD_POOL_PAYOUT_FEE_ATOMS`, which is the network fee
 burned by each miner payout transaction.
 
+## Bonus reserve
+
+A sponsor (for example the Common Foundry stewardship fund) can fund a mining
+bonus on a community pool. The bonus is pool-local accounting: it changes no
+consensus rule and no wire message. The operator starts `pool-serve` with
+`--pool-bonus-rate-bps N` (1 to 10000) and `--pool-bonus-sponsor KEY`, the
+sponsor's x-only key as 64 hex characters or a `cmfd1...` address; both are
+required together, and the sponsor must
+differ from the pool's own block-reward destination. The service launcher reads
+the same values from `bonus_rate_bps` and `bonus_sponsor` in `pool.json`.
+
+The sponsor funds the reserve by sending CMFD from that key to the pool's
+wallet key, the `block_reward_destination` printed at startup. A transaction
+counts once it has at least six confirmations, when it has an input signed by
+the sponsor key, no input signed by the pool wallet key, and outputs locked to
+the pool wallet key that are spendable at their block's height (a time-locked
+output never funds the reserve); the sum of those outputs is added to the
+reserve. Each funding transaction is registered once by its txid, so
+rescanning the same heights never double-counts, and the ledger keeps at most
+4096 funding transactions: a transfer beyond that is logged and skipped, so
+fund in a few large transfers. The pool looks for sponsor transfers 64 heights
+per tick and records how far it has scanned in the ledger. When the bonus is
+first enabled the scan starts at the current tip, so fund the reserve after
+that start, or pass `--pool-bonus-scan-from-height H` (`bonus_scan_from_height`
+in `pool.json`) with the funding block's height; that flag only applies while
+the ledger has no scan mark yet. Once a mark exists the flag is ignored and
+the pool logs a warning at startup when the mark is already at or above it; a
+transfer below the mark is never registered. Enabling the bonus writes bonus
+fields into the pool ledger, which from then on loads only with this release
+or later; keep that in mind before rolling `pool-serve` back.
+
+At maturity each miner's net PPLNS allocation (after the operator fee) earns
+`floor(allocation × rate / 10000)` extra atoms from the reserve. No operator
+fee is taken from the bonus. When the reserve is smaller than the total bonus
+the block would earn, the remaining reserve is split across the allocations in
+proportion to their bonus with deterministic largest remainders, so the sum
+paid is exactly the reserve, and later blocks earn no bonus until the sponsor
+tops it up. Bonus credit is ordinary credit: it adds to the miner's balance,
+counts in the 24-hour earnings, and is paid by the normal payout transactions.
+
+The reserve stays in the pool wallet, so payout protection counts those coins
+as ordinary wallet assets; it does not treat the unspent reserve as a
+liability. If a registered funding transaction is reorganized away, the
+reserve is not reversed (a transaction mined again under the same txid is not
+registered twice): the wallet simply holds fewer coins than
+`bonus_reserve_atoms` says, and the loss surfaces only through the ordinary
+payout funding checks, once outstanding credits exceed the mature wallet
+funds, and only after payout protection has been armed by an earlier incident.
+After a deep reorganization compare the reserve with the wallet balance and
+ask the sponsor to fund again.
+
+Pass the same `--pool-bonus-rate-bps` to `pool-payout-status` and
+`pool-payout-reconcile`. Those offline commands distribute any pool block that
+reached maturity while the pool was stopped, once; without the rate such a
+block earns no bonus, and a distribution is never repeated.
+
+The dashboard shows the bonus next to the operator fee (`bonus_rate_bps`,
+`bonus_sponsor`, `bonus_reserve_atoms`, `bonus_funded_atoms` and
+`bonus_credited_atoms` on the pool snapshot) with a Bonus column in the block
+table (`bonus_atoms` per block). The ledger snapshot printed by
+`pool-payout-status` carries the lifetime `bonus_funded_atoms`,
+`bonus_credited_atoms`, the current `bonus_reserve_atoms`, the
+`bonus_scanned_height`, the registered `bonus_funding` transactions and
+`bonus_atoms` per payout key.
+
 ## Persistence and backups
 
 Stop the pool before backing up `pool-data` and `pool-tls`. The TLS private key
@@ -200,13 +362,35 @@ input conflict. Reconciliation retries that exact signed transaction after the
 conflict clears; it must not release the credit and generate a replacement merely
 because another unconfirmed transaction is using the same input.
 
+The ledger keeps, for each payout, the chain tip it was created at and either
+where it was found (block height and identifier) or the tip it was last
+absent through, so creating a payout or restarting the pool no longer sweeps
+the chain: a confirmed payout whose block is still on the active chain is
+verified without reading a block, and an unconfirmed one is looked for only
+in the blocks added since the last check. A reorganization does not reopen
+the chain either: a kept position whose block was replaced still bounds the
+lookup at the fork point, so only the blocks of the new branch are read. A
+pool upgraded from an older build should expect one sweep for each payout
+recorded before this build that is still unconfirmed at its first check, or
+whose block is replaced before that check; it runs during the startup
+reconciliation, or on the reconcile thread afterwards when the node was still
+catching up with the ledger at startup. After it, those records are bounded
+too.
+
+Reconciliation after a chain tip change (pool block states, bonus funding,
+payout states and new payouts) runs on its own `cmfd-pool-reconcile` thread.
+The listener and share threads only note the new tip and hand out the new
+job, so miner connections and share results are never blocked by a block
+read or a ledger write.
+
 The shared source now persists payout holds when an already-distributed PPLNS
 reward loses mature canonical backing. Earned credits and signed-payment
 reservations are preserved; affected new payments/retries pause, and a shared
 funding shortfall pauses all automatic payouts. Restart or restored backing does
 not clear a hold. Offline `pool-payout-status` and `pool-payout-reconcile` commands
 provide exact-tip/generation and funding-checked operator recovery without
-sending payments. See [the operator procedure and storage restrictions](pool-deep-reorg-policy.md).
+sending payments; the status report also lists the next automatic payout run
+as a dry run. See [the operator procedure and storage restrictions](pool-deep-reorg-policy.md).
 This source change still requires packaging/rehearsal and an authorized upgrade;
 it has not changed the running RC pool.
 

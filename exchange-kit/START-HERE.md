@@ -1,13 +1,20 @@
 # Common Foundry Exchange Integration Kit v1
 
+**New integrators: start with the [integration guide](INTEGRATION-GUIDE.md).** If
+your exchange already lists Bitcoin-style coins, use the exchange wallet it
+describes first: `cmfd-node exchange-wallet` speaks Bitcoin Core's wallet RPC
+(`getnewaddress`, `listsinceblock`, `sendtoaddress`, ...), keeps your keys on
+your server and needs no local chain. The guide also covers building
+transactions yourself against the exchange RPC described below.
+
 The additive [transaction and address query contract](../docs/exchange-integration-queries.md)
 documents `getrawtransaction`, `gettransaction`, `getaddressbalance`, and
 `getbalance`, and `getaddressutxos`, including confirmations, reorganization
 handling, atom units, and spendable-output pagination.
 
-Status: **integration preview**. This kit describes the RPC implemented by the
-current pre-release source. It is not a production-custody certification,
-Bitcoin Core compatibility claim, independent audit opinion, or claim that a
+Status: **integration preview**. The rest of this kit describes the exchange RPC
+implemented by the current pre-release source. It is not a production-custody
+certification, Bitcoin Core compatibility claim, independent audit opinion, or claim that a
 release-gated RCNet binary is available today.
 
 ## Read this first
@@ -150,8 +157,9 @@ trusted multi-node readiness rule.
 
 ### 2. Integrate deposits
 
-1. Supply unique exchange labels and valid raw 32-byte x-only Schnorr public
-   keys to `registerwatchdestinations`. Each atomic batch contains 1-1,000
+1. Supply unique exchange labels and valid 32-byte x-only Schnorr public
+   keys to `registerwatchdestinations`, as 64 lowercase hex characters or as
+   checksummed `cmfd1...` addresses. Each atomic batch contains 1-1,000
    exact `{label,destination_hex}` objects. Use `registerwatchdestination` for
    one-at-a-time compatibility.
 2. Persist the returned immutable label/destination mapping.
@@ -160,12 +168,17 @@ trusted multi-node readiness rule.
 4. Process `deposit_added` and `deposit_removed` as an event stream. A removed
    event refers to its original addition through `added_cursor`.
 5. Apply the exchange's independent confirmation and spendability policy.
+   From 1.0.16, heights and confirmations stop at the node's validated height
+   (`getblockchaininfo` → `work_rule.validated_height`), and new deposit events
+   are added only up to it; see the [integration guide](INTEGRATION-GUIDE.md).
 
 Registration completes only after the active-chain history has been scanned.
 The batch is ordered, atomic, and exact-retry idempotent; duplicate labels or
 destinations inside one batch are rejected. Labels are visible ASCII
-identifiers, not secrets. `destination_hex` is a raw key, not a checksummed
-user-facing address. Watch registrations are immutable.
+identifiers, not secrets. Responses always carry `destination_hex` as the raw
+key in hex, whichever form was registered; a `cmfd1...` address is the
+checksummed form of the same key, so registering it again in the other form is
+the same registration. Watch registrations are immutable.
 
 ### 3. Integrate withdrawals with custody v0.5
 
@@ -205,10 +218,14 @@ recovery contracts remain normative in
 
 - Bitcoin Core RPC compatibility, JSON-RPC batches, notifications, or named parameters
 - public/non-loopback exposure or built-in TLS
-- checksummed display addresses or node-generated customer deposit addresses
+- checksummed addresses in responses (every destination parameter accepts
+  them; responses are hex), or deposit keys generated through the RPC
+  (generate them offline with `cmfd-node exchange-key-new`, which prints both
+  forms)
 - watch deletion or reassignment
-- general transaction lookup, UTXO listing, or wallet balance RPC
 - `sendtoaddress`, `sendmany`, fee estimation, or an exchange payout scheduler
+  (sign offline with `cmfd-node exchange-tx-sign` and broadcast with
+  `sendrawtransaction`; the fee is a fixed minimum of 0.1 CMFD)
 - online policy, keyring, journal-key, migration, archive, or compaction RPC
 - a certified vendor HSM driver, remote-signing transport, or threshold-key implementation
 - released-record archive and journal epoch rollover

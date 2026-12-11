@@ -78,19 +78,26 @@
   animation: wallet-startup-progress 1.35s ease-in-out infinite;
 }
 
-.startup-note {
-  max-width: 390px;
-  margin: 0;
-  color: #888b88;
-  font-size: 12px;
-  line-height: 1.55;
-}
-
 @keyframes wallet-startup-progress {
   0% { transform: translateX(-105%); }
   55% { transform: translateX(115%); }
   100% { transform: translateX(250%); }
 }
+
+.wallet-startup-status { width: 100%; margin: 20px 0; text-align: left; line-height: 1.5; }
+.wallet-startup-status h3 { margin: 0 0 8px; font-size: 17px; }
+.wallet-startup-status p { margin: 8px 0; font-size: 14px; }
+.wallet-startup-status .startup-progress { margin: 20px 0 12px; background: rgba(117,116,113,.22); }
+.startup-progress.is-measured span, .startup-progress.is-complete span { animation: none; transform: none; transition: width .4s ease; }
+.startup-progress.is-complete span { width: 100%; background: var(--green-600); }
+.startup-count { display: block; font-size: 14px; font-variant-numeric: tabular-nums; }
+.wallet-startup-status .startup-elapsed { font-size: 13px; opacity: .8; font-variant-numeric: tabular-nums; }
+.startup-guidance { padding-top: 8px; border-top: 1px solid rgba(117,116,113,.3); }
+.startup-warning { padding: 12px; border: 1px solid #b75c31; border-radius: 7px; background: rgba(221,92,28,.08); overflow-wrap: anywhere; }
+.startup-copy { margin-top: 8px; padding: 6px 0; border: 0; background: none; color: var(--copper-600); font-size: 13px; text-decoration: underline; }
+.startup-card .startup-copy { color: #ffc09d; }
+.startup-copy-result { font-size: 12px; }
+@media (max-width: 540px) { .startup-screen { padding: 16px; } .startup-card { padding: 32px 22px; } }
 
 @media (prefers-reduced-motion: reduce) {
   .startup-progress span {
@@ -418,6 +425,30 @@
   font-size: 12px;
 }
 
+.work-check-progress {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 24px 34px 0;
+  padding: 11px 15px;
+  color: var(--ink-700);
+  background: var(--mineral-100);
+  border: 1px solid var(--mineral-200);
+  border-radius: 6px;
+}
+
+.work-check-progress > svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+.work-check-progress > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+}
+
 .workspace-content {
   width: 100%;
   max-width: 1450px;
@@ -501,6 +532,10 @@
   margin-top: 29px;
   border-top: 1px solid var(--mineral-200);
   border-bottom: 1px solid var(--mineral-200);
+}
+
+.balance-breakdown.has-verifying {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 .balance-breakdown > div {
@@ -712,10 +747,36 @@
   gap: 13px;
   padding: 12px 21px;
   border-bottom: 1px solid var(--mineral-200);
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+
+.transaction-row:hover {
+  background: var(--mineral-100);
 }
 
 .transaction-row:last-child {
   border-bottom: 0;
+}
+
+.transaction-open-error {
+  margin: 0;
+  padding: 10px 21px;
+}
+
+.transaction-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  color: var(--ink-700);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+
+.transaction-link:hover {
+  color: var(--copper-600);
 }
 
 .transaction-icon {
@@ -766,6 +827,7 @@
 
 .transaction-status.status-pending,
 .transaction-status.status-immature,
+.transaction-status.status-verifying,
 .status-pill {
   color: #89502d;
   background: #fff0e4;
@@ -777,6 +839,11 @@
   color: var(--ink-500);
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
   font-size: 9px;
+}
+
+.transaction-meta svg {
+  margin-left: 5px;
+  vertical-align: -1px;
 }
 
 .transaction-value {
@@ -989,6 +1056,43 @@
   font-size: 19px;
 }
 
+.auto-consolidation {
+  margin-top: 18px;
+  padding-top: 17px;
+  border-top: 1px solid var(--mineral-200);
+}
+
+.auto-consolidation-toggle,
+.auto-consolidation-threshold {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--ink-700);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.auto-consolidation-toggle input { accent-color: var(--copper-600); }
+
+.auto-consolidation p,
+.auto-consolidation small {
+  display: block;
+  margin: 9px 0 0;
+  color: var(--ink-500);
+  font-size: 10px;
+  line-height: 1.55;
+}
+
+.auto-consolidation-threshold { margin-top: 12px; }
+.auto-consolidation-threshold select {
+  min-width: 105px;
+  padding: 6px;
+  border: 1px solid var(--mineral-200);
+  border-radius: 5px;
+  background: white;
+  color: var(--ink-700);
+}
+
 .info-inline,
 .security-inline {
   display: flex;
@@ -1064,7 +1168,7 @@
 }
 
 .mempool-table-row code {
-  color: var(--ink-700);
+  color: inherit;
   font-size: 10px;
 }
 
@@ -1226,6 +1330,80 @@
   margin: 12px 0 0;
 }
 
+.update-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  color: var(--ink-800);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.update-status-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  color: var(--ink-700);
+  font-size: 12px;
+}
+
+.update-banner {
+  justify-content: space-between;
+}
+
+.update-banner > div:first-child {
+  min-width: 0;
+}
+
+.update-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.update-question,
+.update-run-anyway {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 12px;
+}
+
+.update-run-anyway .form-input {
+  max-width: 260px;
+  height: 34px;
+}
+
+.update-refusal {
+  color: var(--red-600);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.update-old-versions {
+  margin-top: 16px;
+}
+
+.update-old-versions h4 {
+  margin: 0;
+  color: var(--ink-800);
+  font-size: 13px;
+}
+
+.update-old-versions .configured-peer-list {
+  margin-bottom: 10px;
+}
+
+.update-old-versions .configured-peer-list li {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
 .sr-only {
   position: absolute;
   width: 1px;
@@ -1248,6 +1426,12 @@
   display: flex;
   flex-direction: column;
   gap: 3px;
+}
+
+.peer-panel-heading > .peer-heading-actions {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
 }
 
 .peer-panel-heading span,
@@ -1566,8 +1750,7 @@
 }
 
 .mining-metrics dt,
-.mining-last-block > div > span,
-.reference-engine-row > div > span {
+.mining-last-block > div > span {
   color: var(--ink-500);
   font-size: 9px;
   font-weight: 700;
@@ -1669,70 +1852,11 @@
   line-height: 1.6;
 }
 
-.mining-mode-switch {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 3px;
-  margin: 18px 0;
-  padding: 3px;
-  background: var(--mineral-150);
-  border: 1px solid var(--mineral-200);
-  border-radius: 6px;
-}
-
-.mining-mode-switch button {
-  min-height: 34px;
-  color: var(--ink-500);
-  background: transparent;
-  border: 0;
-  border-radius: 4px;
-  font-size: 11px;
-  font-weight: 750;
-}
-
-.mining-mode-switch button.is-active {
-  color: var(--ink-900);
-  background: #fff;
-  box-shadow: 0 2px 7px rgba(32, 27, 22, 0.08);
-}
-
-.mining-mode-switch button:disabled {
-  cursor: not-allowed;
-  opacity: 0.66;
-}
-
-.reference-engine-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 17px;
-  padding: 11px 12px;
-  background: var(--mineral-100);
-  border: 1px solid var(--mineral-200);
-  border-radius: 5px;
-}
-
-.reference-engine-row .mining-detail-icon {
-  width: 30px;
-  height: 30px;
-}
-
-.reference-engine-row > div {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.reference-engine-row strong {
-  color: var(--ink-700);
-  font-size: 10px;
-}
-
 .pool-configuration {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  margin: 4px 0 18px;
+  margin: 18px 0;
 }
 
 .pool-protocol {
@@ -2074,6 +2198,10 @@
   border: 1px solid var(--mineral-300);
   border-radius: 8px;
   box-shadow: var(--shadow-dialog);
+}
+
+.prelaunch-panel .update-banner {
+  margin: 0 0 20px;
 }
 
 .prelaunch-panel .dialog-title {
@@ -2480,6 +2608,15 @@
   margin-top: 10px;
 }
 
+.dialog-address-label-secondary {
+  margin-top: 16px;
+}
+
+.dialog-address-note {
+  margin: 6px 23px 0;
+  text-align: left;
+}
+
 .dialog-panel-receive .form-status {
   min-height: 14px;
   margin: 6px 23px 0;
@@ -2710,7 +2847,8 @@
     line-height: 1.4;
   }
 
-  .offline-banner {
+  .offline-banner,
+  .work-check-progress {
     margin: 14px 14px 0;
   }
 

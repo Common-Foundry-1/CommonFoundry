@@ -41,6 +41,46 @@ pub const FORGEMATRIX_V4_RELATION_TRANSCRIPT: &str = "commitments-v1;bank0-relat
 
 pub const FORGEMATRIX_V4_ALGORITHM_VERSION: u32 = 4;
 pub const FORGEMATRIX_V4_PROOF_VERSION: u32 = 1;
+/// Dedicated testnet proof version. Mainnet remains on version 1.
+#[cfg(feature = "direct-proof-testnet")]
+pub const FORGEMATRIX_V4_DIRECT_PROOF_VERSION: u32 = 2;
+#[cfg(feature = "direct-proof-testnet")]
+pub const FORGEMATRIX_V4_DIRECT_TESTNET_NETWORK_ID: [u8; 32] = [
+    0x8a, 0x34, 0xc0, 0xd9, 0xea, 0xa9, 0x2c, 0x5e, 0xae, 0xc4, 0xaf, 0x7f, 0xe1, 0x46, 0xaf, 0xdf,
+    0xa2, 0xab, 0x68, 0x59, 0x91, 0x8b, 0x7d, 0xeb, 0x0c, 0x97, 0xe0, 0xa1, 0xf6, 0x00, 0xd6, 0xd1,
+];
+
+/// Domain-separates the new direct transcript and packet grammar while keeping
+/// the ForgeMatrix workload and original BaseFold security parameters pinned.
+#[cfg(feature = "direct-proof-testnet")]
+pub fn forgematrix_v4_direct_proof_system_digest() -> [u8; 32] {
+    let mut hasher =
+        blake3::Hasher::new_derive_key("CMFD/ForgeMatrix/V4/DirectProofSystem/Testnet/V1");
+    hasher.update(&1_u32.to_le_bytes());
+    hasher.update(&forgematrix_v4_proof_system_digest());
+    hasher.update(&FORGEMATRIX_V4_DIRECT_PROOF_VERSION.to_le_bytes());
+    hasher.update(b"CMFDDR02");
+    hasher.update(&[1, 6]); // canonical zlib level and commitment count
+    hasher.update(&FORGEMATRIX_V4_BASEFOLD_LOG_BLOWUP.to_le_bytes());
+    hasher.update(&FORGEMATRIX_V4_BASEFOLD_QUERIES.to_le_bytes());
+    hasher.update(&FORGEMATRIX_V4_BASEFOLD_POW_BITS.to_le_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+/// The compact math implementation is shared; its statement domains remain
+/// distinct for mainnet and the public compact testnet.
+#[cfg(feature = "direct-proof-testnet")]
+pub fn forgematrix_v4_direct_proof_system_digest_for_network(
+    network_id: [u8; 32],
+) -> Option<[u8; 32]> {
+    if network_id == FORGEMATRIX_V4_DIRECT_TESTNET_NETWORK_ID {
+        Some(forgematrix_v4_direct_proof_system_digest())
+    } else if crate::mainnet_network::is_mainnet_network(network_id) {
+        Some(crate::compact_mainnet_fork::compact_mainnet_proof_system_digest())
+    } else {
+        None
+    }
+}
 pub const FORGEMATRIX_V4_FIELD_MODULUS: u32 = 0x7f00_0001;
 pub const FORGEMATRIX_V4_EXTENSION_DEGREE: u32 = 4;
 pub const FORGEMATRIX_V4_BASEFOLD_ROW_VARIABLES: u32 = 23;

@@ -33,6 +33,31 @@ wallet. It does not approve an actual ledger adjustment or money movement.
 
 - A distributed PPLNS reward that becomes orphaned, unknown, or falls below
   coinbase maturity creates a durable incident for its frozen recipients.
+- A hold lifts itself once the chain contradicts it: a reward block that is
+  canonical and mature again, a payout confirmed `COINBASE_MATURITY` deep, an
+  unchanged prepared/broadcast payout that validates again without conflicting
+  pool signatures, mempool spends or exchange withdrawal reservations, or a
+  funding shortfall once mature funds cover every outstanding credit. The
+  pool first requires full funding coverage, exactly as a manual reconcile
+  does, and records the same receipt with an "automatic:" note. Legacy
+  abandoned-payment incidents still wait for an operator.
+- A next-block validation error creates `missing_payout_funding` only when an
+  input is absent from the current chain UTXO set. An immature input or another
+  validation rejection with all inputs present retains the exact signed payment
+  and its credit reservation for retry. The sweep logs the validation error,
+  transaction ID, chain tip, next height and any absent outpoints on each new
+  chain observation. Missing inputs can return after a reorganization; their
+  absence never authorizes discarding or replacing a signature.
+- Reconciliation, incidents and automatic payouts wait while the node is below
+  the chain height the ledger last reconciled against, as after a restart on a
+  node that is still catching up. Fewer confirmations from a node that is
+  merely behind are not treated as a reorganization; the pool logs the two
+  heights and resumes once the node reaches the ledger's height.
+- A pool block the node no longer holds is `unknown` while the chain could
+  still change at its height. Once it is at or below the prune point, or six
+  coinbase maturities deep, it is treated as orphaned and retires to the
+  archive like any other orphan, so blocks lost with a dropped branch do not
+  stay unknown forever.
 - Holds stop new payments and automatic retries to those recipients. Chain and
   mempool observations still update; already-broadcast payments cannot be recalled.
 - Signed payments retain their exact bytes and credit reservations if their
@@ -44,9 +69,10 @@ wallet. It does not approve an actual ledger adjustment or money movement.
   Only mature, pool-owned chain UTXOs count. Inputs committed to unrelated
   mempool transactions or exchange withdrawal reservations do not count.
   Insufficient shared funding creates a pool-wide automatic payout hold.
-- Unaffected recipients can continue when the pool is fully backed. Restored
-  funding or a restart alone never clears an existing hold. No credit is debited,
-  no future miner levy is applied, and no fee setting is changed.
+- Unaffected recipients can continue when the pool is fully backed. A hold
+  clears only when the chain contradicts it (above) or through a manual
+  reconcile; a restart alone never clears one. No credit is debited, no future
+  miner levy is applied, and no fee setting is changed.
 - The public dashboard shows holds, unreserved held credit and reserved pending
   payments. It does not expose operator notes or offer a resume button.
 
@@ -62,7 +88,16 @@ wallet. It does not approve an actual ledger adjustment or money movement.
 3. Inspect the reported network, chain tip, ledger generation, affected recipients,
    shortfall and `blocking_signed_transactions`. A local node may be behind its
    peers: synchronize normally before stopping for final inspection, and check
-   the expected network tip independently.
+   the expected network tip independently. `planned_payouts` is a dry run of
+   the next automatic payout run at `--pool-minimum-payout-atoms` (pass the
+   service's value): each recipient and amount in the order the pool would pay
+   them, with the totals in `planned_payout_atoms` and
+   `planned_payout_fees_atoms`. Nothing is signed or sent.
+   `reserved_payout_inputs` lists `payout_txid`, `input_txid` and `input_index`
+   for each input the pool planner excludes, including held and legacy abandoned
+   signatures. A separate wallet sharing the key must exclude those outpoints
+   and coordinate with the stopped pool: this offline snapshot does not lock
+   inputs in another process or remain current after the pool resumes.
 4. Reconcile funding and signed-payment history. A separate, explicitly authorized
    operator top-up may be needed. This command does **not** fund the wallet or
    authorize an external transfer. Sync any newly confirmed funding, stop, and
@@ -78,15 +113,25 @@ Command skeletons (replace angle-bracket placeholders; include the service's
 normal global model/verifier/wallet options before the subcommand):
 
 ```text
-cmfd-node --data-dir <existing-pool-data> <runtime-options> pool-payout-status --pool-payout-fee-atoms <configured-fee-atoms>
+cmfd-node --data-dir <existing-pool-data> <runtime-options> pool-payout-status --pool-payout-fee-atoms <configured-fee-atoms> --pool-minimum-payout-atoms <configured-minimum-atoms> --pool-bonus-rate-bps <configured-bonus-rate-bps>
 
-cmfd-node --data-dir <existing-pool-data> <runtime-options> pool-payout-reconcile --pool-payout-fee-atoms <configured-fee-atoms> --expected-tip <64-hex-inspected-tip> --expected-ledger-generation <inspected-generation> --note "Reviewed funding and outstanding signed payments" --acknowledge-reconciliation
+cmfd-node --data-dir <existing-pool-data> <runtime-options> pool-payout-reconcile --pool-payout-fee-atoms <configured-fee-atoms> --pool-bonus-rate-bps <configured-bonus-rate-bps> --expected-tip <64-hex-inspected-tip> --expected-ledger-generation <inspected-generation> --note "Reviewed funding and outstanding signed payments" --acknowledge-reconciliation
 ```
+
+Omit `--pool-bonus-rate-bps` on a pool without a bonus reserve. With one, pass
+the service's rate: both commands distribute any pool block that reached
+maturity while the pool was stopped, once, and a block distributed at rate
+zero never receives its bonus later.
 
 On Windows invoke the verified `cmfd-node.exe` using PowerShell's `&` when the
 path is quoted. Amounts in the report are decimal **atomic-unit strings**, not
 floating-point CMFD. The tool requires an existing `pool-ledger` below the
 selected node data directory; a typo does not create a new wallet/empty ledger.
+A pool started with `--pool-ledger-max-bytes` needs the same value on both
+commands, or they refuse the oversized snapshot exactly as `pool-serve` would.
+To inspect a copy of a running pool's ledger, copy the two snapshot files
+before the payout guard file, or stop the pool first: a guard copied before a
+newer snapshot is refused as older than or conflicting with that snapshot.
 Library integrations with custom ledger locations must retain that layout or
 provide an equally locked operator workflow.
 

@@ -33,7 +33,7 @@ use crate::{
         decode_forgematrix_v4_transparent_proof,
     },
     forgematrix_v4_proof_system_digest, forgematrix_v4_work_digest,
-    verify_model_bank_and_retain_base_input,
+    verify_model_bank_and_retain_base_input_and_layer_roots,
 };
 
 #[cfg(feature = "dory-v3-consensus-adapter")]
@@ -335,19 +335,37 @@ pub struct ForgeMatrixV4CandidateParameters {
     proof_system_digest: [u8; 32],
     model_manifest_digest: [u8; 32],
     fixed_artifact_record_digest: [u8; 32],
+    compact_mainnet: bool,
 }
 
 #[cfg(feature = "forgematrix-v4-verifier")]
 impl ForgeMatrixV4CandidateParameters {
+    fn proof_identity_for_network(network_id: [u8; 32]) -> (u32, [u8; 32]) {
+        #[cfg(feature = "direct-proof-testnet")]
+        if network_id == crate::FORGEMATRIX_V4_DIRECT_TESTNET_NETWORK_ID {
+            return (
+                crate::FORGEMATRIX_V4_DIRECT_PROOF_VERSION,
+                crate::forgematrix_v4_direct_proof_system_digest(),
+            );
+        }
+        (
+            FORGEMATRIX_V4_PROOF_VERSION,
+            forgematrix_v4_proof_system_digest(),
+        )
+    }
+
     pub fn for_network(network_id: [u8; 32]) -> Result<Self, PowError> {
+        let (proof_version, proof_system_digest) = Self::proof_identity_for_network(network_id);
         let parameters = Self {
             network_id,
             algorithm_version: FORGEMATRIX_V4_ALGORITHM_VERSION,
-            proof_version: FORGEMATRIX_V4_PROOF_VERSION,
-            proof_system_digest: forgematrix_v4_proof_system_digest(),
+            proof_version,
+            proof_system_digest,
             model_manifest_digest: crate::forgematrix_v4::PRODUCTION_V4_MODEL_MANIFEST_DIGEST,
             fixed_artifact_record_digest:
                 crate::forgematrix_v4::PRODUCTION_V4_FIXED_ARTIFACT_RECORD_DIGEST,
+            compact_mainnet: cfg!(feature = "compact-mainnet")
+                && crate::mainnet_network::is_mainnet_network(network_id),
         };
         parameters.validate_for_network(network_id)?;
         Ok(parameters)
@@ -375,10 +393,14 @@ impl ForgeMatrixV4CandidateParameters {
         if self.network_id != network_id {
             return Err(ForgeMatrixV4ConsensusError::WrongNetwork.into());
         }
+        let (expected_version, expected_digest) = Self::proof_identity_for_network(network_id);
         if network_id == [0; 32]
+            || (self.compact_mainnet
+                && (!cfg!(feature = "compact-mainnet")
+                    || !crate::mainnet_network::is_mainnet_network(network_id)))
             || self.algorithm_version != FORGEMATRIX_V4_ALGORITHM_VERSION
-            || self.proof_version != FORGEMATRIX_V4_PROOF_VERSION
-            || self.proof_system_digest != forgematrix_v4_proof_system_digest()
+            || self.proof_version != expected_version
+            || self.proof_system_digest != expected_digest
             || self.model_manifest_digest == [0; 32]
             || self.fixed_artifact_record_digest == [0; 32]
         {
@@ -399,6 +421,47 @@ impl ForgeMatrixV4CandidateParameters {
         hasher.update(&self.proof_system_digest);
         hasher.update(&self.model_manifest_digest);
         hasher.update(&self.fixed_artifact_record_digest);
+        if self.compact_mainnet {
+            hasher.update(b"CMFD/COMPACT-MAINNET/SCHEDULE/V1");
+            hasher.update(
+                &crate::compact_mainnet_fork::CompactMainnetForkIdentity::pinned().fingerprint(),
+            );
+        }
+    }
+
+    pub const fn compact_mainnet_enabled(self) -> bool {
+        self.compact_mainnet
+    }
+
+    /// Used only to reproduce the authenticated predecessor identity. A
+    /// scheduled verifier itself always retains its height-bound policy.
+    pub fn legacy_parameters(mut self) -> Self {
+        self.compact_mainnet = false;
+        self
+    }
+
+    pub fn proof_version_at_height(self, height: u64) -> u32 {
+        if self.compact_mainnet
+            && height >= crate::compact_mainnet_fork::COMPACT_MAINNET_ACTIVATION_HEIGHT
+        {
+            2
+        } else {
+            self.proof_version
+        }
+    }
+
+    pub fn proof_system_digest_at_height(self, height: u64) -> [u8; 32] {
+        if self.compact_mainnet
+            && height >= crate::compact_mainnet_fork::COMPACT_MAINNET_ACTIVATION_HEIGHT
+        {
+            crate::compact_mainnet_fork::compact_mainnet_proof_system_digest()
+        } else {
+            self.proof_system_digest
+        }
+    }
+
+    pub fn uses_direct_proof_at_height(self, height: u64) -> bool {
+        self.proof_version_at_height(height) == 2
     }
 
     pub const fn algorithm_version(self) -> u32 {
@@ -496,6 +559,8 @@ pub enum ForgeMatrixV4ConsensusError {
     WorkDigest,
     #[error("ProductionV4 proof does not meet the block target")]
     HighHash,
+    #[error("ProductionV4 work digest does not match the independently re-executed work")]
+    WorkRecomputationMismatch,
     #[error("ProductionV4 fixed artifact record is invalid: {0}")]
     FixedArtifact(#[from] ForgeMatrixV4FixedArtifactRecordError),
     #[error("ProductionV4 model bank is invalid: {0}")]
@@ -504,6 +569,9 @@ pub enum ForgeMatrixV4ConsensusError {
     Codec(#[from] ForgeMatrixV4TransparentCodecError),
     #[error("ProductionV4 proof verification failed: {0}")]
     Proof(#[from] ForgeMatrixV4ProofError),
+    #[cfg(feature = "direct-proof-testnet")]
+    #[error("direct testnet proof verification failed: {0}")]
+    DirectProof(anyhow::Error),
 }
 
 impl ExternalPreverificationBinding {
@@ -614,6 +682,17 @@ pub struct ForgeMatrixV3ConsensusVerifier {
     authority: ForgeMatrixV3VerifierAuthority,
 }
 
+/// What a ProductionV4 verifier retained from its authenticated pass over the
+/// model bank: the manifest it was checked against, the base input and the
+/// plain BLAKE3 root of every layer.
+#[cfg(feature = "forgematrix-v4-verifier")]
+#[derive(Clone, Debug)]
+pub struct ForgeMatrixV4BankIdentity {
+    pub manifest: crate::ModelBankManifest,
+    pub base_input: Arc<[u8]>,
+    pub layer_roots: Arc<[[u8; 32]]>,
+}
+
 #[cfg(feature = "forgematrix-v4-verifier")]
 pub struct ForgeMatrixV4ConsensusVerifier {
     parameters: ForgeMatrixV4CandidateParameters,
@@ -643,13 +722,29 @@ impl ForgeMatrixV4ConsensusVerifier {
             return Err(ForgeMatrixV4ConsensusError::WrongNetwork);
         }
         if proof.algorithm_version != self.parameters.algorithm_version
-            || proof.proof_version != self.parameters.proof_version
-            || proof.proof_system_digest != self.parameters.proof_system_digest
+            || proof.proof_version != self.parameters.proof_version_at_height(block.height)
+            || proof.proof_system_digest
+                != self.parameters.proof_system_digest_at_height(block.height)
             || proof.model_manifest_digest != self.parameters.model_manifest_digest
         {
             return Err(ForgeMatrixV4ConsensusError::ParameterMismatch);
         }
-        if proof.transparent_proof.len() != FORGEMATRIX_V4_TRANSPARENT_PROOF_BYTES {
+        #[cfg(feature = "direct-proof-testnet")]
+        let direct = self.parameters.uses_direct_proof_at_height(block.height);
+        #[cfg(not(feature = "direct-proof-testnet"))]
+        let direct = false;
+        let proof_len = proof.transparent_proof.len();
+        #[cfg(feature = "direct-proof-testnet")]
+        let direct_size_ok = (crate::forgematrix_v4_direct::HEADER_BYTES
+            + crate::forgematrix_v4_direct::PUBLIC_BYTES
+            + crate::forgematrix_v4_direct::REDUCTION_BYTES
+            ..crate::forgematrix_v4_direct::MAX_WIRE_BYTES)
+            .contains(&proof_len);
+        #[cfg(not(feature = "direct-proof-testnet"))]
+        let direct_size_ok = false;
+        if (direct && !direct_size_ok)
+            || (!direct && proof_len != FORGEMATRIX_V4_TRANSPARENT_PROOF_BYTES)
+        {
             return Err(ForgeMatrixV4ConsensusError::ProofSize);
         }
         let challenge =
@@ -678,7 +773,6 @@ impl ForgeMatrixV4ConsensusVerifier {
         enforce_target: bool,
     ) -> Result<(), ForgeMatrixV4ConsensusError> {
         self.preflight(block, proof, enforce_target)?;
-        let transparent = decode_forgematrix_v4_transparent_proof(&proof.transparent_proof)?;
         let statement = ForgeMatrixV4TranscriptStatement {
             block: *block,
             algorithm_version: proof.algorithm_version,
@@ -690,6 +784,17 @@ impl ForgeMatrixV4ConsensusVerifier {
             final_activation_digest: proof.final_activation_digest,
             work_digest: proof.work_digest,
         };
+        #[cfg(feature = "direct-proof-testnet")]
+        if self.parameters.uses_direct_proof_at_height(block.height) {
+            return crate::forgematrix_v4_direct::verify_wire(
+                statement,
+                self.fixed_commitments,
+                &self.base_input,
+                &proof.transparent_proof,
+            )
+            .map_err(ForgeMatrixV4ConsensusError::DirectProof);
+        }
+        let transparent = decode_forgematrix_v4_transparent_proof(&proof.transparent_proof)?;
         verify_forgematrix_v4_transparent_proof(
             statement,
             self.fixed_commitments,
@@ -848,6 +953,16 @@ impl BlockProof {
 }
 
 impl ConsensusPowVerifier {
+    #[cfg(all(test, feature = "forgematrix-v4-verifier"))]
+    pub(crate) fn v4_local_state_fixture(parameters: ForgeMatrixV4CandidateParameters) -> Self {
+        Self::V4Candidate(Arc::new(VerifierInstance::new(
+            ForgeMatrixV4ConsensusVerifier {
+                parameters,
+                fixed_commitments: Default::default(),
+                base_input: Arc::from(vec![0; 524_288]),
+            },
+        )))
+    }
     pub fn v1_legacy(profile: ForgeMatrixProfile) -> Result<Self, PowError> {
         Ok(Self::V1Legacy(Arc::new(VerifierInstance::new(
             ForgeMatrixVerifier::new(profile)?,
@@ -913,6 +1028,20 @@ impl ConsensusPowVerifier {
         fixed_record: ForgeMatrixV4FixedArtifactRecordV1,
         model_bank: ModelBank,
     ) -> Result<Self, PowError> {
+        Self::v4_candidate_for_network_with_layer_roots(network_id, fixed_record, model_bank)
+            .map(|(verifier, _)| verifier)
+    }
+
+    /// Same as [`Self::v4_candidate_for_network`], and also returns the
+    /// authenticated base input and per-layer roots captured during the same
+    /// single pass over the bank, so the bank's layers can later be re-read
+    /// and checked one at a time.
+    #[cfg(feature = "forgematrix-v4-verifier")]
+    pub fn v4_candidate_for_network_with_layer_roots<ModelBank: Read>(
+        network_id: [u8; 32],
+        fixed_record: ForgeMatrixV4FixedArtifactRecordV1,
+        model_bank: ModelBank,
+    ) -> Result<(Self, ForgeMatrixV4BankIdentity), PowError> {
         fixed_record
             .validate()
             .map_err(ForgeMatrixV4ConsensusError::from)?;
@@ -924,16 +1053,27 @@ impl ConsensusPowVerifier {
             return Err(ForgeMatrixV4ConsensusError::ParameterMismatch.into());
         }
         let parameters = ForgeMatrixV4CandidateParameters::from_record(network_id, &fixed_record)?;
-        let base_input =
-            verify_model_bank_and_retain_base_input(model_bank, fixed_record.manifest())
-                .map_err(ForgeMatrixV4ConsensusError::from)?;
-        Ok(Self::V4Candidate(Arc::new(VerifierInstance::new(
+        let (base_input, layer_roots) = verify_model_bank_and_retain_base_input_and_layer_roots(
+            model_bank,
+            fixed_record.manifest(),
+        )
+        .map_err(ForgeMatrixV4ConsensusError::from)?;
+        let base_input: Arc<[u8]> = Arc::from(base_input);
+        let verifier = Self::V4Candidate(Arc::new(VerifierInstance::new(
             ForgeMatrixV4ConsensusVerifier {
                 parameters,
                 fixed_commitments: fixed_record.fixed_commitments(),
-                base_input: Arc::from(base_input),
+                base_input: Arc::clone(&base_input),
             },
-        ))))
+        )));
+        Ok((
+            verifier,
+            ForgeMatrixV4BankIdentity {
+                manifest: *fixed_record.manifest(),
+                base_input,
+                layer_roots: Arc::from(layer_roots),
+            },
+        ))
     }
 
     /// Test-only constructor for exercising the bank-read authority boundary
@@ -1644,6 +1784,10 @@ impl ConsensusPowVerifier {
     }
 }
 
+#[cfg(all(test, feature = "compact-mainnet"))]
+#[path = "compact_mainnet_tests.rs"]
+pub(crate) mod compact_mainnet_tests;
+
 #[cfg(feature = "dory-v3-consensus-adapter")]
 impl ForgeMatrixV3ConsensusVerifier {
     fn production_authority(
@@ -2103,6 +2247,76 @@ mod tests {
                 false
             ),
             Err(ForgeMatrixV4ConsensusError::WrongNetwork)
+        ));
+    }
+
+    #[cfg(feature = "direct-proof-testnet")]
+    #[test]
+    fn direct_testnet_selects_only_its_versioned_proof_identity() {
+        let direct = ForgeMatrixV4CandidateParameters::for_network(
+            crate::FORGEMATRIX_V4_DIRECT_TESTNET_NETWORK_ID,
+        )
+        .unwrap();
+        let original = ForgeMatrixV4CandidateParameters::production_testnet();
+        assert_eq!(
+            direct.proof_version(),
+            crate::FORGEMATRIX_V4_DIRECT_PROOF_VERSION
+        );
+        assert_eq!(
+            direct.proof_system_digest(),
+            crate::forgematrix_v4_direct_proof_system_digest()
+        );
+        assert_eq!(original.proof_version(), FORGEMATRIX_V4_PROOF_VERSION);
+        assert_ne!(direct.proof_system_digest(), original.proof_system_digest());
+        assert_eq!(
+            crate::wire::max_block_bytes_for_network(direct.network_id()),
+            crate::PRODUCTION_V4_MAX_BLOCK_BYTES
+        );
+        assert_eq!(
+            crate::wire::max_proof_bytes_for_network(direct.network_id()),
+            crate::wire::DIRECT_PROOF_TESTNET_MAX_PROOF_BYTES
+        );
+        assert!(matches!(
+            direct.validate_for_network(original.network_id()),
+            Err(PowError::V4(ForgeMatrixV4ConsensusError::WrongNetwork))
+        ));
+        let verifier = ForgeMatrixV4ConsensusVerifier {
+            parameters: direct,
+            fixed_commitments: Default::default(),
+            base_input: Arc::from([]),
+        };
+        let challenge = block(direct.network_id());
+        let nonce = 7;
+        let challenge_digest = crate::forgematrix_v4_challenge_digest(
+            &challenge,
+            nonce,
+            direct.model_manifest_digest(),
+        );
+        let final_activation_digest = [2; 32];
+        let work_digest = crate::forgematrix_v4_work_digest(
+            direct.model_manifest_digest(),
+            challenge_digest,
+            final_activation_digest,
+        );
+        let mut candidate = ForgeMatrixV4CandidateProof {
+            algorithm_version: direct.algorithm_version(),
+            proof_version: direct.proof_version(),
+            nonce,
+            proof_system_digest: direct.proof_system_digest(),
+            model_manifest_digest: direct.model_manifest_digest(),
+            challenge_digest,
+            final_activation_digest,
+            work_digest,
+            transparent_proof: Vec::new(),
+        };
+        assert!(matches!(
+            verifier.preflight(&challenge, &candidate, false),
+            Err(ForgeMatrixV4ConsensusError::ProofSize)
+        ));
+        candidate.proof_version = FORGEMATRIX_V4_PROOF_VERSION;
+        assert!(matches!(
+            verifier.preflight(&challenge, &candidate, false),
+            Err(ForgeMatrixV4ConsensusError::ParameterMismatch)
         ));
     }
 
@@ -2869,7 +3083,7 @@ mod tests {
 
     #[cfg(feature = "dory-v3-consensus-adapter")]
     fn destination(byte: u8) -> [u8; 32] {
-        SigningKey::from_bytes(&[byte; 32])
+        SigningKey::from_slice(&[byte; 32])
             .unwrap()
             .verifying_key()
             .to_bytes()

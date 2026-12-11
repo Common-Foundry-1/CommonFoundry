@@ -1,13 +1,16 @@
 # Common Foundry for HiveOS
 
-This is the NVIDIA mainnet custom-miner package. Packages are scheduled for
-October 2, 2026 at noon Central; mining starts October 3 at noon Central.
-Starting it early prepares the model and waits for the authenticated launch.
+This is the NVIDIA mainnet custom-miner package. Version 1.0.26 searches
+faster: the GPU keeps searching while shares are with the pool, and the search
+kernel is newer. The speed-up was measured on an RTX 4070 Ti SUPER, an
+RTX 4090 and an RTX 5070 Ti; other cards were not measured. Pools, shares and proofs are
+unchanged. Leave the GPU memory clock at stock: a low memory clock lock, such
+as 810 MHz, halves the rate.
 
 In your flight sheet, choose **Custom** and use the installation URL for
-`commonfoundry-mainnet-hiveos-1.0.0.tar.gz` from the official release.
+`commonfoundry-mainnet-hiveos-1.0.26.tar.gz` from the official release.
 
-- **Wallet template:** `%WAL%` (your 64-character CMFD destination public key)
+- **Wallet template:** `%WAL%` (your CMFD receive address: a checksummed `cmfd1...` address or the 64-character destination public key)
 - **Pool URL:** the complete `cmfd+tls://IP:PORT?pin=...` URL supplied by the pool
 - **Hash algorithm:** `forgematrix_v4`
 - **Extra config:** optional JSON, for example `{"gpus":[0,2]}`
@@ -46,8 +49,8 @@ wallet address and the correct pool certificate pin are required.
 For manual installation, run HiveOS's own installer with the official asset URL:
 
 ```sh
-/hive/miners/custom/custom-get 'https://github.com/JustAResearcher/CommonFoundry-Binaries/releases/download/v1.0.0/commonfoundry-mainnet-hiveos-1.0.0.tar.gz'
+/hive/miners/custom/custom-get 'https://github.com/Common-Foundry-1/CommonFoundry-Binaries/releases/download/v1.0.26/commonfoundry-mainnet-hiveos-1.0.26.tar.gz'
 ```
 
-That URL becomes usable when the scheduled release is published. Before launch,
-configure HiveOS watchdogs to allow model preparation and the scheduled wait.
+Verify the archive against the release's signed checksum manifest. Allow the
+watchdog enough time for first-start model preparation.

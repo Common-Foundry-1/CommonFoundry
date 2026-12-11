@@ -36,13 +36,13 @@ use cmfd_consensus::forgematrix_v4_proof::forgematrix_v4_mask_coefficients;
 use cmfd_consensus::forgematrix_v4_proof_codec::decode_forgematrix_v4_transparent_proof;
 #[cfg(feature = "production-v4")]
 use cmfd_consensus::{
-    BlockChallenge, Coinbase, FORGEMATRIX_V4_ALGORITHM_VERSION, FORGEMATRIX_V4_FIELD_MODULUS,
-    FORGEMATRIX_V4_FINAL_ACTIVATION_DIGEST_DOMAIN, FORGEMATRIX_V4_PROOF_VERSION,
-    FORGEMATRIX_V4_PUBLIC_FINAL_ACTIVATION_BYTES, ForgeMatrixV4CandidateProof,
+    BlockChallenge, Coinbase, FORGEMATRIX_V4_FIELD_MODULUS,
+    FORGEMATRIX_V4_FINAL_ACTIVATION_DIGEST_DOMAIN, FORGEMATRIX_V4_PUBLIC_FINAL_ACTIVATION_BYTES,
+    ForgeMatrixV4CandidateParameters, ForgeMatrixV4CandidateProof,
     ForgeMatrixV4FixedArtifactRecordV1, PRODUCTION_V2_LAYERS,
     PRODUCTION_V4_FIXED_ARTIFACT_RECORD_DIGEST, PRODUCTION_V4_MAX_BLOCK_BYTES,
     PRODUCTION_V4_MAX_PROOF_BYTES, Transaction, forgematrix_v4_challenge_digest,
-    forgematrix_v4_proof_system_digest, forgematrix_v4_work_digest,
+    forgematrix_v4_work_digest,
 };
 #[cfg(feature = "production-v3-testnet")]
 use cmfd_consensus::{
@@ -69,7 +69,7 @@ use cmfd_node::peer::{
 };
 #[cfg(feature = "production-v4")]
 use cmfd_node::pool::{
-    PoolClient, PoolClientConfig, PoolClientEvent, PoolError, PoolWorkSearchResult,
+    PoolClient, PoolClientConfig, PoolClientEvent, PoolError, PoolShareResult, PoolWorkSearchResult,
 };
 #[cfg(feature = "production-v4")]
 use cmfd_node::production_v4_pool::{
@@ -113,7 +113,7 @@ const DEFAULT_MINER_P2P_ADDRESS: SocketAddr = COMPILED_NETWORK_PROFILE.miner_p2p
 const DEFAULT_BATCH_SIZE: u32 = match COMPILED_NETWORK_PROFILE.proof {
     ProofProfile::DevnetV2Reference => 8_192,
     ProofProfile::ProductionV3 => 64,
-    ProofProfile::ProductionV4 => 1,
+    ProofProfile::ProductionV4 | ProofProfile::ProductionV4Direct => 1,
 };
 const MAX_BATCH_SIZE: u32 = 65_536;
 #[cfg(feature = "production-v3")]
@@ -127,8 +127,10 @@ const PEER_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// Covers the external verifier's bounded 900-second authenticated restart
 /// while still placing a hard ceiling on retaining one exact candidate.
 const FOUND_BLOCK_RETRY_BUDGET: Duration = Duration::from_secs(20 * 60);
+/// A multiple of 3: the replay worker's 192-row search kernel takes the
+/// nonces of a batch three at a time.
 #[cfg(feature = "production-v4")]
-const PRODUCTION_V4_POOL_SEARCH_BATCH_SIZE: u32 = 32;
+const PRODUCTION_V4_POOL_SEARCH_BATCH_SIZE: u32 = 33;
 #[cfg(feature = "production-v4")]
 const POOL_RECONNECT_INITIAL: Duration = Duration::from_millis(250);
 #[cfg(feature = "production-v4")]
@@ -180,6 +182,9 @@ struct ProductionV3Cli {
 enum Command {
     /// Print the canonical identity compiled into this miner without opening CUDA or artifacts.
     NetworkInfo,
+    /// Report pool-only compact-mainnet compatibility without opening a GPU.
+    #[cfg(feature = "production-mainnet")]
+    PoolCompatibilityInfo,
     /// Verify packaged mainnet identity without starting workers or waiting for genesis.
     #[cfg(feature = "production-v4")]
     MainnetLaunchInfo,
@@ -209,7 +214,8 @@ enum Command {
         /// CPU preparation workers per GPU; 0 automatically divides host threads across GPUs.
         #[arg(long, default_value_t = AUTO_WORKERS_PER_GPU)]
         workers_per_gpu: usize,
-        /// 32-byte x-only Schnorr payout key as 64 hexadecimal characters.
+        /// 32-byte x-only Schnorr payout key: a checksummed address (cmfd1...)
+        /// or 64 hexadecimal characters.
         #[arg(long)]
         miner: Option<String>,
         /// Seconds between rig-rate reports.
@@ -225,7 +231,8 @@ enum Command {
         /// Complete cmfd+tls://NUMERIC_IP:PORT?pin=64_HEX pool URL.
         #[arg(long)]
         pool: String,
-        /// 32-byte x-only payout address as 64 hexadecimal characters.
+        /// 32-byte x-only payout address: a checksummed address (cmfd1...) or
+        /// 64 hexadecimal characters.
         #[arg(long)]
         miner: String,
         /// Pool worker name: 1-32 letters, numbers, dots, underscores, or hyphens.
@@ -235,6 +242,10 @@ enum Command {
         /// An inherited single CUDA_VISIBLE_DEVICES selector is also honored.
         #[arg(long)]
         gpu: Option<String>,
+        /// Release this miner's GPU model before submitting each share, for
+        /// pool replay/proving sharing this GPU. Reload before the next search.
+        #[arg(long)]
+        yield_gpu_on_share: bool,
         /// Absolute path to the pinned ProductionV4 model bank.
         #[arg(long)]
         production_v4_bank: PathBuf,
@@ -260,7 +271,8 @@ enum Command {
         /// Allow a numeric public peer address for explicitly enabled public testing.
         #[arg(long)]
         allow_public_peers: bool,
-        /// 32-byte x-only Schnorr payout key as 64 hexadecimal characters.
+        /// 32-byte x-only Schnorr payout key: a checksummed address (cmfd1...)
+        /// or 64 hexadecimal characters.
         #[arg(long)]
         miner: String,
         /// Nonce to qualify. The low-difficulty tester network normally uses zero.
@@ -323,7 +335,8 @@ enum Command {
         /// Exact canonical RCNET1-LAUNCH-CANDIDATE-V2.json.
         #[arg(long)]
         candidate: PathBuf,
-        /// 32-byte x-only Schnorr payout key as 64 hexadecimal characters.
+        /// 32-byte x-only Schnorr payout key: a checksummed address (cmfd1...)
+        /// or 64 hexadecimal characters.
         #[arg(long)]
         miner: String,
         /// Complete release-pinned ProductionV4 model bank.
@@ -485,7 +498,8 @@ enum Command {
         /// CPU preparation workers per GPU; 0 automatically divides host threads across GPUs.
         #[arg(long, default_value_t = AUTO_WORKERS_PER_GPU)]
         workers_per_gpu: usize,
-        /// 32-byte x-only Schnorr payout key as 64 hexadecimal characters.
+        /// 32-byte x-only Schnorr payout key: a checksummed address (cmfd1...)
+        /// or 64 hexadecimal characters.
         #[arg(long)]
         miner: Option<String>,
         /// Seconds between rig-rate reports.
@@ -611,6 +625,13 @@ struct WorkerThreadError {
 
 fn main() -> Result<()> {
     let command = Cli::parse().command;
+    #[cfg(feature = "production-mainnet")]
+    if matches!(&command, Command::PoolCompatibilityInfo) {
+        std::io::stdout()
+            .lock()
+            .write_all(&canonical_pool_compatibility_info_json()?)?;
+        return Ok(());
+    }
     #[cfg(feature = "production-v4")]
     if matches!(&command, Command::MainnetLaunchInfo) {
         std::io::stdout()
@@ -623,6 +644,10 @@ fn main() -> Result<()> {
     }
     match command {
         Command::NetworkInfo => write_miner_network_info(),
+        #[cfg(feature = "production-mainnet")]
+        Command::PoolCompatibilityInfo => {
+            unreachable!("pool-compatibility-info exits before work dispatch")
+        }
         #[cfg(feature = "production-v4")]
         Command::MainnetLaunchInfo => {
             unreachable!("mainnet-launch-info exits before work dispatch")
@@ -657,6 +682,7 @@ fn main() -> Result<()> {
             miner,
             worker,
             gpu,
+            yield_gpu_on_share,
             production_v4_bank,
             production_v4_replay_worker,
             production_v4_scratch,
@@ -667,6 +693,7 @@ fn main() -> Result<()> {
             miner,
             worker,
             gpu,
+            yield_gpu_on_share,
             model_bank: production_v4_bank,
             replay_worker: production_v4_replay_worker,
             scratch_directory: production_v4_scratch,
@@ -925,12 +952,47 @@ fn write_miner_network_info() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "production-mainnet")]
+fn canonical_pool_compatibility_info_json() -> Result<Vec<u8>> {
+    use cmfd_consensus::compact_mainnet_fork::CompactMainnetForkIdentity;
+    // Report the compiled pool policy without requiring a launch beacon next
+    // to this executable. Actual pool setup still authenticates launch params
+    // and checks the exact predecessor before enabling compatibility.
+    let identity = CompactMainnetForkIdentity::pinned();
+    if COMPILED_NETWORK_PROFILE.network_id != identity.network_id {
+        bail!("compact pool compatibility requires the pinned mainnet network");
+    }
+    let build_source_commit = option_env!("CMFD_BUILD_SOURCE_COMMIT");
+    if build_source_commit.is_some_and(|value| !valid_build_source_commit(value)) {
+        bail!("compiled build source commit is not nonzero lowercase 40- or 64-character hex");
+    }
+    let mut encoded = serde_json::to_vec(&serde_json::json!({
+        "format": "commonfoundry-pool-miner-compatibility",
+        "format_version": 1,
+        "build_source_commit": build_source_commit,
+        "network_id": hex::encode(identity.network_id),
+        "pool_protocol_version": cmfd_node::pool::POOL_PROTOCOL_VERSION,
+        "accepted_consensus_fingerprints": [
+            hex::encode(identity.predecessor_fingerprint),
+            hex::encode(identity.fingerprint()),
+        ],
+        "compact_mainnet_activation_height": identity.activation_height,
+        "compact_mainnet_proof_system_digest": hex::encode(identity.after.proof_system_digest),
+        "compact_mainnet_block_proof_generation": false,
+        "activates_mainnet_fork": false,
+        "scope": "pool-nonce-search",
+    }))?;
+    encoded.push(b'\n');
+    Ok(encoded)
+}
+
 #[cfg(feature = "production-v4")]
 struct ProductionV4PoolMinerOptions {
     pool: String,
     miner: String,
     worker: String,
     gpu: Option<String>,
+    yield_gpu_on_share: bool,
     model_bank: PathBuf,
     replay_worker: PathBuf,
     scratch_directory: PathBuf,
@@ -1100,7 +1162,7 @@ struct PoolMinerStatistics {
     stale: u64,
     blocks: u64,
     credited_atoms: u64,
-    telemetry_warning_printed: bool,
+    telemetry_warning_printed: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "production-v4")]
@@ -1118,19 +1180,36 @@ impl PoolMinerStatistics {
             stale: 0,
             blocks: 0,
             credited_atoms: 0,
-            telemetry_warning_printed: false,
+            telemetry_warning_printed: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn record_search(
-        &mut self,
-        result: &PoolWorkSearchResult,
-        scheduled_work: u64,
-        elapsed: Duration,
-    ) {
+    /// Counts the pool's answer to a share. `remote_credited_atoms` is the
+    /// session's credit before this answer.
+    fn record_share(&mut self, submitted: &PoolShareResult, remote_credited_atoms: &mut u64) {
+        if submitted.accepted {
+            self.accepted = self.accepted.saturating_add(1);
+        } else {
+            self.rejected = self.rejected.saturating_add(1);
+            if submitted.code == "stale_job" {
+                self.stale = self.stale.saturating_add(1);
+            }
+        }
+        if submitted.block_accepted {
+            self.blocks = self.blocks.saturating_add(1);
+        }
+        let newly_credited = submitted
+            .session
+            .credited_devnet_atoms
+            .saturating_sub(*remote_credited_atoms);
+        *remote_credited_atoms = submitted.session.credited_devnet_atoms;
+        self.credited_atoms = self.credited_atoms.saturating_add(newly_credited);
+    }
+
+    fn record_search(&mut self, result: &PoolWorkSearchResult, elapsed: Duration) {
         self.completed_work = self
             .completed_work
-            .saturating_add(pool_search_work_completed(result, scheduled_work));
+            .saturating_add(pool_search_work_completed(result));
         self.search_time = self.search_time.saturating_add(elapsed);
     }
 
@@ -1152,55 +1231,63 @@ impl PoolMinerStatistics {
         )
     }
 
+    /// Prints the statistics line when it is due. Asking the GPU for its
+    /// power and temperature takes tens of milliseconds, so that and the
+    /// printing run on their own thread and the search does not wait.
     fn report_if_due(&mut self, height: u64, interval: Duration, gpu: &ResolvedPoolGpu) {
         if self.last_report.elapsed() < interval {
             return;
         }
         let report_at = Instant::now();
         let rate = self.work_rate_since_last_report();
-        let telemetry = match query_nvidia_smi() {
-            Ok(telemetry) => match pool_gpu_telemetry(&telemetry, gpu) {
-                Some(value) => Some(value.clone()),
-                None => {
-                    if !self.telemetry_warning_printed {
-                        println!(
-                            "Selected GPU {} is absent from NVIDIA telemetry; mining will continue.",
-                            gpu.uuid
-                        );
-                        self.telemetry_warning_printed = true;
-                    }
-                    None
-                }
-            },
-            Err(error) => {
-                if !self.telemetry_warning_printed {
-                    println!("NVIDIA telemetry unavailable ({error}); mining will continue.");
-                    self.telemetry_warning_printed = true;
-                }
-                None
-            }
-        };
-        let power = telemetry.as_ref().and_then(|value| value.power_watts);
-        let efficiency = power
-            .filter(|value| *value > 0.0)
-            .map(|value| rate * 3_600_000.0 / value);
-        let temperature = telemetry
-            .as_ref()
-            .and_then(|value| value.temperature_celsius);
-        println!(
-            "MINER STATS | GPU {} ({}) | height {height} | hashrate {rate:.2} FW/s | accepted {} | rejected {} | stale {} | blocks {} | credit {} atoms | power {} | efficiency {} | temp {} | uptime {}",
-            gpu.physical_index,
-            gpu.uuid,
+        let (accepted, rejected, stale, blocks, credited_atoms) = (
             self.accepted,
             self.rejected,
             self.stale,
             self.blocks,
             self.credited_atoms,
-            format_metric(power, "W"),
-            format_metric(efficiency, "FW/kWh"),
-            format_metric(temperature, "C"),
-            format_duration(self.started_at.elapsed()),
         );
+        let uptime = self.started_at.elapsed();
+        let gpu = gpu.clone();
+        let warning_printed = Arc::clone(&self.telemetry_warning_printed);
+        thread::spawn(move || {
+            let telemetry = match query_nvidia_smi() {
+                Ok(telemetry) => match pool_gpu_telemetry(&telemetry, &gpu) {
+                    Some(value) => Some(value.clone()),
+                    None => {
+                        if !warning_printed.swap(true, Ordering::AcqRel) {
+                            println!(
+                                "Selected GPU {} is absent from NVIDIA telemetry; mining will continue.",
+                                gpu.uuid
+                            );
+                        }
+                        None
+                    }
+                },
+                Err(error) => {
+                    if !warning_printed.swap(true, Ordering::AcqRel) {
+                        println!("NVIDIA telemetry unavailable ({error}); mining will continue.");
+                    }
+                    None
+                }
+            };
+            let power = telemetry.as_ref().and_then(|value| value.power_watts);
+            let efficiency = power
+                .filter(|value| *value > 0.0)
+                .map(|value| rate * 3_600_000.0 / value);
+            let temperature = telemetry
+                .as_ref()
+                .and_then(|value| value.temperature_celsius);
+            println!(
+                "MINER STATS | GPU {} ({}) | height {height} | hashrate {rate:.2} FW/s | accepted {accepted} | rejected {rejected} | stale {stale} | blocks {blocks} | credit {credited_atoms} atoms | power {} | efficiency {} | temp {} | uptime {}",
+                gpu.physical_index,
+                gpu.uuid,
+                format_metric(power, "W"),
+                format_metric(efficiency, "FW/kWh"),
+                format_metric(temperature, "C"),
+                format_duration(uptime),
+            );
+        });
         self.last_completed_work = self.completed_work;
         self.last_search_time = self.search_time;
         self.last_report = report_at;
@@ -1208,31 +1295,28 @@ impl PoolMinerStatistics {
 }
 
 #[cfg(feature = "production-v4")]
-fn pool_search_work_completed(result: &PoolWorkSearchResult, scheduled_work: u64) -> u64 {
+fn pool_search_work_completed(result: &PoolWorkSearchResult) -> u64 {
+    // A search that finds a share stops at it; the search that follows reads
+    // the rest of the same GPU batch, so each lane is counted once.
     match result {
-        PoolWorkSearchResult::Found { .. } | PoolWorkSearchResult::Exhausted { .. } => {
-            scheduled_work
+        PoolWorkSearchResult::Found {
+            attempts_completed, ..
         }
-        PoolWorkSearchResult::Cancelled {
+        | PoolWorkSearchResult::Exhausted {
+            attempts_completed, ..
+        }
+        | PoolWorkSearchResult::Cancelled {
             attempts_completed, ..
         } => *attempts_completed,
     }
 }
 
 #[cfg(feature = "production-v4")]
-fn scheduled_pool_search_work(start_nonce: u64) -> u64 {
-    let requested = u64::from(PRODUCTION_V4_POOL_SEARCH_BATCH_SIZE);
-    let remaining_after_first = u64::MAX - start_nonce;
-    if remaining_after_first < requested - 1 {
-        remaining_after_first + 1
-    } else {
-        requested
-    }
-}
-
-#[cfg(feature = "production-v4")]
 fn run_production_v4_pool_miner(options: ProductionV4PoolMinerOptions) -> Result<()> {
-    if COMPILED_NETWORK_PROFILE.proof != ProofProfile::ProductionV4 {
+    if !matches!(
+        COMPILED_NETWORK_PROFILE.proof,
+        ProofProfile::ProductionV4 | ProofProfile::ProductionV4Direct
+    ) {
         bail!("pool mining requires a ProductionV4 network build");
     }
     if options.stats_seconds == 0 {
@@ -1258,6 +1342,8 @@ fn run_production_v4_pool_miner(options: ProductionV4PoolMinerOptions) -> Result
         worker.clone(),
         payout,
     )?;
+    #[cfg(feature = "production-mainnet")]
+    let client_config = client_config.with_compact_mainnet_compatibility()?;
     let searcher = ProductionV4PersistentPoolSearcher::start(production_v4_pool_searcher_config(
         &options.replay_worker,
         &options.model_bank,
@@ -1301,6 +1387,10 @@ fn run_production_v4_pool_miner(options: ProductionV4PoolMinerOptions) -> Result
             "Connected to pool at height {}.",
             client.current_job().challenge.height.saturating_sub(1)
         );
+        println!(
+            "Pool consensus fingerprint: {}",
+            hex::encode(client.consensus_fingerprint())
+        );
         match mine_production_v4_pool_session(
             &mut client,
             &searcher,
@@ -1309,6 +1399,7 @@ fn run_production_v4_pool_miner(options: ProductionV4PoolMinerOptions) -> Result
             report_interval,
             &worker,
             &gpu,
+            options.yield_gpu_on_share,
         ) {
             Ok(()) => break,
             Err(error) if pool_error_is_reconnectable(&error) => {
@@ -1330,6 +1421,7 @@ fn run_production_v4_pool_miner(options: ProductionV4PoolMinerOptions) -> Result
 }
 
 #[cfg(feature = "production-v4")]
+#[allow(clippy::too_many_arguments)]
 fn mine_production_v4_pool_session(
     client: &mut PoolClient,
     searcher: &ProductionV4PersistentPoolSearcher,
@@ -1338,10 +1430,12 @@ fn mine_production_v4_pool_session(
     report_interval: Duration,
     worker: &str,
     gpu: &ResolvedPoolGpu,
+    yield_gpu_on_share: bool,
 ) -> Result<(), PoolError> {
     let mut job_id = None;
     let mut next_nonce = 0_u64;
     let mut remote_credited_atoms = 0_u64;
+    let mut shares_in_flight: Vec<([u8; 32], u64)> = Vec::new();
     let mut job_started = Instant::now();
     let mut job_completed_work_base = statistics.completed_work;
     let mut job_search_time_base = statistics.search_time;
@@ -1372,22 +1466,14 @@ fn mine_production_v4_pool_session(
             job_search_time_base = statistics.search_time;
         }
         let search_started = Instant::now();
-        let scheduled_work = scheduled_pool_search_work(next_nonce);
         let result = searcher.search(&job, next_nonce, stop)?;
-        statistics.record_search(&result, scheduled_work, search_started.elapsed());
-        let (completed_work, search_micros) = statistics.work_progress();
-        client.report_work_progress(completed_work, search_micros)?;
+        statistics.record_search(&result, search_started.elapsed());
         let following_nonce = match &result {
             PoolWorkSearchResult::Found { next_nonce, .. }
             | PoolWorkSearchResult::Exhausted { next_nonce, .. }
             | PoolWorkSearchResult::Cancelled { next_nonce, .. } => *next_nonce,
         };
         next_nonce = following_nonce;
-        statistics.report_if_due(
-            client.current_job().challenge.height.saturating_sub(1),
-            report_interval,
-            gpu,
-        );
 
         let nonce = match result {
             PoolWorkSearchResult::Found {
@@ -1418,60 +1504,144 @@ fn mine_production_v4_pool_session(
             }
             PoolWorkSearchResult::Cancelled { .. } => return Ok(()),
             PoolWorkSearchResult::Exhausted { .. } => {
-                match client.receive() {
-                    Ok(PoolClientEvent::Job(_)) => {}
-                    Ok(PoolClientEvent::ShareResult(_)) => {
-                        return Err(PoolError::InvalidMessage(
-                            "pool sent an unsolicited share result".to_owned(),
-                        ));
+                // A GPU batch ends here, so the counters cover whole batches.
+                let (completed_work, search_micros) = statistics.work_progress();
+                client.report_work_progress(completed_work, search_micros)?;
+                statistics.report_if_due(
+                    client.current_job().challenge.height.saturating_sub(1),
+                    report_interval,
+                    gpu,
+                );
+                // Take what arrived during the batch without waiting for it,
+                // because the GPU is idle until the next search starts: new
+                // jobs, and the pool's answers to the shares in flight. A
+                // share the pool was too busy to check goes out again once
+                // per batch.
+                let mut resend = Vec::new();
+                while let Some(event) = client.try_receive()? {
+                    let PoolClientEvent::ShareResult(submitted) = event else {
+                        continue;
+                    };
+                    let share = take_share_in_flight(&mut shares_in_flight, &submitted)?;
+                    if pool_asks_to_resend_share(&submitted, share.0, client) {
+                        resend.push(share);
+                    } else {
+                        statistics.record_share(&submitted, &mut remote_credited_atoms);
                     }
-                    Err(PoolError::Io(error))
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) => {}
-                    Err(error) => return Err(error),
+                }
+                for (share_job_id, share_nonce) in resend {
+                    client.send_share(share_job_id, share_nonce)?;
+                    shares_in_flight.push((share_job_id, share_nonce));
                 }
                 continue;
             }
         };
 
-        let Some(mut submitted) = client.submit_share_interruptible(job.job_id, nonce, stop)?
-        else {
-            return Ok(());
-        };
-        while matches!(
-            submitted.code.as_str(),
-            "verifier_busy" | "share_rate_limited"
-        ) && !stop.load(Ordering::Acquire)
-        {
-            if !pool_interruptible_sleep(stop, Duration::from_millis(250)) {
-                return Ok(());
-            }
-            let Some(result) = client.submit_share_interruptible(job.job_id, nonce, stop)? else {
-                return Ok(());
-            };
-            submitted = result;
+        if yield_gpu_on_share {
+            let started = Instant::now();
+            searcher.evict_model()?;
+            eprintln!(
+                "CMFD_MINER_GPU_YIELD seconds={:.6}",
+                started.elapsed().as_secs_f64()
+            );
         }
-        if submitted.accepted {
-            statistics.accepted = statistics.accepted.saturating_add(1);
+
+        // The search goes on while the pool checks shares. Only when
+        // POOL_SHARES_IN_FLIGHT_LIMIT of them are unanswered does this share
+        // wait for an answer first. With `yield_gpu_on_share` the pool checks
+        // shares on this GPU and has it until it has answered them all.
+        let unanswered_after_send = if yield_gpu_on_share {
+            0
         } else {
-            statistics.rejected = statistics.rejected.saturating_add(1);
-            if submitted.code == "stale_job" {
-                statistics.stale = statistics.stale.saturating_add(1);
-            }
+            POOL_SHARES_IN_FLIGHT_LIMIT
+        };
+        if !settle_pool_shares(
+            client,
+            stop,
+            statistics,
+            &mut remote_credited_atoms,
+            &mut shares_in_flight,
+            POOL_SHARES_IN_FLIGHT_LIMIT - 1,
+        )? {
+            return Ok(());
         }
-        if submitted.block_accepted {
-            statistics.blocks = statistics.blocks.saturating_add(1);
+        client.send_share(job.job_id, nonce)?;
+        shares_in_flight.push((job.job_id, nonce));
+        if !settle_pool_shares(
+            client,
+            stop,
+            statistics,
+            &mut remote_credited_atoms,
+            &mut shares_in_flight,
+            unanswered_after_send,
+        )? {
+            return Ok(());
         }
-        let newly_credited = submitted
-            .session
-            .credited_devnet_atoms
-            .saturating_sub(remote_credited_atoms);
-        remote_credited_atoms = submitted.session.credited_devnet_atoms;
-        statistics.credited_atoms = statistics.credited_atoms.saturating_add(newly_credited);
     }
     Ok(())
+}
+
+/// Shares that may await the pool's answer while the search goes on. The pool
+/// lets a session send this many at once before it limits the rate.
+#[cfg(feature = "production-v4")]
+const POOL_SHARES_IN_FLIGHT_LIMIT: usize = 8;
+
+/// Removes the share that `submitted` answers from the shares in flight.
+#[cfg(feature = "production-v4")]
+fn take_share_in_flight(
+    shares_in_flight: &mut Vec<([u8; 32], u64)>,
+    submitted: &PoolShareResult,
+) -> Result<([u8; 32], u64), PoolError> {
+    let position = shares_in_flight
+        .iter()
+        .position(|share| *share == (submitted.job_id, submitted.nonce))
+        .ok_or_else(|| {
+            PoolError::InvalidMessage("pool sent an unsolicited share result".to_owned())
+        })?;
+    Ok(shares_in_flight.remove(position))
+}
+
+/// Whether the pool was too busy to check a share of the job it still offers.
+#[cfg(feature = "production-v4")]
+fn pool_asks_to_resend_share(
+    submitted: &PoolShareResult,
+    share_job_id: [u8; 32],
+    client: &PoolClient,
+) -> bool {
+    matches!(
+        submitted.code.as_str(),
+        "verifier_busy" | "share_rate_limited"
+    ) && client.current_job().job_id == share_job_id
+}
+
+/// Waits for the pool's answers until at most `unanswered` shares are in
+/// flight and counts them, sending a share again while the pool is too busy to
+/// check it. Returns false when `stop` was set first.
+#[cfg(feature = "production-v4")]
+fn settle_pool_shares(
+    client: &mut PoolClient,
+    stop: &AtomicBool,
+    statistics: &mut PoolMinerStatistics,
+    remote_credited_atoms: &mut u64,
+    shares_in_flight: &mut Vec<([u8; 32], u64)>,
+    unanswered: usize,
+) -> Result<bool, PoolError> {
+    while shares_in_flight.len() > unanswered {
+        let Some(submitted) = client.wait_for_share_result(stop)? else {
+            return Ok(false);
+        };
+        let (share_job_id, share_nonce) = take_share_in_flight(shares_in_flight, &submitted)?;
+        if !pool_asks_to_resend_share(&submitted, share_job_id, client) {
+            statistics.record_share(&submitted, remote_credited_atoms);
+            continue;
+        }
+        if !pool_interruptible_sleep(stop, Duration::from_millis(250)) {
+            return Ok(false);
+        }
+        client.send_share(share_job_id, share_nonce)?;
+        shares_in_flight.push((share_job_id, share_nonce));
+    }
+    Ok(true)
 }
 
 #[cfg(feature = "production-v4")]
@@ -2306,19 +2476,37 @@ fn submit_v4_template(
         bail!("ProductionV4 fixed artifact record is not the compiled testnet record");
     }
 
+    let parameters = ForgeMatrixV4CandidateParameters::for_network(template.challenge.network_id)?;
     let transparent_proof = read_bounded_file(
         transparent_proof_path,
         PRODUCTION_V4_MAX_PROOF_BYTES,
         "ProductionV4 transparent proof",
     )?;
-    let decoded = decode_forgematrix_v4_transparent_proof(&transparent_proof)?;
     let challenge_digest =
         forgematrix_v4_challenge_digest(&template.challenge, nonce, fixed_record.manifest_digest());
-    let final_activation_digest =
+    #[cfg(any(feature = "direct-proof-testnet", feature = "production-mainnet"))]
+    let direct = parameters.uses_direct_proof_at_height(template.challenge.height);
+    #[cfg(not(any(feature = "direct-proof-testnet", feature = "production-mainnet")))]
+    let direct = false;
+    let final_activation_digest = if direct {
+        #[cfg(any(feature = "direct-proof-testnet", feature = "production-mainnet"))]
+        {
+            cmfd_consensus::forgematrix_v4_direct::final_activation_digest_from_packet(
+                challenge_digest,
+                &transparent_proof,
+            )?
+        }
+        #[cfg(not(any(feature = "direct-proof-testnet", feature = "production-mainnet")))]
+        {
+            unreachable!("direct proof network is not compiled")
+        }
+    } else {
+        let decoded = decode_forgematrix_v4_transparent_proof(&transparent_proof)?;
         cmfd_consensus::forgematrix_v4_proof::forgematrix_v4_final_activation_digest(
             challenge_digest,
             &decoded.final_activation,
-        );
+        )
+    };
     let work_digest = forgematrix_v4_work_digest(
         fixed_record.manifest_digest(),
         challenge_digest,
@@ -2328,10 +2516,10 @@ fn submit_v4_template(
         bail!("ProductionV4 proof does not meet the frozen template target");
     }
     let proof = BlockProof::V4Candidate(Box::new(ForgeMatrixV4CandidateProof {
-        algorithm_version: FORGEMATRIX_V4_ALGORITHM_VERSION,
-        proof_version: FORGEMATRIX_V4_PROOF_VERSION,
+        algorithm_version: parameters.algorithm_version(),
+        proof_version: parameters.proof_version_at_height(template.challenge.height),
         nonce,
-        proof_system_digest: forgematrix_v4_proof_system_digest(),
+        proof_system_digest: parameters.proof_system_digest_at_height(template.challenge.height),
         model_manifest_digest: fixed_record.manifest_digest(),
         challenge_digest,
         final_activation_digest,
@@ -2398,7 +2586,10 @@ fn submit_v4_template(
 
 #[cfg(feature = "production-v4")]
 fn ensure_production_v4_tool() -> Result<()> {
-    if COMPILED_NETWORK_PROFILE.proof != ProofProfile::ProductionV4 {
+    if !matches!(
+        COMPILED_NETWORK_PROFILE.proof,
+        ProofProfile::ProductionV4 | ProofProfile::ProductionV4Direct
+    ) {
         bail!("ProductionV4 template commands require a ProductionV4 network build");
     }
     Ok(())
@@ -2949,7 +3140,9 @@ const fn mining_runtime(profile: cmfd_node::NetworkProfile) -> MiningRuntime {
     match profile.proof {
         ProofProfile::DevnetV2Reference => MiningRuntime::DevnetV2,
         ProofProfile::ProductionV3 => MiningRuntime::ProductionV3,
-        ProofProfile::ProductionV4 => MiningRuntime::ProductionV4,
+        ProofProfile::ProductionV4 | ProofProfile::ProductionV4Direct => {
+            MiningRuntime::ProductionV4
+        }
     }
 }
 
@@ -5987,6 +6180,35 @@ mod tests {
         assert!(!valid_build_source_commit(&"1a".repeat(19)));
     }
 
+    #[cfg(feature = "production-mainnet")]
+    #[test]
+    fn compact_pool_compatibility_info_reports_pool_scope_and_exact_pins() {
+        use cmfd_consensus::compact_mainnet_fork::{
+            COMPACT_MAINNET_FINGERPRINT_HEX, COMPACT_MAINNET_PREDECESSOR_FINGERPRINT,
+            COMPACT_MAINNET_PROOF_SYSTEM_DIGEST_HEX,
+        };
+        let cli = Cli::try_parse_from(["cmfd-miner", "pool-compatibility-info"]).unwrap();
+        assert!(matches!(cli.command, Command::PoolCompatibilityInfo));
+        let encoded = canonical_pool_compatibility_info_json().unwrap();
+        let info: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            info["accepted_consensus_fingerprints"],
+            serde_json::json!([
+                hex::encode(COMPACT_MAINNET_PREDECESSOR_FINGERPRINT),
+                COMPACT_MAINNET_FINGERPRINT_HEX,
+            ])
+        );
+        assert_eq!(info["compact_mainnet_activation_height"], 67_535);
+        assert_eq!(
+            info["compact_mainnet_proof_system_digest"],
+            COMPACT_MAINNET_PROOF_SYSTEM_DIGEST_HEX
+        );
+        assert_eq!(info["compact_mainnet_block_proof_generation"], false);
+        assert_eq!(info["activates_mainnet_fork"], false);
+        assert_eq!(info["scope"], "pool-nonce-search");
+        assert_eq!(encoded.last(), Some(&b'\n'));
+    }
+
     #[cfg(feature = "production-v4")]
     #[test]
     fn parses_certificate_pinned_numeric_pool_urls() {
@@ -6081,9 +6303,10 @@ mod tests {
             "--worker", "rig", "--gpu", "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
             "--production-v4-bank", "/tmp/bank", "--production-v4-replay-worker", "/tmp/replay",
             "--production-v4-scratch", "/tmp/scratch",
+            "--yield-gpu-on-share",
         ]).unwrap();
         assert!(
-            matches!(cli.command, Command::Pool { gpu: Some(value), .. } if value == "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+            matches!(cli.command, Command::Pool { gpu: Some(value), yield_gpu_on_share: true, .. } if value == "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
         );
     }
 
@@ -6200,27 +6423,65 @@ mod tests {
     #[cfg(feature = "production-v4")]
     #[test]
     fn pool_hashrate_counts_the_gpu_batch_and_excludes_pool_wait_time() {
-        let result = PoolWorkSearchResult::Found {
+        // One 32-lane GPU batch with a share in its first lane: the search
+        // that follows the share reads the other 31 lanes in no time.
+        let share = PoolWorkSearchResult::Found {
             nonce: 7,
             work_digest: [0x42; 32],
             meets_chain_target: true,
             attempts_completed: 1,
             next_nonce: 8,
         };
+        let rest = PoolWorkSearchResult::Exhausted {
+            attempts_completed: 31,
+            next_nonce: 39,
+        };
         let mut statistics = PoolMinerStatistics::new();
 
-        statistics.record_search(&result, 32, Duration::from_secs(2));
+        statistics.record_search(&share, Duration::from_secs(2));
+        statistics.record_search(&rest, Duration::ZERO);
         statistics.last_report = Instant::now() - Duration::from_secs(62);
 
-        assert_eq!(pool_search_work_completed(&result, 32), 32);
         assert_eq!(statistics.work_rate_since_last_report(), 16.0);
-        assert_eq!(scheduled_pool_search_work(u64::MAX), 1);
 
         let cancelled = PoolWorkSearchResult::Cancelled {
             attempts_completed: 5,
             next_nonce: 12,
         };
-        assert_eq!(pool_search_work_completed(&cancelled, 32), 5);
+        assert_eq!(pool_search_work_completed(&cancelled), 5);
+    }
+
+    #[cfg(feature = "production-v4")]
+    #[test]
+    fn pool_share_answers_are_matched_to_the_shares_in_flight() {
+        let answer = |job_id, nonce| PoolShareResult {
+            job_id,
+            nonce,
+            accepted: true,
+            block_accepted: false,
+            code: "share_accepted".to_owned(),
+            session: cmfd_node::pool::PoolSessionStats {
+                session_id: 1,
+                connected: true,
+                worker: "worker".to_owned(),
+                payout: "payout".to_owned(),
+                accepted_shares: 0,
+                rejected_shares: 0,
+                pool_blocks: 0,
+                credited_devnet_atoms: 0,
+            },
+        };
+        let mut shares_in_flight = vec![([1; 32], 7), ([1; 32], 9), ([2; 32], 7)];
+
+        // The answers may arrive in any order.
+        let taken = take_share_in_flight(&mut shares_in_flight, &answer([1; 32], 9)).unwrap();
+        assert_eq!(taken, ([1; 32], 9));
+        assert_eq!(shares_in_flight, vec![([1; 32], 7), ([2; 32], 7)]);
+
+        // An answer to a share that is not in flight ends the session.
+        assert!(take_share_in_flight(&mut shares_in_flight, &answer([1; 32], 9)).is_err());
+        assert!(take_share_in_flight(&mut shares_in_flight, &answer([2; 32], 9)).is_err());
+        assert_eq!(shares_in_flight.len(), 2);
     }
 
     #[cfg(feature = "production-v4")]
@@ -6722,6 +6983,42 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.to_string().contains("cmfd-miner mine --peer"));
+        assert!(!data_dir.exists());
+    }
+
+    /// Every ProductionV4 network (mainnet, RCNet, the V4 testnet) re-executes
+    /// each block's work before admitting it. The embedded node does not mine
+    /// there: a V4 block goes to a node that checks it. The refusal comes
+    /// before any data directory, node, listener or CUDA library is opened.
+    #[cfg(all(feature = "production-v4-testnet", not(feature = "production-v3")))]
+    #[test]
+    fn production_v4_full_node_refuses_before_opening_a_node_or_cuda() {
+        assert_eq!(
+            mining_runtime(COMPILED_NETWORK_PROFILE),
+            MiningRuntime::ProductionV4
+        );
+        let data_dir =
+            std::env::temp_dir().join(format!("cmfd-disabled-v4-full-node-{}", std::process::id()));
+        assert!(!data_dir.exists());
+        let error = run_full_node_miner(FullNodeMinerOptions {
+            data_dir: data_dir.clone(),
+            p2p_bind: "127.0.0.1:0".parse().unwrap(),
+            peers: Vec::new(),
+            allow_public_peers: false,
+            requested_devices: Vec::new(),
+            cuda_library: Some(PathBuf::from("missing-cuda-library")),
+            batch_size: 0,
+            workers_per_gpu: 0,
+            miner: None,
+            stats_seconds: 0,
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("ProductionV4 embedded mining is not supported"),
+            "{error}"
+        );
         assert!(!data_dir.exists());
     }
 

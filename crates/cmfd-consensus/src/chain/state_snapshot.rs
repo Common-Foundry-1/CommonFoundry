@@ -59,7 +59,24 @@ impl ChainState {
     /// not a consensus state root and does not protect against an attacker who
     /// can replace both node storage and this local cache.
     pub fn encode_local_snapshot(&self) -> Result<Vec<u8>, ChainStateSnapshotError> {
-        validate_snapshot_state(self)?;
+        self.encode_local_snapshot_checking(true)
+    }
+
+    /// The bytes of [`encode_local_snapshot`](Self::encode_local_snapshot) for
+    /// a state the running node built from validated blocks. Every check
+    /// except re-deriving each height's timestamp and work target from the
+    /// genesis block still runs; that walk grows with the chain, and
+    /// [`decode_local_snapshot`](Self::decode_local_snapshot) still performs
+    /// it in full before any snapshot is used.
+    pub fn encode_live_local_snapshot(&self) -> Result<Vec<u8>, ChainStateSnapshotError> {
+        self.encode_local_snapshot_checking(false)
+    }
+
+    fn encode_local_snapshot_checking(
+        &self,
+        check_history: bool,
+    ) -> Result<Vec<u8>, ChainStateSnapshotError> {
+        validate_snapshot_state(self, check_history)?;
 
         let mut outputs: Vec<_> = self.utxos.outputs.iter().collect();
         outputs.sort_unstable_by(|(left, _), (right, _)| compare_outpoints(left, right));
@@ -161,11 +178,12 @@ impl ChainState {
         if version != SNAPSHOT_VERSION {
             return Err(ChainStateSnapshotError::UnsupportedVersion(version));
         }
-        if decoder.array::<32>()? != params.fingerprint()? {
-            return Err(ChainStateSnapshotError::WrongNetwork);
-        }
+        let stored_fingerprint = decoder.array::<32>()?;
         let tip = decoder.array::<32>()?;
         let next_height = decoder.u64()?;
+        if !params.accepts_history_fingerprint(stored_fingerprint, next_height.saturating_sub(1))? {
+            return Err(ChainStateSnapshotError::WrongNetwork);
+        }
         let history_count = decoder.count()?;
         let timestamp_count = decoder.count()?;
         let output_count = decoder.count()?;
@@ -246,15 +264,24 @@ impl ChainState {
             next_height,
             verifier,
         };
-        validate_snapshot_state(&state)?;
-        if state.encode_local_snapshot()?.as_slice() != bytes {
+        validate_snapshot_state(&state, true)?;
+        let mut canonical = state.encode_local_snapshot()?;
+        let fingerprint_at = SNAPSHOT_MAGIC.len() + size_of::<u32>();
+        canonical[fingerprint_at..fingerprint_at + 32].copy_from_slice(&stored_fingerprint);
+        let digest_at = canonical.len() - SNAPSHOT_DIGEST_BYTES;
+        let digest = snapshot_digest(&canonical[..digest_at]);
+        canonical[digest_at..].copy_from_slice(&digest);
+        if canonical.as_slice() != bytes {
             return Err(ChainStateSnapshotError::NonCanonical("encoding"));
         }
         Ok(state)
     }
 }
 
-fn validate_snapshot_state(state: &ChainState) -> Result<(), ChainStateSnapshotError> {
+fn validate_snapshot_state(
+    state: &ChainState,
+    check_history: bool,
+) -> Result<(), ChainStateSnapshotError> {
     state.params.validate_for_bound_verifier()?;
     if state.verifier.parameters() != state.params.pow {
         return Err(ChainStateSnapshotError::PowParameterMismatch);
@@ -276,7 +303,8 @@ fn validate_snapshot_state(state: &ChainState) -> Result<(), ChainStateSnapshotE
     if (height == 1) != (state.tip == state.params.genesis_hash) {
         return Err(ChainStateSnapshotError::InvalidState("tip"));
     }
-    for index in 1..height {
+    let history_end = if check_history { height } else { 1 };
+    for index in 1..history_end {
         let prior_median = median_timestamp(&state.raw_timestamps[..index]);
         if state.raw_timestamps[index] <= prior_median {
             return Err(ChainStateSnapshotError::InvalidState("timestamp history"));
@@ -468,6 +496,50 @@ mod tests {
             .unwrap(),
             successor,
         );
+    }
+
+    #[test]
+    fn live_and_reusing_encodings_write_the_same_bytes_and_loading_still_checks_history() {
+        let params = network_params();
+        let verifier = legacy_verifier();
+        let mut state = ChainState::new(params, verifier.clone()).unwrap();
+        let mut successors = vec![state.successor_header_preflight().unwrap()];
+        for time in [60, 120] {
+            let block = block_for_state(&state, time, miner_destination(), Vec::new(), 0, 0);
+            state
+                .validate_and_apply(
+                    &block,
+                    BlockValidationContext {
+                        now_unix_seconds: time,
+                    },
+                )
+                .unwrap();
+            successors.push(state.successor_header_preflight().unwrap());
+        }
+
+        assert_eq!(
+            state.encode_live_local_snapshot().unwrap(),
+            state.encode_local_snapshot().unwrap()
+        );
+        let mut fingerprints = Vec::new();
+        for successor in &successors {
+            assert_eq!(
+                successor
+                    .encode_local_snapshot_reusing(&mut fingerprints)
+                    .unwrap(),
+                successor.encode_local_snapshot().unwrap()
+            );
+        }
+        assert_eq!(fingerprints, vec![(params, params.fingerprint().unwrap())]);
+
+        // A history the live encoding does not re-derive is still refused on load.
+        state.history[1].target[31] ^= 1;
+        assert!(state.encode_local_snapshot().is_err());
+        let unchecked = state.encode_live_local_snapshot().unwrap();
+        assert!(matches!(
+            ChainState::decode_local_snapshot(&unchecked, params, verifier),
+            Err(ChainStateSnapshotError::InvalidState("header history"))
+        ));
     }
 
     #[test]

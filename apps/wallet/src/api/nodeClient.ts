@@ -1,4 +1,5 @@
 import type {
+  ChainResyncReport,
   ConsolidationRequest,
   ConsolidationResult,
   MempoolSnapshot,
@@ -8,6 +9,7 @@ import type {
   WalletSendRequest,
   WalletSendResult,
   WalletCustodyStatus,
+  WalletStartupStatus,
   WalletSnapshot,
 } from "../types";
 import { invoke } from "@tauri-apps/api/core";
@@ -46,10 +48,13 @@ export interface NodeTransport {
   getMempool(signal?: AbortSignal): Promise<MempoolSnapshot>;
   getPeerSettings(): Promise<PeerSettings>;
   updatePeerSettings(peers: string[]): Promise<PeerSettings>;
+  clearFailedPeers(): Promise<number>;
+  openTransactionInExplorer(txid: string): Promise<void>;
   sendWalletTransaction(payload: WalletSendRequest): Promise<WalletSendResult>;
   consolidateWallet(payload: ConsolidationRequest): Promise<ConsolidationResult>;
   mineDevnetBlock(miner: string, attempts?: number): Promise<MineResult>;
   getWalletCustodyStatus(): Promise<WalletCustodyStatus>;
+  getWalletStartupStatus(): Promise<WalletStartupStatus | null>;
   unlockWallet(passphrase: string): Promise<WalletCustodyStatus>;
   lockWallet(): Promise<WalletCustodyStatus>;
   backupWallet(path: string, passphrase: string): Promise<WalletCustodyStatus>;
@@ -57,6 +62,7 @@ export interface NodeTransport {
   chooseWalletBackupPath(restore: boolean): Promise<string | null>;
   migrateWalletEncryption(path: string, passphrase: string): Promise<WalletCustodyStatus>;
   restoreWallet(path: string, passphrase: string): Promise<WalletCustodyStatus>;
+  resyncChain(): Promise<ChainResyncReport>;
 }
 
 export type NativeInvoke = <T>(
@@ -103,6 +109,16 @@ export const httpNodeTransport: NodeTransport = {
     501,
     "peer_settings_unavailable",
   )),
+  clearFailedPeers: () => Promise.reject(new NodeApiError(
+    "Clearing failed peers is available in the desktop wallet.",
+    501,
+    "peer_settings_unavailable",
+  )),
+  openTransactionInExplorer: () => Promise.reject(new NodeApiError(
+    "Opening the block explorer is available in the desktop wallet.",
+    501,
+    "explorer_unavailable",
+  )),
   sendWalletTransaction: (payload) => request<WalletSendResult>("/v1/wallet/send", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -122,6 +138,7 @@ export const httpNodeTransport: NodeTransport = {
     });
   },
   getWalletCustodyStatus: () => custodyUnavailable(),
+  getWalletStartupStatus: () => Promise.resolve(null),
   unlockWallet: () => custodyUnavailable(),
   lockWallet: () => custodyUnavailable(),
   backupWallet: () => custodyUnavailable(),
@@ -129,6 +146,11 @@ export const httpNodeTransport: NodeTransport = {
   chooseWalletBackupPath: () => custodyUnavailable(),
   migrateWalletEncryption: () => custodyUnavailable(),
   restoreWallet: () => custodyUnavailable(),
+  resyncChain: () => Promise.reject(new NodeApiError(
+    "Resyncing the chain is available in the desktop wallet.",
+    501,
+    "chain_resync_unavailable",
+  )),
 };
 
 function custodyUnavailable<T>(): Promise<T> {
@@ -227,6 +249,12 @@ export function createTauriNodeTransport(invoke: NativeInvoke): NodeTransport {
       "update_peer_settings",
       { request: { peers } },
     ),
+    clearFailedPeers: () => nativeCall<number>(invoke, "clear_failed_peers"),
+    openTransactionInExplorer: (txid) => nativeCall<void>(
+      invoke,
+      "open_transaction_in_explorer",
+      { txid },
+    ),
     sendWalletTransaction: (payload) => nativeCall<WalletSendResult>(
       invoke,
       "send_wallet_transaction",
@@ -246,6 +274,7 @@ export function createTauriNodeTransport(invoke: NativeInvoke): NodeTransport {
       invoke,
       "get_wallet_custody_status",
     ),
+    getWalletStartupStatus: () => nativeCall<WalletStartupStatus>(invoke, "get_wallet_startup_status"),
     unlockWallet: (passphrase) => nativeCall<WalletCustodyStatus>(
       invoke,
       "unlock_wallet",
@@ -276,6 +305,7 @@ export function createTauriNodeTransport(invoke: NativeInvoke): NodeTransport {
       "restore_wallet",
       { request: { path, passphrase } },
     ),
+    resyncChain: () => nativeCall<ChainResyncReport>(invoke, "resync_chain"),
   };
 }
 
@@ -307,6 +337,14 @@ export function updatePeerSettings(peers: string[]): Promise<PeerSettings> {
   return transport.updatePeerSettings(peers);
 }
 
+export function clearFailedPeers(): Promise<number> {
+  return transport.clearFailedPeers();
+}
+
+export function openTransactionInExplorer(txid: string): Promise<void> {
+  return transport.openTransactionInExplorer(txid);
+}
+
 export function sendWalletTransaction(payload: WalletSendRequest): Promise<WalletSendResult> {
   return transport.sendWalletTransaction(payload);
 }
@@ -324,6 +362,10 @@ export function mineDevnetBlock(
 
 export function getWalletCustodyStatus(): Promise<WalletCustodyStatus> {
   return transport.getWalletCustodyStatus();
+}
+
+export function getWalletStartupStatus(): Promise<WalletStartupStatus | null> {
+  return transport.getWalletStartupStatus();
 }
 
 export function unlockWallet(passphrase: string): Promise<WalletCustodyStatus> {
@@ -355,4 +397,8 @@ export function migrateWalletEncryption(
 
 export function restoreWallet(path: string, passphrase: string): Promise<WalletCustodyStatus> {
   return transport.restoreWallet(path, passphrase);
+}
+
+export function resyncChain(): Promise<ChainResyncReport> {
+  return transport.resyncChain();
 }

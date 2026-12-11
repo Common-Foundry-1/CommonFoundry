@@ -1,8 +1,9 @@
 import { ArrowDownToLine, ArrowUpFromLine, Blocks, Check, Clipboard, Hammer, Plus, RefreshCw, RotateCcw, ServerCog, ShieldAlert, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { getPeerSettings, mineDevnetBlock, updatePeerSettings, usesEmbeddedNode } from "../api/nodeClient";
+import { clearFailedPeers, getPeerSettings, mineDevnetBlock, updatePeerSettings, usesEmbeddedNode } from "../api/nodeClient";
 import { formatBytes, shortenHash } from "../lib/amount";
 import type { MempoolSnapshot, NodeStatus, PeerSettings, WalletSnapshot } from "../types";
+import { UpdatePanel } from "./UpdatePanel";
 
 interface NetworkViewProps {
   status: NodeStatus | null;
@@ -21,7 +22,10 @@ export function NetworkView({ status, wallet, mempool, refreshing, onRefresh, on
   const [peerInput, setPeerInput] = useState("");
   const [peerSaving, setPeerSaving] = useState(false);
   const [peerError, setPeerError] = useState<string | null>(null);
+  const [clearingPeers, setClearingPeers] = useState(false);
+  const [recentPeersError, setRecentPeersError] = useState<string | null>(null);
   const peers = status?.peers ?? [];
+  const failedPeers = peers.filter((peer) => peer.state === "failed").length;
 
   useEffect(() => {
     if (!usesEmbeddedNode) return;
@@ -65,6 +69,24 @@ export function NetworkView({ status, wallet, mempool, refreshing, onRefresh, on
     const entered = peerInput.trim();
     if (await savePeers([...peerSettings.peers, entered], `Peer ${entered} added. Connection attempts begin automatically.`)) {
       setPeerInput("");
+    }
+  };
+
+  const clearFailed = async () => {
+    setClearingPeers(true);
+    setRecentPeersError(null);
+    try {
+      const cleared = await clearFailedPeers();
+      onNotice(cleared === 1 ? "1 failed peer cleared." : `${cleared} failed peers cleared.`);
+      try {
+        await onRefresh();
+      } catch {
+        // The peers stay cleared even if the best-effort status refresh fails.
+      }
+    } catch (cause) {
+      setRecentPeersError(cause instanceof Error ? cause.message : "Failed peers could not be cleared");
+    } finally {
+      setClearingPeers(false);
     }
   };
 
@@ -161,8 +183,8 @@ export function NetworkView({ status, wallet, mempool, refreshing, onRefresh, on
                 <button
                   className="button-quiet"
                   type="button"
-                  disabled={!peerSettings || peerSaving || peerSettings.peers.length === 1 && peerSettings.peers[0] === peerSettings.bootstrap_peer}
-                  onClick={() => peerSettings && void savePeers([peerSettings.bootstrap_peer], "Community bootstrap peer restored.")}
+                  disabled={!peerSettings || peerSaving || peerSettings.peers.join(",") === peerSettings.bootstrap_peers.join(",")}
+                  onClick={() => peerSettings && void savePeers(peerSettings.bootstrap_peers, "Community bootstrap peers restored.")}
                 >
                   <RotateCcw aria-hidden="true" size={14} />
                   Reset
@@ -194,7 +216,7 @@ export function NetworkView({ status, wallet, mempool, refreshing, onRefresh, on
                   {peerSettings.peers.map((peer) => (
                     <li key={peer}>
                       <code>{peer}</code>
-                      {peer === peerSettings.bootstrap_peer ? <span>Community bootstrap</span> : <span>Manual peer</span>}
+                      {peerSettings.bootstrap_peers.includes(peer) ? <span>Community bootstrap</span> : <span>Manual peer</span>}
                       <button
                         className="icon-button bordered"
                         type="button"
@@ -211,17 +233,33 @@ export function NetworkView({ status, wallet, mempool, refreshing, onRefresh, on
               ) : peerError ? null : <p className="peer-settings-loading">Loading peer settings…</p>}
             </div>
           ) : null}
+          {usesEmbeddedNode ? <UpdatePanel /> : null}
 
           <div className="peer-panel-heading">
             <div>
               <span>Peer activity</span>
               <h3 id="recent-peers-heading">Recent peers</h3>
             </div>
-            <span className="peer-count">{peers.length}</span>
+            <div className="peer-heading-actions">
+              {usesEmbeddedNode ? (
+                <button
+                  className="button-quiet"
+                  type="button"
+                  title="Remove peers whose last session failed. A peer that is tried again is listed again."
+                  disabled={failedPeers === 0 || clearingPeers}
+                  onClick={() => void clearFailed()}
+                >
+                  {clearingPeers ? <RefreshCw className="spin" aria-hidden="true" size={14} /> : <Trash2 aria-hidden="true" size={14} />}
+                  Clear failed
+                </button>
+              ) : null}
+              <span className="peer-count">{peers.length}</span>
+            </div>
           </div>
           <p className="peer-panel-help">
             Short P2P sessions are retained here and update with node diagnostics.
           </p>
+          {recentPeersError ? <p className="form-error" role="alert">{recentPeersError}</p> : null}
           {peers.length === 0 ? (
             <div className="peer-empty">
               <ServerCog aria-hidden="true" size={20} />

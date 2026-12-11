@@ -1,6 +1,8 @@
 // Accounting/transport tests use the tiny reference proof, not a GPU/mainnet
 // proof qualification. All nodes, keys and ledgers are isolated test fixtures.
 
+use cmfd_consensus::{InputWitness, OutPoint, TRANSACTION_VERSION, TxInput, TxOutput};
+
 #[test]
 fn payout_guard_missing_or_torn_state_never_falls_back() {
     for failure in [
@@ -167,6 +169,7 @@ fn payout_reorg_hold_restart_restore_manual_resume_and_second_paid_reorg() {
         block.block_id(),
         PoolBlockState::Canonical,
         COINBASE_MATURITY,
+        0,
     )
     .unwrap();
     let earned = snapshot_ledger(&ledger).unwrap().credited_devnet_atoms;
@@ -176,7 +179,7 @@ fn payout_reorg_hold_restart_restore_manual_resume_and_second_paid_reorg() {
     let mut fork =
         Node::open_with_profile(root.path().join("fork"), crate::DEVNET_PROFILE).unwrap();
     let alternate_owner =
-        PoolPayoutSigner::new(SigningKey::from_bytes(&[0x71; 32]).unwrap()).payout();
+        PoolPayoutSigner::new(SigningKey::from_slice(&[0x71; 32]).unwrap()).payout();
     for offset in 0..COINBASE_MATURITY + 2 {
         let block = fork
             .mine_once(alternate_owner, now + offset, 10_000)
@@ -312,7 +315,7 @@ fn payout_hold_is_scoped_and_wallet_planner_keeps_signed_inputs_reserved() {
         node.mine_once(owner, now + offset, 10_000).unwrap();
     }
     let recipient = test_payout_signer().payout();
-    let other = PoolPayoutSigner::new(SigningKey::from_bytes(&[0x75; 32]).unwrap()).payout();
+    let other = PoolPayoutSigner::new(SigningKey::from_slice(&[0x75; 32]).unwrap()).payout();
     let ledger = protection_ledger(&node);
     register_session(&ledger, 1, "affected".into(), recipient).unwrap();
     register_session(&ledger, 2, "unaffected".into(), other).unwrap();
@@ -331,6 +334,9 @@ fn payout_hold_is_scoped_and_wallet_planner_keeps_signed_inputs_reserved() {
                     transaction: signed.clone(),
                     state: PoolPayoutTransactionState::Prepared,
                     confirmations: 0,
+                    created_at: None,
+                    confirmed_at: None,
+                    absent_through: None,
                 },
             );
             Ok(())
@@ -365,6 +371,14 @@ fn payout_hold_is_scoped_and_wallet_planner_keeps_signed_inputs_reserved() {
     );
     assert!(!report.protection.all_payouts_paused);
     assert!(report.blocking_signed_transactions.is_empty());
+    // The dry run lists only the unheld, unreserved credit the next automatic
+    // run would pay, at the configured minimum.
+    assert_eq!(report.planned_payout_minimum_atoms.as_deref(), Some("100"));
+    assert_eq!(report.planned_payouts.len(), 1);
+    assert_eq!(report.planned_payouts[0].payout, hex::encode(other));
+    assert_eq!(report.planned_payouts[0].amount_atoms, "130");
+    assert_eq!(report.planned_payout_atoms, "130");
+    assert_eq!(report.planned_payout_fees_atoms, "1");
     // Funds committed to another custody flow do not back pool liabilities.
     let unavailable = node
         .state
@@ -407,6 +421,9 @@ fn payout_hold_is_scoped_and_wallet_planner_keeps_signed_inputs_reserved() {
     let resumed = reconcile_pool_payout_protection(&mut node, protection_request(&report)).unwrap();
     assert!(!resumed.protection.requires_reconciliation);
     assert!(node.mempool.is_empty());
+    // Reconciliation reports no dry run: it has no payout minimum.
+    assert!(resumed.planned_payout_minimum_atoms.is_none());
+    assert!(resumed.planned_payouts.is_empty());
 }
 
 #[test]
@@ -440,6 +457,7 @@ fn distributed_reward_losing_maturity_holds_without_revoking_credit() {
         block_id,
         PoolBlockState::Canonical,
         COINBASE_MATURITY,
+        0,
     )
     .unwrap();
     ledger
@@ -493,6 +511,9 @@ fn legacy_abandoned_signatures_are_held_and_never_automatically_replaced() {
                     transaction,
                     state: PoolPayoutTransactionState::Abandoned,
                     confirmations: 0,
+                    created_at: None,
+                    confirmed_at: None,
+                    absent_through: None,
                 },
             );
             Ok(())
@@ -519,4 +540,828 @@ fn legacy_abandoned_signatures_are_held_and_never_automatically_replaced() {
         snapshot_ledger(&ledger).unwrap().payouts[0].held_payout_atoms,
         120
     );
+}
+
+#[test]
+fn payout_hold_lifts_itself_once_the_payout_is_confirmed_deep_enough() {
+    let root = TestRoot::new("payout-hold-auto-clear");
+    let mut node =
+        Node::open_with_profile(root.path().join("node"), crate::DEVNET_PROFILE).unwrap();
+    let owner = node.wallet_destination();
+    let now = unix_time_seconds().unwrap();
+    for offset in 0..COINBASE_MATURITY + 2 {
+        node.mine_once(owner, now + offset, 10_000).unwrap();
+    }
+    let recipient = test_payout_signer().payout();
+    let ledger = protection_ledger(&node);
+    register_session(&ledger, 1, "affected".into(), recipient).unwrap();
+    credit_accepted_share(&ledger, 1, 120).unwrap();
+    let (signed, _) = node.prepare_dev_wallet_payment(recipient, 120, 1).unwrap();
+    let txid = signed.txid();
+    let set_payment = |state: PoolPayoutTransactionState, confirmations: u64| {
+        ledger
+            .transaction(|ledger| {
+                ledger.payout_transactions.insert(
+                    txid,
+                    PayoutTransactionRecord {
+                        payout: recipient,
+                        amount_atoms: 120,
+                        fee_atoms: 1,
+                        transaction: signed.clone(),
+                        state,
+                        confirmations,
+                        created_at: None,
+                        confirmed_at: None,
+                        absent_through: None,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+    };
+    set_payment(PoolPayoutTransactionState::Prepared, 0);
+    payout_protection::missing_funding(&ledger, &node, txid).unwrap();
+    let held = |ledger: &DurableLedger| {
+        let state = ledger.state.lock().unwrap();
+        payout_protection::snapshot(&state)
+            .affected_payouts
+            .contains(&hex::encode(recipient))
+    };
+    assert!(held(&ledger));
+
+    // Confirmed, but not yet COINBASE_MATURITY deep: the hold stays.
+    set_payment(PoolPayoutTransactionState::Confirmed, COINBASE_MATURITY - 1);
+    payout_protection::auto_resolve(&ledger, &node, 1).unwrap();
+    assert!(held(&ledger));
+
+    // Deep enough: the hold lifts with an automatic receipt that passes the
+    // same validation as an operator's reconcile.
+    set_payment(PoolPayoutTransactionState::Confirmed, COINBASE_MATURITY);
+    payout_protection::auto_resolve(&ledger, &node, 1).unwrap();
+    assert!(!held(&ledger));
+    let snapshot = {
+        let state = ledger.state.lock().unwrap();
+        validate_ledger(&state).unwrap();
+        payout_protection::snapshot(&state)
+    };
+    assert!(!snapshot.requires_reconciliation);
+    assert_eq!(snapshot.resolved_incidents, 1);
+    // Nothing left to do on the next pass.
+    let generation = ledger.state.lock().unwrap().generation;
+    payout_protection::auto_resolve(&ledger, &node, 1).unwrap();
+    assert_eq!(ledger.state.lock().unwrap().generation, generation);
+}
+
+/// Real signatures on separate outputs, optionally locked for a few more
+/// blocks. Plenty of unrelated mature coins remain to cover the pool credits.
+fn pending_protection_payments(
+    node: &mut Node,
+    count: usize,
+    delay: u64,
+) -> (DurableLedger, Vec<Transaction>, u64) {
+    let owner = node.wallet_destination();
+    let mine = |node: &mut Node| {
+        node.mine_once(
+            owner,
+            crate::DEVNET_GENESIS_TIMESTAMP + node.state.next_height() * 60,
+            10_000,
+        )
+        .unwrap();
+    };
+    for _ in 0..COINBASE_MATURITY + 12 {
+        mine(node);
+    }
+    let spendable_height = node.state.next_height() + delay;
+    let (mut funding, _) = node
+        .prepare_dev_wallet_payment(owner, count as u64 * 121, 1)
+        .unwrap();
+    let change = funding.outputs.split_off(1);
+    funding.outputs = (0..count)
+        .map(|_| TxOutput {
+            value: 121,
+            lock: OutputLock::Key(owner),
+            spendable_height,
+        })
+        .collect();
+    funding.outputs.extend(change);
+    funding
+        .sign_all(&vec![&node.wallet_signing_key; funding.inputs.len()])
+        .unwrap();
+    node.submit_transaction(funding.clone()).unwrap();
+    mine(node);
+    let ledger = protection_ledger(node);
+    let mut payments = Vec::new();
+    for index in 0..count {
+        let payout = PoolPayoutSigner::new(
+            SigningKey::from_bytes((&[0x80 + index as u8; 32]).into()).unwrap(),
+        )
+        .payout();
+        register_session(
+            &ledger,
+            index as u64 + 1,
+            format!("pending-{index}"),
+            payout,
+        )
+        .unwrap();
+        credit_accepted_share(&ledger, index as u64 + 1, 120).unwrap();
+        let mut transaction = Transaction {
+            network_id: node.params.network_id,
+            version: TRANSACTION_VERSION,
+            inputs: vec![TxInput {
+                previous: OutPoint {
+                    txid: funding.txid(),
+                    index: index as u32,
+                },
+                witness: InputWitness::Key {
+                    public_key: owner,
+                    signature: Vec::new(),
+                },
+            }],
+            outputs: vec![TxOutput {
+                value: 120,
+                lock: OutputLock::Key(payout),
+                spendable_height: 0,
+            }],
+        };
+        transaction.sign_all(&[&node.wallet_signing_key]).unwrap();
+        ledger
+            .transaction(|state| {
+                state.payout_transactions.insert(
+                    transaction.txid(),
+                    PayoutTransactionRecord {
+                        payout,
+                        amount_atoms: 120,
+                        fee_atoms: 1,
+                        transaction: transaction.clone(),
+                        state: PoolPayoutTransactionState::Prepared,
+                        confirmations: 0,
+                        created_at: Some(PayoutTransactionLocation {
+                            height: node.state.next_height() - 1,
+                            block_id: node.state.tip(),
+                        }),
+                        confirmed_at: None,
+                        absent_through: None,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        payments.push(transaction);
+    }
+    (ledger, payments, spendable_height)
+}
+
+#[test]
+fn payout_validation_retry_recovers_nine_unchanged_payments_after_restart() {
+    let root = TestRoot::new("payout-validation-retry-batch");
+    let data = root.path().join("node");
+    let mut node = Node::open_with_profile(&data, crate::DEVNET_PROFILE).unwrap();
+    let (ledger, payments, spendable_height) = pending_protection_payments(&mut node, 9, 3);
+    for payment in &payments {
+        assert!(matches!(
+            node.state
+                .validate_transactions_for_next_block(std::slice::from_ref(payment)),
+            Err(cmfd_consensus::ChainError::ImmatureInput(_))
+        ));
+    }
+    payout_protection::refresh_payment_states(&ledger, &mut node).unwrap();
+    let snapshot = snapshot_ledger(&ledger).unwrap();
+    assert!(snapshot.payout_protection.unresolved_incidents.is_empty());
+    assert_eq!(snapshot.payout_transactions.len(), 9);
+    assert!(
+        snapshot
+            .payouts
+            .iter()
+            .all(|p| p.reserved_payout_atoms == 120)
+    );
+
+    // Simulate upgrading a ledger with the old sweep's false-positive holds.
+    for payment in &payments {
+        payout_protection::missing_funding(&ledger, &node, payment.txid()).unwrap();
+    }
+    payout_protection::auto_resolve(&ledger, &node, 1).unwrap();
+    assert_eq!(
+        snapshot_ledger(&ledger)
+            .unwrap()
+            .payout_protection
+            .unresolved_incidents
+            .len(),
+        9
+    );
+    drop(ledger);
+    drop(node);
+    let mut node = Node::open_with_profile(&data, crate::DEVNET_PROFILE).unwrap();
+    let report = inspect_pool_payout_protection(&mut node, 1).unwrap();
+    assert_eq!(report.reserved_payout_inputs.len(), 9);
+    for payment in &payments {
+        let reservation = report
+            .reserved_payout_inputs
+            .iter()
+            .find(|r| r.payout_txid == hex::encode(payment.txid()))
+            .unwrap();
+        assert_eq!(
+            reservation.input_txid,
+            hex::encode(payment.inputs[0].previous.txid)
+        );
+        assert_eq!(reservation.input_index, payment.inputs[0].previous.index);
+    }
+    assert_eq!(report.protection.unresolved_incidents.len(), 9);
+    let owner = node.wallet_destination();
+    let node = Arc::new(Mutex::new(node));
+    let (cert, key, _) = certificate(&root);
+    let mut config = PoolServerConfig::devnet(
+        "127.0.0.1:0".parse().unwrap(),
+        fs::read(cert).unwrap(),
+        fs::read(key).unwrap(),
+        owner,
+    );
+    config.ledger_directory = Some(data.join("pool-ledger"));
+    config.payout_policy = Some(PoolPayoutPolicy {
+        minimum_payout_atoms: 100,
+        fee_atoms: 1,
+    });
+    let server = spawn_pool_server(Arc::clone(&node), config.clone()).unwrap();
+    assert!(node.lock().unwrap().mempool.is_empty());
+    {
+        let mut node = node.lock().unwrap();
+        while node.state.next_height() < spendable_height {
+            let timestamp = crate::DEVNET_GENESIS_TIMESTAMP + node.state.next_height() * 60;
+            node.mine_once(owner, timestamp, 10_000).unwrap();
+        }
+    }
+    reconcile_pool_payouts(&server.shared, false).unwrap();
+    let resumed = server.ledger_snapshot().unwrap();
+    assert!(!resumed.payout_protection.requires_reconciliation);
+    assert_eq!(resumed.payout_protection.resolved_incidents, 9);
+    assert_eq!(resumed.payout_transactions.len(), 9);
+    assert!(
+        resumed
+            .payout_transactions
+            .iter()
+            .all(|p| p.state == "broadcast")
+    );
+    {
+        let mut node = node.lock().unwrap();
+        for payment in &payments {
+            assert_eq!(&node.mempool[&payment.txid()].transaction, payment);
+        }
+        let timestamp = crate::DEVNET_GENESIS_TIMESTAMP + node.state.next_height() * 60;
+        node.mine_once(owner, timestamp, 10_000).unwrap();
+    }
+    reconcile_pool_payouts(&server.shared, false).unwrap();
+    let confirmed = server.ledger_snapshot().unwrap();
+    assert_eq!(confirmed.payout_transactions.len(), 9);
+    assert!(
+        confirmed
+            .payouts
+            .iter()
+            .all(|p| p.confirmed_payout_atoms == 120)
+    );
+    server.stop().unwrap();
+    let server = spawn_pool_server(Arc::clone(&node), config).unwrap();
+    assert_eq!(
+        server.ledger_snapshot().unwrap().payout_transactions.len(),
+        9
+    );
+    assert!(node.lock().unwrap().mempool.is_empty());
+    server.stop().unwrap();
+    let mut node = node.lock().unwrap();
+    assert!(
+        inspect_pool_payout_protection(&mut node, 1)
+            .unwrap()
+            .reserved_payout_inputs
+            .is_empty()
+    );
+    let ledger = protection_ledger(&node);
+    let state = ledger.state.lock().unwrap();
+    validate_ledger(&state).unwrap();
+    let protection = serde_json::to_value(&state.payout_protection).unwrap();
+    for incident in protection["incidents"].as_array().unwrap() {
+        let receipt = &incident["resolution"];
+        assert!(
+            receipt["operator_note"]
+                .as_str()
+                .unwrap()
+                .contains("unchanged signed payout validates again")
+        );
+        assert!(
+            receipt["mature_assets"].as_u64().unwrap()
+                >= receipt["required_assets"].as_u64().unwrap()
+        );
+    }
+}
+
+#[test]
+fn payout_validation_recovery_checks_coverage_and_signature_conflicts() {
+    for guard in [
+        "own-mempool",
+        "mempool",
+        "exchange",
+        "duplicate",
+        "legacy",
+        "spent",
+        "shortfall",
+    ] {
+        let root = TestRoot::new(&format!("payout-retry-{guard}"));
+        let mut node =
+            Node::open_with_profile(root.path().join("node"), crate::DEVNET_PROFILE).unwrap();
+        let (ledger, payments, _) = pending_protection_payments(&mut node, 1, 0);
+        let payment = &payments[0];
+        let txid = payment.txid();
+        let mut conflict = payment.clone();
+        conflict.outputs[0].value -= 1;
+        conflict.sign_all(&[&node.wallet_signing_key]).unwrap();
+        match guard {
+            "own-mempool" => {
+                node.submit_transaction(payment.clone()).unwrap();
+            }
+            "mempool" | "spent" => {
+                node.submit_transaction(conflict).unwrap();
+                if guard == "spent" {
+                    let timestamp = crate::DEVNET_GENESIS_TIMESTAMP + node.state.next_height() * 60;
+                    node.mine_once(node.wallet_destination(), timestamp, 10_000)
+                        .unwrap();
+                }
+            }
+            "exchange" => node.set_exchange_withdrawal_reservations(
+                [(payment.inputs[0].previous, [0x55; 32])]
+                    .into_iter()
+                    .collect(),
+            ),
+            "duplicate" | "legacy" => {
+                credit_accepted_share(&ledger, 1, 120).unwrap();
+                ledger
+                    .transaction(|state| {
+                        let mut duplicate = state.payout_transactions[&txid].clone();
+                        duplicate.amount_atoms = 119;
+                        duplicate.fee_atoms = 2;
+                        duplicate.transaction = conflict.clone();
+                        if guard == "legacy" {
+                            duplicate.state = PoolPayoutTransactionState::Abandoned;
+                        }
+                        state.payout_transactions.insert(conflict.txid(), duplicate);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            "shortfall" => {
+                credit_accepted_share(&ledger, 1, u64::MAX / 2).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        payout_protection::refresh_payment_states(&ledger, &mut node).unwrap();
+        if guard == "spent" {
+            assert_eq!(
+                snapshot_ledger(&ledger)
+                    .unwrap()
+                    .payout_protection
+                    .unresolved_incidents
+                    .len(),
+                1
+            );
+        } else if guard == "legacy" {
+            assert_eq!(
+                snapshot_ledger(&ledger)
+                    .unwrap()
+                    .payout_protection
+                    .unresolved_incidents
+                    .len(),
+                1
+            );
+            payout_protection::missing_funding(&ledger, &node, txid).unwrap();
+        } else {
+            assert!(
+                snapshot_ledger(&ledger)
+                    .unwrap()
+                    .payout_protection
+                    .unresolved_incidents
+                    .is_empty()
+            );
+            payout_protection::missing_funding(&ledger, &node, txid).unwrap();
+        }
+        payout_protection::check_funding(&ledger, &node, 1).unwrap();
+        payout_protection::auto_resolve(&ledger, &node, 1).unwrap();
+        let snapshot = snapshot_ledger(&ledger).unwrap();
+        if guard == "own-mempool" {
+            assert!(!snapshot.payout_protection.requires_reconciliation);
+            assert_eq!(snapshot.payout_protection.resolved_incidents, 1);
+            assert_eq!(&node.mempool[&txid].transaction, payment);
+            assert_eq!(snapshot.payouts[0].reserved_payout_atoms, 120);
+            assert_eq!(snapshot.payout_transactions[0].state, "broadcast");
+            continue;
+        }
+        assert!(
+            snapshot.payout_protection.requires_reconciliation,
+            "{guard}"
+        );
+        assert_eq!(snapshot.payout_protection.resolved_incidents, 0, "{guard}");
+        assert!(snapshot.payouts[0].payout_on_hold, "{guard}");
+        assert_eq!(
+            ledger.state.lock().unwrap().payout_transactions[&txid].transaction,
+            *payment
+        );
+        assert!(snapshot.payouts[0].reserved_payout_atoms >= 120, "{guard}");
+    }
+}
+
+#[test]
+fn offline_status_distributes_a_block_maturing_at_the_configured_bonus_rate() {
+    let root = TestRoot::new("payout-status-bonus");
+    let mut node =
+        Node::open_with_profile(root.path().join("node"), crate::DEVNET_PROFILE).unwrap();
+    let owner = node.wallet_destination();
+    let recipient = test_payout_signer().payout();
+    let now = unix_time_seconds().unwrap();
+    let mut blocks = Vec::new();
+    for offset in 0..COINBASE_MATURITY {
+        blocks.push(node.mine_once(owner, now + offset, 10_000).unwrap());
+    }
+    let block = &blocks[0];
+    let reward: u64 = block
+        .coinbase
+        .outputs
+        .iter()
+        .filter(|o| o.lock == OutputLock::Key(owner))
+        .map(|o| o.value)
+        .sum();
+    let ledger = protection_ledger(&node);
+    register_session(&ledger, 1, "bonus".into(), recipient).unwrap();
+    reserve_pending_pool_block(
+        &ledger,
+        1,
+        PoolBlockCredit {
+            block_id: block.block_id(),
+            parent: block.challenge.previous_block,
+            height: block.challenge.height,
+            miner_reward_atoms: reward,
+            share_target: [0xff; 32],
+            block_target: block.challenge.target,
+        },
+        0,
+        Some(PoolPplnsPolicy {
+            operator_fee_bps: 300,
+            window_shares: 1,
+        }),
+    )
+    .unwrap();
+    // The pool stopped one confirmation short of maturity with a funded reserve.
+    finalize_pending_pool_block(
+        &ledger,
+        block.block_id(),
+        PoolBlockState::Canonical,
+        COINBASE_MATURITY - 1,
+        0,
+    )
+    .unwrap();
+    let reserve = 100_000_000_000;
+    ledger
+        .transaction(|ledger| {
+            ledger.bonus_funded_atoms = reserve;
+            ledger.bonus_reserve_atoms = reserve;
+            ledger.bonus_funding.insert(
+                [0x71; 32],
+                BonusFundingRecord {
+                    height: 1,
+                    amount_atoms: reserve,
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+    drop(ledger);
+
+    assert!(matches!(
+        inspect_pool_payout_protection_with_limit(
+            &mut node,
+            1,
+            DEFAULT_POOL_LEDGER_MAX_BYTES,
+            DEFAULT_POOL_MINIMUM_PAYOUT_ATOMS,
+            MAX_POOL_BONUS_RATE_BPS + 1,
+        ),
+        Err(PoolError::InvalidBonusRate)
+    ));
+    // The status command matures the block at the service's rate, once.
+    let report = inspect_pool_payout_protection_with_limit(
+        &mut node,
+        1,
+        DEFAULT_POOL_LEDGER_MAX_BYTES,
+        DEFAULT_POOL_MINIMUM_PAYOUT_ATOMS,
+        1_000,
+    )
+    .unwrap();
+    let distributable = reward - operator_fee_atoms(reward, 300);
+    let bonus = distributable / 10;
+    assert!(bonus > 0);
+    assert_eq!(
+        report.outstanding_credit_atoms,
+        (distributable + bonus).to_string()
+    );
+    let snapshot = snapshot_ledger(&protection_ledger(&node)).unwrap();
+    assert!(snapshot.blocks[0].pplns_distributed);
+    assert_eq!(snapshot.blocks[0].bonus_rate_bps, Some(1_000));
+    assert_eq!(snapshot.blocks[0].bonus_atoms, Some(bonus));
+    assert_eq!(snapshot.bonus_credited_atoms, bonus);
+    assert_eq!(snapshot.bonus_reserve_atoms, reserve - bonus);
+    assert_eq!(snapshot.payouts[0].bonus_atoms, bonus);
+}
+
+#[test]
+fn payout_transaction_locations_round_trip_and_stay_absent_from_legacy_bytes() {
+    #[derive(Serialize)]
+    struct PreviousPayoutTransactionRecord<'a> {
+        payout: [u8; 32],
+        amount_atoms: u64,
+        fee_atoms: u64,
+        transaction: &'a Transaction,
+        state: PoolPayoutTransactionState,
+        confirmations: u64,
+    }
+    #[derive(Serialize)]
+    struct PreviousStoredPayoutTransactionRecordV1<'a> {
+        txid: [u8; 32],
+        record: PreviousPayoutTransactionRecord<'a>,
+    }
+
+    let payout = test_payout_signer().payout();
+    let transaction = Transaction {
+        network_id: [0x7e; 32],
+        version: 1,
+        inputs: Vec::new(),
+        outputs: vec![cmfd_consensus::TxOutput {
+            value: 120,
+            lock: OutputLock::Key(payout),
+            spendable_height: 0,
+        }],
+    };
+    let txid = transaction.txid();
+    let located = PayoutTransactionRecord {
+        payout,
+        amount_atoms: 120,
+        fee_atoms: 1,
+        transaction: transaction.clone(),
+        state: PoolPayoutTransactionState::Confirmed,
+        confirmations: 3,
+        created_at: Some(PayoutTransactionLocation {
+            height: 41,
+            block_id: [0x41; 32],
+        }),
+        confirmed_at: Some(PayoutTransactionLocation {
+            height: 42,
+            block_id: [0x42; 32],
+        }),
+        absent_through: Some(PayoutTransactionLocation {
+            height: 40,
+            block_id: [0x40; 32],
+        }),
+    };
+    let restored: PayoutTransactionRecord =
+        serde_json::from_slice(&serde_json::to_vec(&located).unwrap()).unwrap();
+    assert_eq!(restored.created_at, located.created_at);
+    assert_eq!(restored.confirmed_at, located.confirmed_at);
+    assert_eq!(restored.absent_through, located.absent_through);
+    assert_eq!(restored.confirmations, 3);
+
+    // A record written before these fields existed loads with none of them.
+    let previous = PreviousPayoutTransactionRecord {
+        payout,
+        amount_atoms: 120,
+        fee_atoms: 1,
+        transaction: &transaction,
+        state: PoolPayoutTransactionState::Broadcast,
+        confirmations: 0,
+    };
+    let legacy: PayoutTransactionRecord =
+        serde_json::from_slice(&serde_json::to_vec(&previous).unwrap()).unwrap();
+    assert_eq!(legacy.state, PoolPayoutTransactionState::Broadcast);
+    assert_eq!(legacy.created_at, None);
+    assert_eq!(legacy.confirmed_at, None);
+    assert_eq!(legacy.absent_through, None);
+    // And a record that has none of them serializes exactly as before, on its
+    // own and inside the stored ledger payload.
+    assert_eq!(
+        serde_json::to_vec(&legacy).unwrap(),
+        serde_json::to_vec(&previous).unwrap()
+    );
+    let ledger = DurableLedger::open(None, [0x7e; 32], [0x7f; 32]).unwrap();
+    register_session(&ledger, 1, "worker".to_owned(), payout).unwrap();
+    credit_accepted_share(&ledger, 1, 120).unwrap();
+    ledger
+        .transaction(|state| {
+            state.payout_transactions.insert(txid, legacy.clone());
+            Ok(())
+        })
+        .unwrap();
+    let payload = serde_json::to_string(&ledger_payload(&ledger.state.lock().unwrap())).unwrap();
+    let stored = serde_json::to_string(&PreviousStoredPayoutTransactionRecordV1 {
+        txid,
+        record: previous,
+    })
+    .unwrap();
+    assert!(payload.contains(&stored), "{payload}");
+    assert!(!payload.contains("created_at"));
+    assert!(!payload.contains("confirmed_at"));
+    assert!(!payload.contains("absent_through"));
+}
+
+#[test]
+fn unmined_payouts_are_absent_through_the_tip_and_looked_up_above_it_next() {
+    let root = TestRoot::new("payout-absent-marks");
+    let mut node =
+        Node::open_with_profile(root.path().join("node"), crate::DEVNET_PROFILE).unwrap();
+    let owner = node.wallet_destination();
+    let now = unix_time_seconds().unwrap();
+    for offset in 0..COINBASE_MATURITY + 2 {
+        node.mine_once(owner, now + offset, 10_000).unwrap();
+    }
+    let recipient = test_payout_signer().payout();
+    let ledger = protection_ledger(&node);
+    register_session(&ledger, 1, "unmined".into(), recipient).unwrap();
+    credit_accepted_share(&ledger, 1, 250).unwrap();
+    let tip = |node: &Node| PayoutTransactionLocation {
+        height: node.state.next_height() - 1,
+        block_id: node.state.tip(),
+    };
+    let at = |node: &Node, height: u64| PayoutTransactionLocation {
+        height,
+        block_id: node.active_block_id_at_height(height).unwrap(),
+    };
+    let insert = |transaction: Transaction,
+                  amount_atoms: u64,
+                  created_at: Option<PayoutTransactionLocation>| {
+        let txid = transaction.txid();
+        ledger
+            .transaction(|state| {
+                state.payout_transactions.insert(
+                    txid,
+                    PayoutTransactionRecord {
+                        payout: recipient,
+                        amount_atoms,
+                        fee_atoms: 1,
+                        transaction,
+                        state: PoolPayoutTransactionState::Prepared,
+                        confirmations: 0,
+                        created_at,
+                        confirmed_at: None,
+                        absent_through: None,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        txid
+    };
+    let record = |txid: [u8; 32]| ledger.state.lock().unwrap().payout_transactions[&txid].clone();
+
+    // A payment signed two blocks ago and never sent: the lookup reads only
+    // the two blocks above the tip it was created at, then records the tip
+    // it was absent through.
+    let first_tip = tip(&node);
+    let (signed, _) = node.prepare_dev_wallet_payment(recipient, 120, 1).unwrap();
+    let bounded = insert(signed, 120, Some(at(&node, first_tip.height - 2)));
+    payout_protection::refresh_payment_states(&ledger, &mut node).unwrap();
+    let unmined = record(bounded);
+    assert_eq!(unmined.state, PoolPayoutTransactionState::Prepared);
+    assert_eq!(unmined.confirmed_at, None);
+    assert_eq!(unmined.absent_through, Some(first_tip));
+    assert_eq!(node.transaction_lookup_blocks_read(), 2);
+
+    // A record from before creation tips were kept costs one sweep of the
+    // whole chain; the bounded record is not looked up again at this tip.
+    let (signed, _) = node.prepare_dev_wallet_payment(recipient, 130, 1).unwrap();
+    let legacy = insert(signed, 130, None);
+    payout_protection::refresh_payment_states(&ledger, &mut node).unwrap();
+    assert_eq!(record(legacy).absent_through, Some(first_tip));
+    assert_eq!(record(bounded).absent_through, Some(first_tip));
+    assert_eq!(node.transaction_lookup_blocks_read(), 2 + first_tip.height);
+
+    // Nothing changed: no lookup, no ledger write.
+    let generation = ledger.state.lock().unwrap().generation;
+    payout_protection::refresh_payment_states(&ledger, &mut node).unwrap();
+    assert_eq!(ledger.state.lock().unwrap().generation, generation);
+    assert_eq!(node.transaction_lookup_blocks_read(), 2 + first_tip.height);
+
+    // Two more blocks without the payments: both lookups start above the tip
+    // they were absent through, so only those two blocks are read.
+    for offset in 0..2 {
+        node.mine_once(owner, now + COINBASE_MATURITY + 2 + offset, 10_000)
+            .unwrap();
+    }
+    let second_tip = tip(&node);
+    assert_eq!(second_tip.height, first_tip.height + 2);
+    payout_protection::refresh_payment_states(&ledger, &mut node).unwrap();
+    assert_eq!(record(bounded).absent_through, Some(second_tip));
+    assert_eq!(record(legacy).absent_through, Some(second_tip));
+    assert_eq!(record(bounded).state, PoolPayoutTransactionState::Prepared);
+    assert_eq!(node.transaction_lookup_blocks_read(), 4 + first_tip.height);
+    let state = ledger.state.lock().unwrap();
+    validate_ledger(&state).unwrap();
+    assert!(state.payout_protection.is_empty());
+}
+
+#[test]
+fn reorganized_lookup_bounds_fall_back_to_the_fork_point() {
+    let root = TestRoot::new("payout-fork-point-bounds");
+    let mut node =
+        Node::open_with_profile(root.path().join("node"), crate::DEVNET_PROFILE).unwrap();
+    let mut fork =
+        Node::open_with_profile(root.path().join("fork"), crate::DEVNET_PROFILE).unwrap();
+    let owner = node.wallet_destination();
+    let now = unix_time_seconds().unwrap();
+    // The fork has every block but the tip.
+    let tip_height = COINBASE_MATURITY + 2;
+    for height in 1..=tip_height {
+        let block = node.mine_once(owner, now + height, 10_000).unwrap();
+        if height < tip_height {
+            fork.submit_block(block, now + height).unwrap();
+        }
+    }
+    let recipient = test_payout_signer().payout();
+    let ledger = protection_ledger(&node);
+    register_session(&ledger, 1, "forked".into(), recipient).unwrap();
+    credit_accepted_share(&ledger, 1, 250).unwrap();
+    let tip = |node: &Node| PayoutTransactionLocation {
+        height: node.state.next_height() - 1,
+        block_id: node.state.tip(),
+    };
+    let insert = |transaction: Transaction,
+                  amount_atoms: u64,
+                  state: PoolPayoutTransactionState,
+                  confirmations: u64,
+                  confirmed_at: Option<PayoutTransactionLocation>| {
+        let txid = transaction.txid();
+        ledger
+            .transaction(|ledger| {
+                ledger.payout_transactions.insert(
+                    txid,
+                    PayoutTransactionRecord {
+                        payout: recipient,
+                        amount_atoms,
+                        fee_atoms: 1,
+                        transaction,
+                        state,
+                        confirmations,
+                        created_at: None,
+                        confirmed_at,
+                        absent_through: None,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        txid
+    };
+    let record = |txid: [u8; 32]| ledger.state.lock().unwrap().payout_transactions[&txid].clone();
+
+    // Records from before locations were kept: one never found, so its first
+    // refresh sweeps the whole chain, and one recorded as confirmed in the
+    // tip block, which is verified without a read.
+    let old_tip = tip(&node);
+    let (signed, _) = node.prepare_dev_wallet_payment(recipient, 120, 1).unwrap();
+    let absent = insert(signed, 120, PoolPayoutTransactionState::Prepared, 0, None);
+    let (signed, _) = node.prepare_dev_wallet_payment(recipient, 130, 1).unwrap();
+    let confirmed = insert(
+        signed,
+        130,
+        PoolPayoutTransactionState::Confirmed,
+        1,
+        Some(old_tip),
+    );
+    payout_protection::refresh_payment_states(&ledger, &mut node).unwrap();
+    assert_eq!(record(absent).absent_through, Some(old_tip));
+    assert_eq!(
+        record(confirmed).state,
+        PoolPayoutTransactionState::Confirmed
+    );
+    assert_eq!(node.transaction_lookup_blocks_read(), tip_height);
+
+    // Two blocks from the fork replace the tip block: both kept positions
+    // leave the active chain, which still agrees with the old one below it.
+    for offset in 1..=2 {
+        let block = fork
+            .mine_once(owner, now + tip_height + offset, 10_000)
+            .unwrap();
+        node.submit_block(block, now + tip_height + offset).unwrap();
+    }
+    let new_tip = tip(&node);
+    assert_eq!(new_tip.height, tip_height + 1);
+    assert_ne!(
+        node.active_block_id_at_height(tip_height),
+        Some(old_tip.block_id)
+    );
+
+    // Only the two blocks above the fork point are read, for both records:
+    // neither falls back to a sweep.
+    payout_protection::refresh_payment_states(&ledger, &mut node).unwrap();
+    assert_eq!(node.transaction_lookup_blocks_read(), tip_height + 2);
+    let still_absent = record(absent);
+    assert_eq!(still_absent.state, PoolPayoutTransactionState::Prepared);
+    assert_eq!(still_absent.absent_through, Some(new_tip));
+    let lost = record(confirmed);
+    assert_eq!(lost.state, PoolPayoutTransactionState::Prepared);
+    assert_eq!(lost.confirmations, 0);
+    assert_eq!(lost.absent_through, Some(new_tip));
+    assert_eq!(lost.confirmed_at, Some(old_tip));
+    let state = ledger.state.lock().unwrap();
+    validate_ledger(&state).unwrap();
+    assert!(state.payout_protection.is_empty());
 }

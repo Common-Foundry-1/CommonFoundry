@@ -16,6 +16,20 @@ Open `http://127.0.0.1:5175/`. The Vite server proxies `/v1` to
 `http://127.0.0.1:22443`. Development mode displays clearly labelled preview data when that node
 is unavailable; production builds fail closed instead.
 
+## Page links
+
+Every page has a shareable URL that opens it directly, including when pasted into a new tab:
+
+- `/` — overview
+- `/block/{height-or-id}` — block detail
+- `/tx/{txid}` (also `/transaction/{txid}`) — transaction detail
+- `/address/{address}` — wallet balance and activity
+
+Search and the back/forward buttons keep the address bar in step with the open page. The Worker's
+single-page-application fallback serves the app for these paths; the page itself reads the path once the
+live snapshot has loaded, so a link still opens after a transient node outage and a retry. Hashes and
+addresses are case-insensitive; an unknown path falls back to the overview.
+
 ## Verification
 
 ```powershell
@@ -152,9 +166,14 @@ not overlap a slow request, and manual Retry can supersede a pending request.
 The network label remains visible on mobile.
 
 The `mainnet` Wrangler environment is a distinct Worker named
-`commonfoundry-mainnet-explorer`. It has no routes, workers.dev access or preview
-URLs configured, so preparation does not take over the existing explorer domain.
-Validate it locally with:
+`commonfoundry-mainnet-explorer`. It owns the public custom domain
+`explorer.commonfoundry.ai` and has no workers.dev access or preview URLs. Merges to `main`
+that touch `apps/explorer/` publish it through `.github/workflows/deploy-explorer.yml`: the job
+runs the type check and tests, builds `dist-mainnet`, deploys with
+`npx wrangler deploy --env mainnet`, then checks that the live site serves mainnet data (network
+header, snapshot, supply and an address deep link) and rolls back to the previously live version
+if it does not. It needs the repository secrets `CLOUDFLARE_API_TOKEN` (an "Edit Cloudflare
+Workers" token) and `CLOUDFLARE_ACCOUNT_ID`. Validate it locally with:
 
 ```powershell
 npm run build:mainnet
@@ -190,14 +209,16 @@ tunnel rule is too broad.
 
 Validate the complete proposed tunnel configuration with the installed
 `cloudflared tunnel ingress validate` and test both allowed and denied URLs with
-`cloudflared tunnel ingress rule`. Keep the catch-all 404 last. Do not replace
-the live routing or attach `explorer.commonfoundry.ai` to the mainnet Worker merely
-because the local dry run succeeds. Mainnet publication/start dates remain
-owner-controlled; no deployment command is run by the CI dry-run job.
+`cloudflared tunnel ingress rule`. Keep the catch-all 404 last. Merging to `main` is the
+publication decision; the CI dry-run job itself deploys nothing.
 
 ## Devnet deployment
 
-The existing public Devnet explorer is deployed as a Cloudflare Worker with static assets.
+The Devnet explorer is a Cloudflare Worker with static assets served only at its workers.dev
+address (https://commonfoundry-devnet-explorer.benefit14snake.workers.dev). It has no custom domain, so a plain
+`npm run deploy` can never move `explorer.commonfoundry.ai` off the mainnet Worker. (Run
+without a terminal, Wrangler silently re-points any custom domain listed in the deployed
+configuration.)
 This prepared source expands its read-only allowlist to the address routes as well;
 deploy only alongside the corresponding native origin and matching tunnel rule.
 The RC environment points to
@@ -210,6 +231,8 @@ npm run check
 npm test -- --run
 npm run deploy
 ```
+
+Nothing deploys the Devnet Worker automatically; run the sequence above by hand when needed.
 
 Keep the node RPC bound to `127.0.0.1:22443`. Do not open that port on the router or expose the
 unrestricted RPC service directly. The tunnel connector and node must run on the same trusted host.

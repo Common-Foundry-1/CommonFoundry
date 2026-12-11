@@ -1,7 +1,7 @@
 import { demoBlock, demoSnapshot, demoTransactions } from "./demoData";
-import type { ExplorerAddress, ExplorerBlockDetail, ExplorerSnapshot, ExplorerTransactionDetail } from "./types";
+import type { ExplorerAddress, ExplorerBlockDetail, ExplorerSnapshot, ExplorerTransactionDetail, RichList } from "./types";
 import { MAINNET_NETWORK_ID, NETWORK_HEADER } from "../shared/network";
-import { isExplorerAddress, isExplorerBlockDetail, isExplorerSnapshot, isExplorerTransactionDetail } from "./validation";
+import { isExplorerAddress, isExplorerBlockDetail, isExplorerSnapshot, isExplorerTransactionDetail, isRichList } from "./validation";
 import { ADDRESS_HASH, isAddressCursor } from "../shared/address";
 
 export type ExplorerLoad = { data: ExplorerSnapshot; preview: boolean };
@@ -62,6 +62,18 @@ export async function loadTransaction(query: string, preview: boolean): Promise<
   const transaction = demoTransactions.find((item) => item.txid === query);
   if (!transaction) throw new Error("Transaction not found in preview data.");
   return transaction;
+}
+
+export async function loadRichList(preview: boolean): Promise<RichList> {
+  if (preview) throw new Error("The rich list requires a live mainnet node; preview balances are never generated.");
+  try {
+    return await fetchJson("/api/richlist", isRichList);
+  } catch (error) {
+    if (error instanceof ExplorerRequestError && error.message === "richlist_unavailable") {
+      throw new ExplorerRequestError("The rich list is being updated. Please try again in a minute.", error.status, "richlist_unavailable");
+    }
+    throw error;
+  }
 }
 
 export async function loadAddress(query: string, cursor: string | null = null, preview = false): Promise<ExplorerAddress> {

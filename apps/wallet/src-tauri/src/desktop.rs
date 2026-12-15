@@ -16,6 +16,16 @@ const NOTIFICATION_BODY_MAX: usize = 240;
 /// The largest address book file read or written (a full book and notes fit well within).
 pub(crate) const EXTRAS_FILE_MAX: u64 = 1_048_576;
 
+/// A request the wallet cannot act on as given.
+fn invalid(code: &'static str, message: &str) -> NodeClientError {
+    NodeClientError {
+        code,
+        status: 400,
+        retryable: false,
+        message: message.to_owned(),
+    }
+}
+
 /// Text without control characters, cut to `max` characters.
 fn bounded(text: &str, max: usize) -> String {
     text.chars()
@@ -42,10 +52,9 @@ pub async fn show_wallet_notification(
     let title = bounded(&title, NOTIFICATION_TITLE_MAX);
     let body = bounded(&body, NOTIFICATION_BODY_MAX);
     if title.is_empty() {
-        return Err(startup_error(
+        return Err(invalid(
             "notification_invalid",
             "A notification needs a title.",
-            false,
         ));
     }
     tauri::async_runtime::spawn_blocking(move || {
@@ -81,18 +90,16 @@ fn picker_failed() -> NodeClientError {
 }
 
 fn path_invalid() -> NodeClientError {
-    startup_error(
+    invalid(
         "extras_path_invalid",
         "Choose a file on a local or mounted drive.",
-        false,
     )
 }
 
 fn too_large() -> NodeClientError {
-    startup_error(
+    invalid(
         "extras_file_too_large",
         "That file is too large to be an address book export.",
-        false,
     )
 }
 
@@ -129,10 +136,9 @@ pub(crate) fn read_extras(path: &Path) -> Result<String, NodeClientError> {
         return Err(too_large());
     }
     String::from_utf8(bytes).map_err(|_| {
-        startup_error(
+        invalid(
             "extras_not_text",
             "That file is not an address book export.",
-            false,
         )
     })
 }
@@ -230,7 +236,8 @@ mod tests {
         );
         let binary = directory.join("binary.json");
         fs::write(&binary, [0xff, 0xfe, 0x00]).unwrap();
-        assert_eq!(read_extras(&binary).unwrap_err().code, "extras_not_text");
+        let error = read_extras(&binary).unwrap_err();
+        assert_eq!((error.code, error.status), ("extras_not_text", 400));
         let too_much = "y".repeat(EXTRAS_FILE_MAX as usize + 1);
         assert_eq!(
             write_extras(&directory.join("out.json"), &too_much)

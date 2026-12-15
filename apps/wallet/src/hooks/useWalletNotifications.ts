@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 
 import { formatAtoms, shortenHash } from "../lib/amount";
-import type { WalletHistoryEntry, WalletSnapshot } from "../types";
+import type { NodeStatus, WalletHistoryEntry, WalletSnapshot } from "../types";
 import type { UiSettings } from "./useUiSettings";
 import type { Contact } from "./useWalletExtras";
 
@@ -68,24 +68,41 @@ export function walletNotices(
   return notices;
 }
 
+/**
+ * Whether the node is still downloading or checking older blocks. History that
+ * fills in then is old news, so it is remembered without a notice.
+ */
+export function nodeIsBehind(status: NodeStatus | null): boolean {
+  if (!status) return true;
+  const catchUp = status.work_rule?.wallet_catch_up;
+  if (catchUp) {
+    if (catchUp.state === "catching_up" || catchUp.state === "checking_newest" || catchUp.state === "waiting_for_check") return true;
+    if ((catchUp.download_blocks_left ?? 0) > 0) return true;
+  }
+  // A block can reach a peer a moment before it reaches this node.
+  return status.peers.some((peer) => peer.active_connections > 0
+    && peer.remote_height !== null && peer.remote_height > status.accepted_height + 1);
+}
+
 /** Shows a notice for each change in the wallet history while the wallet runs. */
 export function useWalletNotifications(
   wallet: WalletSnapshot | null,
+  behind: boolean,
   settings: UiSettings,
   contactFor: (address: string | null) => Contact | undefined,
   deliver: (notice: WalletNotice) => void,
 ) {
   const seen = useRef<{ destination: string; entries: Seen } | null>(null);
-  const latest = useRef({ settings, contactFor, deliver });
-  latest.current = { settings, contactFor, deliver };
+  const latest = useRef({ behind, settings, contactFor, deliver });
+  latest.current = { behind, settings, contactFor, deliver };
 
   useEffect(() => {
     if (!wallet) return;
     const entries: Seen = new Map(wallet.history.map((entry) => [keyOf(entry), entry.status]));
     const previous = seen.current;
     seen.current = { destination: wallet.destination, entries };
-    // The first look, or another wallet: remember what is there and say nothing.
-    if (!previous || previous.destination !== wallet.destination) return;
+    // The first look, another wallet, or blocks still coming in: remember what is there and say nothing.
+    if (!previous || previous.destination !== wallet.destination || latest.current.behind) return;
     const { settings: current, contactFor: lookup, deliver: show } = latest.current;
     for (const notice of walletNotices(previous.entries, wallet.history, current, lookup)) show(notice);
   }, [wallet]);

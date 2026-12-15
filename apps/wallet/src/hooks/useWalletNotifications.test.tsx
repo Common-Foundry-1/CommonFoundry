@@ -1,9 +1,9 @@
 import { renderHook } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
-import type { WalletHistoryEntry, WalletSnapshot } from "../types";
+import type { NodeStatus, WalletHistoryEntry, WalletSnapshot } from "../types";
 import { DEFAULT_UI_SETTINGS } from "./useUiSettings";
-import { useWalletNotifications, walletNotices } from "./useWalletNotifications";
+import { nodeIsBehind, useWalletNotifications, walletNotices } from "./useWalletNotifications";
 
 const payer = "ab".repeat(32);
 
@@ -61,7 +61,7 @@ describe("wallet notices", () => {
   it("says nothing about history that was there at the first look", () => {
     const deliver = vi.fn();
     const base = { destination: "1d".repeat(32), history: [entry({ status: "confirmed" })] } as WalletSnapshot;
-    const hook = renderHook(({ wallet }) => useWalletNotifications(wallet, DEFAULT_UI_SETTINGS, none, deliver), {
+    const hook = renderHook(({ wallet }) => useWalletNotifications(wallet, false, DEFAULT_UI_SETTINGS, none, deliver), {
       initialProps: { wallet: base },
     });
     expect(deliver).not.toHaveBeenCalled();
@@ -70,5 +70,39 @@ describe("wallet notices", () => {
     // Another wallet starts over.
     hook.rerender({ wallet: { ...base, destination: "2e".repeat(32), history: [entry({ txid: "0a".repeat(32) })] } });
     expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it("remembers old history that fills in while the node catches up, without a notice", () => {
+    const deliver = vi.fn();
+    const base = { destination: "1d".repeat(32), history: [entry({ status: "confirmed" })] } as WalletSnapshot;
+    const old = entry({ txid: "0b".repeat(32), status: "confirmed", confirmations: 3 });
+    const hook = renderHook(({ wallet, behind }) => useWalletNotifications(wallet, behind, DEFAULT_UI_SETTINGS, none, deliver), {
+      initialProps: { wallet: base, behind: true },
+    });
+    hook.rerender({ wallet: { ...base, history: [old, ...base.history] }, behind: true });
+    expect(deliver).not.toHaveBeenCalled();
+    // Caught up: the old payment stays quiet, a new one is announced.
+    hook.rerender({ wallet: { ...base, history: [old, ...base.history] }, behind: false });
+    expect(deliver).not.toHaveBeenCalled();
+    hook.rerender({ wallet: { ...base, history: [entry({ txid: "0c".repeat(32) }), old, ...base.history] }, behind: false });
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it("counts the node as behind while it downloads or checks blocks, or a peer is ahead", () => {
+    const peer = { active_connections: 1, remote_height: 100 } as NodeStatus["peers"][number];
+    const status = { accepted_height: 100, peers: [peer], work_rule: null } as unknown as NodeStatus;
+    const catchUp = (state: string, left: number | null) => ({
+      ...status,
+      work_rule: { wallet_catch_up: { state, download_blocks_left: left } },
+    }) as unknown as NodeStatus;
+    expect(nodeIsBehind(null)).toBe(true);
+    expect(nodeIsBehind(status)).toBe(false);
+    expect(nodeIsBehind({ ...status, peers: [{ ...peer, remote_height: 101 }] })).toBe(false);
+    expect(nodeIsBehind({ ...status, peers: [{ ...peer, remote_height: 140 }] })).toBe(true);
+    expect(nodeIsBehind({ ...status, peers: [{ ...peer, remote_height: 140, active_connections: 0 }] })).toBe(false);
+    expect(nodeIsBehind(catchUp("catching_up", null))).toBe(true);
+    expect(nodeIsBehind(catchUp("caught_up", 12))).toBe(true);
+    expect(nodeIsBehind(catchUp("caught_up", 0))).toBe(false);
+    expect(nodeIsBehind(catchUp("single_source", null))).toBe(false);
   });
 });

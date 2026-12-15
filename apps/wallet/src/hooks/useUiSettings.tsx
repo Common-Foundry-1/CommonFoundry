@@ -23,7 +23,7 @@ const STORAGE_KEY = "cmfd:ui-settings:v1";
 const THEMES: ThemeChoice[] = ["system", "light", "dark"];
 
 export const DEFAULT_UI_SETTINGS: UiSettings = {
-  theme: "system",
+  theme: "light",
   hideBalances: false,
   autoLockMinutes: 0,
   notifyReceived: true,

@@ -2,6 +2,7 @@ import { BookUser } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import { sendWalletTransaction } from "../api/nodeClient";
+import { useAmountMask } from "../hooks/useUiSettings";
 import { CONTACT_NAME_MAX, NOTE_MAX, useWalletExtras } from "../hooks/useWalletExtras";
 import { addressErrorSentence, decode, type DecodedAddress } from "../lib/addressCodec";
 import { formatAtoms, parseCmfd, shortenHash } from "../lib/amount";
@@ -75,6 +76,7 @@ export function SendDialog({
 }: SendDialogProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const extras = useWalletExtras();
+  const mask = useAmountMask();
   const [phase, setPhase] = useState<SendPhase>("edit");
   const [recipient, setRecipient] = useState("");
   const [amount, setAmount] = useState("");
@@ -409,7 +411,7 @@ export function SendDialog({
                 <p className="form-error" id="send-amount-error">{errors.amount}</p>
               ) : (
                 <p className="form-help" id="send-available">
-                  Available: {spendableAtoms === null ? "Unavailable" : `${formatAtoms(spendableAtoms)} CMFD`}
+                  Available: {spendableAtoms === null ? "Unavailable" : `${mask(formatAtoms(spendableAtoms))} CMFD`}
                 </p>
               )}
             </div>

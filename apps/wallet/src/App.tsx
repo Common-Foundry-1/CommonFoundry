@@ -25,8 +25,8 @@ import { useAutoConsolidation } from "./hooks/useAutoConsolidation";
 import { useAutoLock } from "./hooks/useAutoLock";
 import { UiSettingsProvider, useUiSettings } from "./hooks/useUiSettings";
 import { WalletExtrasProvider, useWalletExtras } from "./hooks/useWalletExtras";
-import { useWalletNotifications, type WalletNotice } from "./hooks/useWalletNotifications";
-import type { WalletCustodyStatus, WalletHistoryEntry, WalletSnapshot } from "./types";
+import { nodeIsBehind, useWalletNotifications, type WalletNotice } from "./hooks/useWalletNotifications";
+import type { NodeStatus, WalletCustodyStatus, WalletHistoryEntry, WalletSnapshot } from "./types";
 
 const TITLES: Record<ViewName, { eyebrow: string; title: string }> = {
   overview: { eyebrow: "Common Foundry Wallet", title: "Overview" },
@@ -46,10 +46,14 @@ export function App() {
 }
 
 /** Announces wallet history changes; lives inside the address book so it can name payees. */
-function WalletNotifier({ wallet, onNotice }: { wallet: WalletSnapshot | null; onNotice: (notice: WalletNotice) => void }) {
+function WalletNotifier({ status, wallet, onNotice }: {
+  status: NodeStatus | null;
+  wallet: WalletSnapshot | null;
+  onNotice: (notice: WalletNotice) => void;
+}) {
   const { settings } = useUiSettings();
   const extras = useWalletExtras();
-  useWalletNotifications(wallet, settings, extras.contactFor, onNotice);
+  useWalletNotifications(wallet, nodeIsBehind(status), settings, extras.contactFor, onNotice);
   return null;
 }
 
@@ -385,7 +389,7 @@ function WalletShell() {
           <button type="button" onClick={() => setNotice(null)} aria-label="Dismiss notification"><X aria-hidden="true" size={16} /></button>
         </div>
       ) : null}
-      <WalletNotifier wallet={data.wallet} onNotice={deliverWalletNotice} />
+      <WalletNotifier status={data.status} wallet={data.wallet} onNotice={deliverWalletNotice} />
     </div>
     </WalletExtrasProvider>
   );

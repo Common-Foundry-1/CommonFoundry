@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import { consolidateWallet } from "../api/nodeClient";
+import { useAmountMask } from "../hooks/useUiSettings";
 import { formatAtoms, parseCmfd, shortenHash } from "../lib/amount";
 import { DEFAULT_TRANSACTION_FEE, MIN_TRANSACTION_FEE_ATOMS, MINIMUM_FEE_MESSAGE } from "../lib/fees";
 import type { ConsolidationResult, WalletSnapshot } from "../types";
@@ -49,6 +50,7 @@ export function ConsolidationDialog({
 }: ConsolidationDialogProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const wasOpenRef = useRef(false);
+  const mask = useAmountMask();
   const [phase, setPhase] = useState<ConsolidationPhase>("edit");
   const [maxInputs, setMaxInputs] = useState("2");
   const [fee, setFee] = useState(DEFAULT_FEE);
@@ -186,10 +188,10 @@ export function ConsolidationDialog({
   };
 
   const estimatedTotalLabel = selectsEveryEligibleOutput && spendableAtoms !== null
-    ? `${formatAtoms(spendableAtoms)} CMFD`
+    ? `${mask(formatAtoms(spendableAtoms))} CMFD`
     : "Calculated by node";
   const estimatedOutputLabel = estimatedOutput !== null
-    ? `${formatAtoms(estimatedOutput)} CMFD`
+    ? `${mask(formatAtoms(estimatedOutput))} CMFD`
     : "Calculated by node";
   const title = phase === "edit"
     ? "Consolidate mining outputs"

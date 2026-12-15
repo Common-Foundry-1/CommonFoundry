@@ -68,20 +68,25 @@ export function walletNotices(
   return notices;
 }
 
+/** Blocks still to download before new history counts as news; one or two arrive in normal running. */
+const BEHIND_BLOCKS = 2;
+
 /**
- * Whether the node is still downloading or checking older blocks. History that
- * fills in then is old news, so it is remembered without a notice.
+ * Whether the node is still downloading older blocks. History that fills in
+ * then is old news, so it is remembered without a notice. Checking blocks
+ * already here adds no history, and a new block being checked is not behind.
  */
 export function nodeIsBehind(status: NodeStatus | null): boolean {
   if (!status) return true;
   const catchUp = status.work_rule?.wallet_catch_up;
   if (catchUp) {
-    if (catchUp.state === "catching_up" || catchUp.state === "checking_newest" || catchUp.state === "waiting_for_check") return true;
-    if ((catchUp.download_blocks_left ?? 0) > 0) return true;
+    const left = catchUp.download_blocks_left
+      ?? (catchUp.state === "catching_up" && catchUp.reason !== "source_tip_unknown" ? catchUp.blocks_left : null);
+    if (typeof left === "number") return left > BEHIND_BLOCKS;
   }
-  // A block can reach a peer a moment before it reaches this node.
+  // No download target from the node: go by what connected peers report.
   return status.peers.some((peer) => peer.active_connections > 0
-    && peer.remote_height !== null && peer.remote_height > status.accepted_height + 1);
+    && peer.remote_height !== null && peer.remote_height > status.accepted_height + BEHIND_BLOCKS);
 }
 
 /** Shows a notice for each change in the wallet history while the wallet runs. */

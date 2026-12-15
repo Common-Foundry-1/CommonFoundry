@@ -88,21 +88,42 @@ describe("wallet notices", () => {
     expect(deliver).toHaveBeenCalledTimes(1);
   });
 
-  it("counts the node as behind while it downloads or checks blocks, or a peer is ahead", () => {
+  it("counts the node as behind only while blocks are left to download", () => {
     const peer = { active_connections: 1, remote_height: 100 } as NodeStatus["peers"][number];
     const status = { accepted_height: 100, peers: [peer], work_rule: null } as unknown as NodeStatus;
-    const catchUp = (state: string, left: number | null) => ({
-      ...status,
-      work_rule: { wallet_catch_up: { state, download_blocks_left: left } },
+    const withPeer = (remote_height: number, active_connections = 1) => ({ ...status, peers: [{ ...peer, remote_height, active_connections }] });
+    const catchUp = (state: string, download: number | null, blocksLeft = 0, reason: string | null = null, base = status) => ({
+      ...base,
+      work_rule: { wallet_catch_up: { state, download_blocks_left: download, blocks_left: blocksLeft, reason } },
     }) as unknown as NodeStatus;
     expect(nodeIsBehind(null)).toBe(true);
+    // Without a catch-up status, connected peers decide.
     expect(nodeIsBehind(status)).toBe(false);
-    expect(nodeIsBehind({ ...status, peers: [{ ...peer, remote_height: 101 }] })).toBe(false);
-    expect(nodeIsBehind({ ...status, peers: [{ ...peer, remote_height: 140 }] })).toBe(true);
-    expect(nodeIsBehind({ ...status, peers: [{ ...peer, remote_height: 140, active_connections: 0 }] })).toBe(false);
-    expect(nodeIsBehind(catchUp("catching_up", null))).toBe(true);
+    expect(nodeIsBehind(withPeer(102))).toBe(false);
+    expect(nodeIsBehind(withPeer(140))).toBe(true);
+    expect(nodeIsBehind(withPeer(140, 0))).toBe(false);
+    // The node's download count decides when it has one, even with a peer far ahead.
     expect(nodeIsBehind(catchUp("caught_up", 12))).toBe(true);
-    expect(nodeIsBehind(catchUp("caught_up", 0))).toBe(false);
-    expect(nodeIsBehind(catchUp("single_source", null))).toBe(false);
+    expect(nodeIsBehind(catchUp("catching_up", null, 40))).toBe(true);
+    expect(nodeIsBehind(catchUp("caught_up", 0, 0, null, withPeer(140)))).toBe(false);
+    // A new block being checked is not behind.
+    expect(nodeIsBehind(catchUp("checking_newest", 0, 6))).toBe(false);
+    expect(nodeIsBehind(catchUp("waiting_for_check", 1, 3, "other"))).toBe(false);
+    // No download target yet: fall back to peers.
+    expect(nodeIsBehind(catchUp("catching_up", null, 0, "source_tip_unknown"))).toBe(false);
+    expect(nodeIsBehind(catchUp("catching_up", null, 0, "source_tip_unknown", withPeer(140)))).toBe(true);
+  });
+
+  it("announces an own payment mined while the node checks that new block", () => {
+    const deliver = vi.fn();
+    const sent = entry({ kind: "sent", txid: "0d".repeat(32), net_amount_atoms: "-110000000", fee_burned_atoms: "10000000" });
+    const base = { destination: "1d".repeat(32), history: [sent] } as WalletSnapshot;
+    const checking = { accepted_height: 101, peers: [], work_rule: { wallet_catch_up: { state: "checking_newest", download_blocks_left: 0, blocks_left: 6, reason: null } } } as unknown as NodeStatus;
+    const hook = renderHook(({ wallet, behind }) => useWalletNotifications(wallet, behind, DEFAULT_UI_SETTINGS, none, deliver), {
+      initialProps: { wallet: base, behind: false },
+    });
+    hook.rerender({ wallet: { ...base, history: [{ ...sent, status: "confirmed", confirmations: 1, height: 101 }] }, behind: nodeIsBehind(checking) });
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(deliver.mock.calls[0][0].title).toBe("Payment mined");
   });
 });

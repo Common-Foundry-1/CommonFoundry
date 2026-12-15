@@ -53,6 +53,7 @@ serde_json.workspace = true
 tauri = { version = "=2.11.5", features = [] }
 tauri-plugin-single-instance = "=2.4.3"
 tauri-plugin-dialog = "=2.7.3"
+tauri-plugin-notification = "=2.4.0"
 tracing.workspace = true
 zeroize.workspace = true
 

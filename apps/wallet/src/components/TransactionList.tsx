@@ -1,20 +1,24 @@
 import { ArrowDownLeft, ArrowRightLeft, ArrowUpRight, ExternalLink, Hammer, Hourglass, Wrench } from "lucide-react";
 import { useExplorerLink } from "../hooks/useExplorerLink";
+import { useAmountMask } from "../hooks/useUiSettings";
+import { useWalletExtras } from "../hooks/useWalletExtras";
 import { formatAtoms, formatTimestamp, shortenHash } from "../lib/amount";
 import type { WalletHistoryEntry } from "../types";
 
 interface TransactionListProps {
   entries: WalletHistoryEntry[];
   compact?: boolean;
+  /** Opens a transaction's details; without it a row opens the block explorer. */
+  onSelect?: (entry: WalletHistoryEntry) => void;
 }
 
-function isWalletMaintenance(entry: WalletHistoryEntry) {
+export function isWalletMaintenance(entry: WalletHistoryEntry) {
   return entry.kind === "sent"
     && entry.counterparty === null
     && BigInt(entry.net_amount_atoms) === -BigInt(entry.fee_burned_atoms);
 }
 
-function transactionLabel(entry: WalletHistoryEntry) {
+export function transactionLabel(entry: WalletHistoryEntry) {
   if (isWalletMaintenance(entry)) return "Wallet maintenance";
 
   switch (entry.kind) {
@@ -29,7 +33,7 @@ function transactionLabel(entry: WalletHistoryEntry) {
   }
 }
 
-function TransactionIcon({ entry }: { entry: WalletHistoryEntry }) {
+export function TransactionIcon({ entry }: { entry: WalletHistoryEntry }) {
   if (isWalletMaintenance(entry)) return <Wrench aria-hidden="true" size={18} />;
   if (entry.status === "immature" || entry.status === "verifying") {
     return <Hourglass aria-hidden="true" size={18} />;
@@ -40,8 +44,21 @@ function TransactionIcon({ entry }: { entry: WalletHistoryEntry }) {
   return <ArrowRightLeft aria-hidden="true" size={18} />;
 }
 
-export function TransactionList({ entries, compact = false }: TransactionListProps) {
+export function transactionStatusText(entry: WalletHistoryEntry): string {
+  return entry.status === "pending"
+    ? "Pending"
+    : entry.status === "immature"
+      ? `${entry.confirmations}/100 confirmations`
+      : entry.status === "verifying"
+        ? `${entry.confirmations} confirmation${entry.confirmations === 1 ? "" : "s"} · block check pending`
+        : `${entry.confirmations} confirmation${entry.confirmations === 1 ? "" : "s"}`;
+}
+
+export function TransactionList({ entries, compact = false, onSelect }: TransactionListProps) {
   const explorer = useExplorerLink();
+  const mask = useAmountMask();
+  const extras = useWalletExtras();
+  const select = (entry: WalletHistoryEntry) => (onSelect ? onSelect(entry) : explorer.open(entry.txid));
   const visible = compact ? entries.slice(0, 5) : entries;
   if (visible.length === 0) {
     return (
@@ -59,18 +76,20 @@ export function TransactionList({ entries, compact = false }: TransactionListPro
       {visible.map((entry) => {
         const value = BigInt(entry.net_amount_atoms);
         const maintenance = isWalletMaintenance(entry);
+        const note = extras.notes[entry.txid];
+        const contact = extras.contactFor(entry.counterparty);
         return (
           <article
             className="transaction-row"
             key={`${entry.txid}-${entry.kind}-${entry.height ?? "pending"}`}
             role="button"
             tabIndex={0}
-            title="View on the block explorer"
-            onClick={() => explorer.open(entry.txid)}
+            title={onSelect ? "Show transaction details" : "View on the block explorer"}
+            onClick={() => select(entry)}
             onKeyDown={(event) => {
               if (event.key !== "Enter" && event.key !== " ") return;
               event.preventDefault();
-              explorer.open(entry.txid);
+              select(entry);
             }}
           >
             <span
@@ -83,26 +102,27 @@ export function TransactionList({ entries, compact = false }: TransactionListPro
               <div className="transaction-title-line">
                 <strong>{transactionLabel(entry)}</strong>
                 <span className={`transaction-status status-${entry.status}`}>
-                  {entry.status === "pending"
-                    ? "Pending"
-                    : entry.status === "immature"
-                      ? `${entry.confirmations}/100 confirmations`
-                      : entry.status === "verifying"
-                        ? `${entry.confirmations} confirmation${entry.confirmations === 1 ? "" : "s"} · block check pending`
-                        : `${entry.confirmations} confirmation${entry.confirmations === 1 ? "" : "s"}`}
+                  {transactionStatusText(entry)}
                 </span>
               </div>
+              {note || contact ? (
+                <span className="transaction-note">
+                  {contact ? <span className="transaction-contact">{entry.kind === "received" ? "From" : "To"} {contact.name}</span> : null}
+                  {contact && note ? " · " : null}
+                  {note ?? null}
+                </span>
+              ) : null}
               <span className="transaction-meta">
                 {formatTimestamp(entry.timestamp)} · {shortenHash(entry.txid, 7, 7)}
-                <ExternalLink aria-hidden="true" size={10} />
+                {onSelect ? null : <ExternalLink aria-hidden="true" size={10} />}
               </span>
             </div>
             <div className="transaction-value">
               <strong className={value < 0n ? "is-negative" : "is-positive"}>
-                {formatAtoms(value, true)} CMFD
+                {mask(formatAtoms(value, true))} CMFD
               </strong>
               {BigInt(entry.fee_burned_atoms) > 0n ? (
-                <span>{formatAtoms(entry.fee_burned_atoms)} burned</span>
+                <span>{mask(formatAtoms(entry.fee_burned_atoms))} burned</span>
               ) : (
                 <span>{entry.kind === "mined" ? "Block reward" : "No fee"}</span>
               )}

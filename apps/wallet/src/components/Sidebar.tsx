@@ -3,13 +3,14 @@ import {
   ArrowDownToLine,
   ArrowUpFromLine,
   Blocks,
+  BookUser,
   LayoutDashboard,
   Pickaxe,
   Settings,
 } from "lucide-react";
 import mark from "../assets/common-foundry-mark.png";
 
-export type ViewName = "overview" | "transactions" | "mining" | "network";
+export type ViewName = "overview" | "transactions" | "contacts" | "mining" | "network" | "settings";
 
 interface SidebarProps {
   active: ViewName;
@@ -25,6 +26,7 @@ const NAV_ITEMS = [
   { id: "send" as const, label: "Send", icon: ArrowUpFromLine },
   { id: "receive" as const, label: "Receive", icon: ArrowDownToLine },
   { id: "transactions" as const, label: "Transactions", icon: Activity },
+  { id: "contacts" as const, label: "Address book", icon: BookUser },
   { id: "mining" as const, label: "Mining", icon: Pickaxe },
   { id: "network" as const, label: "Network", icon: Blocks },
 ];
@@ -71,7 +73,12 @@ export function Sidebar({
         })}
       </nav>
 
-      <button className="sidebar-settings" type="button" onClick={() => onNavigate("network")}>
+      <button
+        className={`sidebar-settings${active === "settings" ? " is-active" : ""}`}
+        type="button"
+        aria-current={active === "settings" ? "page" : undefined}
+        onClick={() => onNavigate("settings")}
+      >
         <Settings aria-hidden="true" size={17} />
         Settings
       </button>

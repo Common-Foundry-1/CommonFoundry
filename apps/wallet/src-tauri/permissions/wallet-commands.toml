@@ -1,6 +1,6 @@
 [[permission]]
 identifier = "wallet-commands"
-description = "Allows the main wallet window to use the bounded embedded node, solo-mining, local wallet-custody and update operations, and to open its transactions on the block explorer."
+description = "Allows the main wallet window to use the bounded embedded node, solo-mining, local wallet-custody and update operations, to open its transactions on the block explorer, to show system notifications, and to save and open its address book file."
 commands.allow = [
   "get_node_status",
   "get_peer_settings",
@@ -25,6 +25,9 @@ commands.allow = [
   "migrate_wallet_encryption",
   "restore_wallet",
   "resync_chain",
+  "show_wallet_notification",
+  "export_wallet_extras",
+  "import_wallet_extras",
   "get_update_status",
   "set_update_automatic",
   "check_for_updates",

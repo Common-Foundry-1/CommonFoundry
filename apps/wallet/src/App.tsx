@@ -1,6 +1,8 @@
-import { RefreshCw, Settings2, ShieldCheck, X } from "lucide-react";
+import { Eye, EyeOff, RefreshCw, Settings2, ShieldCheck, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import { showSystemNotification } from "./api/desktopClient";
 import { getWalletCustodyStatus, usesEmbeddedNode } from "./api/nodeClient";
+import { AddressBookView } from "./components/AddressBookView";
 import { ConsolidationDialog } from "./components/ConsolidationDialog";
 import { MobileNav } from "./components/MobileNav";
 import { MiningView } from "./components/MiningView";
@@ -10,26 +12,53 @@ import { PrelaunchWallet } from "./components/PrelaunchWallet";
 import { ReceiveDialog } from "./components/ReceiveDialog";
 import { ResyncDialog } from "./components/ResyncDialog";
 import { SendDialog } from "./components/SendDialog";
+import { SettingsView } from "./components/SettingsView";
 import { Sidebar, type ViewName } from "./components/Sidebar";
 import { StartupScreen } from "./components/StartupScreen";
+import { TransactionDetailsDialog } from "./components/TransactionDetailsDialog";
 import { TransactionsView } from "./components/TransactionsView";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { WalletSecurityDialog } from "./components/WalletSecurityDialog";
 import { WorkCheckNotice } from "./components/WorkCheckNotice";
 import { useWalletData } from "./hooks/useWalletData";
 import { useAutoConsolidation } from "./hooks/useAutoConsolidation";
-import type { WalletCustodyStatus } from "./types";
+import { useAutoLock } from "./hooks/useAutoLock";
+import { UiSettingsProvider, useUiSettings } from "./hooks/useUiSettings";
+import { WalletExtrasProvider, useWalletExtras } from "./hooks/useWalletExtras";
+import { useWalletNotifications, type WalletNotice } from "./hooks/useWalletNotifications";
+import type { WalletCustodyStatus, WalletHistoryEntry, WalletSnapshot } from "./types";
 
 const TITLES: Record<ViewName, { eyebrow: string; title: string }> = {
   overview: { eyebrow: "Common Foundry Wallet", title: "Overview" },
   transactions: { eyebrow: "Wallet ledger", title: "Transactions" },
+  contacts: { eyebrow: "Saved addresses", title: "Address book" },
   mining: { eyebrow: "ForgeMatrix mining engine", title: "Mining" },
   network: { eyebrow: "Network operations", title: "Network" },
+  settings: { eyebrow: "Wallet preferences", title: "Settings" },
 };
 
 export function App() {
+  return (
+    <UiSettingsProvider>
+      <WalletShell />
+    </UiSettingsProvider>
+  );
+}
+
+/** Announces wallet history changes; lives inside the address book so it can name payees. */
+function WalletNotifier({ wallet, onNotice }: { wallet: WalletSnapshot | null; onNotice: (notice: WalletNotice) => void }) {
+  const { settings } = useUiSettings();
+  const extras = useWalletExtras();
+  useWalletNotifications(wallet, settings, extras.contactFor, onNotice);
+  return null;
+}
+
+function WalletShell() {
   const [view, setView] = useState<ViewName>("overview");
+  const { settings, update: updateSettings } = useUiSettings();
   const [sendOpen, setSendOpen] = useState(false);
+  const [sendRecipient, setSendRecipient] = useState<string | null>(null);
+  const [selectedTx, setSelectedTx] = useState<WalletHistoryEntry | null>(null);
   const [receiveOpen, setReceiveOpen] = useState(false);
   const [consolidateOpen, setConsolidateOpen] = useState(false);
   const [securityOpen, setSecurityOpen] = useState(false);
@@ -49,8 +78,14 @@ export function App() {
     ? { eyebrow: `${networkShortName} operations`, title: "Network" }
     : TITLES[view];
 
-  const openSend = useCallback(() => setSendOpen(true), []);
+  const openSend = useCallback(() => { setSendRecipient(null); setSendOpen(true); }, []);
+  const sendTo = useCallback((address: string) => { setSendRecipient(address); setSendOpen(true); }, []);
   const closeSend = useCallback(() => setSendOpen(false), []);
+  const closeDetails = useCallback(() => setSelectedTx(null), []);
+  // The open details follow the wallet's newest view of that transaction.
+  const shownTx = selectedTx
+    ? data.wallet?.history.find((entry) => entry.txid === selectedTx.txid && entry.kind === selectedTx.kind) ?? selectedTx
+    : null;
   const openReceive = useCallback(() => setReceiveOpen(true), []);
   const closeReceive = useCallback(() => setReceiveOpen(false), []);
   const openConsolidation = useCallback(() => setConsolidateOpen(true), []);
@@ -60,6 +95,18 @@ export function App() {
     setNotice(message);
     window.setTimeout(() => setNotice((current) => (current === message ? null : current)), 4_500);
   }, []);
+
+  // In the background the system shows wallet news; in front, the wallet does.
+  const deliverWalletNotice = useCallback((walletNotice: WalletNotice) => {
+    const inline = `${walletNotice.title}. ${walletNotice.body}`;
+    if (document.hasFocus() || !usesEmbeddedNode) {
+      showNotice(inline);
+      return;
+    }
+    void showSystemNotification(walletNotice.title, walletNotice.body).then((shown) => {
+      if (!shown) showNotice(inline);
+    });
+  }, [showNotice]);
 
   const refreshCustody = useCallback(async () => {
     if (!usesEmbeddedNode) return;
@@ -75,6 +122,17 @@ export function App() {
   useEffect(() => {
     if (!data.starting) void refreshCustody();
   }, [data.starting, refreshCustody]);
+
+  useAutoLock(usesEmbeddedNode ? settings.autoLockMinutes : 0, custody, (next) => {
+    setCustody(next);
+    setCustodyError(null);
+    setSelectedTx(null);
+    setSendOpen(false);
+    // The launch screen of a locked mainnet wallet shows this too.
+    const message = `Wallet locked after ${settings.autoLockMinutes} minutes without use.`;
+    setResyncNotice(message);
+    showNotice(message);
+  });
 
   // A newer version failed after it opened the wallet data: the update
   // banner asks Retry or Run anyway, and unlocking waits for that choice.
@@ -120,6 +178,7 @@ export function App() {
   }
 
   return (
+    <WalletExtrasProvider networkId={data.status?.network_id ?? null} destination={data.wallet?.destination ?? null}>
     <div className="app-shell">
       <Sidebar
         active={view}
@@ -137,6 +196,16 @@ export function App() {
             <h1>{heading.title}</h1>
           </div>
           <div className="topbar-actions">
+            <button
+              className={`icon-button topbar-settings${settings.hideBalances ? " is-pressed" : ""}`}
+              type="button"
+              onClick={() => updateSettings({ hideBalances: !settings.hideBalances })}
+              aria-pressed={settings.hideBalances}
+              aria-label={settings.hideBalances ? "Show balances" : "Hide balances"}
+              title={settings.hideBalances ? "Show balances" : "Hide balances"}
+            >
+              {settings.hideBalances ? <EyeOff aria-hidden="true" size={18} /> : <Eye aria-hidden="true" size={18} />}
+            </button>
             <div className={`connection-pill${data.error ? " is-offline" : ""}`}>
               <span />
               {data.error ? "Node offline" : `${networkShortName} Connected`}
@@ -209,6 +278,7 @@ export function App() {
               onViewTransactions={() => setView("transactions")}
               onViewNetwork={() => setView("network")}
               onRefresh={() => void data.refresh()}
+              onSelectTransaction={setSelectedTx}
             />
           ) : null}
           {view === "transactions" ? (
@@ -217,7 +287,14 @@ export function App() {
               mempool={data.mempool}
               onConsolidate={openConsolidation}
               autoConsolidation={autoConsolidation}
+              onSelectTransaction={setSelectedTx}
             />
+          ) : null}
+          {view === "contacts" ? (
+            <AddressBookView wallet={data.wallet} onSend={sendTo} />
+          ) : null}
+          {view === "settings" ? (
+            <SettingsView custody={custody} onViewNetwork={() => setView("network")} />
           ) : null}
           {view === "mining" ? (
             <MiningView wallet={data.wallet} nodeStatus={data.status} />
@@ -260,8 +337,10 @@ export function App() {
         onClose={closeSend}
         onCompleted={showNotice}
         onRefresh={data.refresh}
+        initialRecipient={sendRecipient}
       />
       <ReceiveDialog open={receiveOpen} wallet={data.wallet} onClose={closeReceive} />
+      <TransactionDetailsDialog entry={shownTx} network={data.wallet?.network} onClose={closeDetails} />
       <ConsolidationDialog
         open={consolidateOpen}
         wallet={data.wallet}
@@ -306,6 +385,8 @@ export function App() {
           <button type="button" onClick={() => setNotice(null)} aria-label="Dismiss notification"><X aria-hidden="true" size={16} /></button>
         </div>
       ) : null}
+      <WalletNotifier wallet={data.wallet} onNotice={deliverWalletNotice} />
     </div>
+    </WalletExtrasProvider>
   );
 }

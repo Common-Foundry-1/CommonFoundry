@@ -1,11 +1,16 @@
+import { BookUser } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import { sendWalletTransaction } from "../api/nodeClient";
+import { CONTACT_NAME_MAX, NOTE_MAX, useWalletExtras } from "../hooks/useWalletExtras";
 import { addressErrorSentence, decode, type DecodedAddress } from "../lib/addressCodec";
 import { formatAtoms, parseCmfd, shortenHash } from "../lib/amount";
 import { DEFAULT_TRANSACTION_FEE, MIN_TRANSACTION_FEE_ATOMS, MINIMUM_FEE_MESSAGE } from "../lib/fees";
+import { parsePaymentLink } from "../lib/paymentRequest";
 import { walletAddressHrp } from "../lib/walletAddress";
 import type { WalletSendResult, WalletSnapshot } from "../types";
+import { recentRecipients } from "./AddressBookView";
+import { displayAddress } from "./TransactionDetailsDialog";
 
 interface SendDialogProps {
   open: boolean;
@@ -13,6 +18,8 @@ interface SendDialogProps {
   onClose: () => void;
   onCompleted: (message: string) => void;
   onRefresh: () => Promise<void> | void;
+  /** Fills the recipient when the dialog opens (an address book entry). */
+  initialRecipient?: string | null;
 }
 
 interface SendErrors {
@@ -64,12 +71,20 @@ export function SendDialog({
   onClose,
   onCompleted,
   onRefresh,
+  initialRecipient = null,
 }: SendDialogProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
+  const extras = useWalletExtras();
   const [phase, setPhase] = useState<SendPhase>("edit");
   const [recipient, setRecipient] = useState("");
   const [amount, setAmount] = useState("");
   const [fee, setFee] = useState(DEFAULT_FEE);
+  const [note, setNote] = useState("");
+  const [fromLink, setFromLink] = useState<string | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerQuery, setPickerQuery] = useState("");
+  const [contactName, setContactName] = useState("");
+  const [contactState, setContactState] = useState<{ saved?: string; error?: string }>({});
   const [errors, setErrors] = useState<SendErrors>({});
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<WalletSendResult | null>(null);
@@ -78,13 +93,20 @@ export function SendDialog({
   useEffect(() => {
     if (!open || submittingRef.current) return;
     setPhase("edit");
-    setRecipient("");
+    setRecipient(initialRecipient ? displayAddress(wallet?.network, initialRecipient) : "");
     setAmount("");
     setFee(DEFAULT_FEE);
+    setNote("");
+    setFromLink(null);
+    setPickerOpen(false);
+    setPickerQuery("");
+    setContactName("");
+    setContactState({});
     setErrors({});
     setBusy(false);
     setResult(null);
-  }, [open]);
+    // The wallet's network is read once, when the dialog opens.
+  }, [open, initialRecipient]);
 
   useEffect(() => {
     if (!open) return;
@@ -135,6 +157,43 @@ export function SendDialog({
   const addressHrp = walletAddressHrp(wallet?.network);
   const recipientText = recipient.trim();
   const recipientAddress = readRecipient(addressHrp, recipientText);
+  const recipientContact = typeof recipientAddress === "string" ? undefined : extras.contactFor(recipientAddress.hex);
+  const pickerNeedle = pickerQuery.trim().toLowerCase();
+  const pickerContacts = extras.contacts.filter((contact) => !pickerNeedle
+    || contact.name.toLowerCase().includes(pickerNeedle)
+    || displayAddress(wallet?.network, contact.address).includes(pickerNeedle));
+  const pickerRecent = pickerNeedle ? [] : recentRecipients(wallet, (key) => extras.contactFor(key) !== undefined, 5);
+
+  /** Takes a pasted payment link apart; a plain address stays as typed. */
+  const changeRecipient = (text: string) => {
+    const link = parsePaymentLink(text);
+    if (link === null) {
+      setRecipient(text);
+      setFromLink(null);
+      setErrors((current) => ({ ...current, recipient: undefined, form: undefined }));
+      return;
+    }
+    if ("error" in link) {
+      setRecipient(text);
+      setFromLink(null);
+      setErrors((current) => ({ ...current, recipient: link.error, form: undefined }));
+      return;
+    }
+    setRecipient(link.address);
+    if (link.amount) setAmount(link.amount);
+    const payerText = [link.label, link.message].filter(Boolean).join(" · ");
+    if (payerText) setNote(payerText.slice(0, NOTE_MAX));
+    setFromLink(link.label ? `Filled in from a payment link from ${link.label}.` : "Filled in from a payment link.");
+    setErrors({});
+  };
+
+  const pickRecipient = (hex: string) => {
+    setRecipient(displayAddress(wallet?.network, hex));
+    setFromLink(null);
+    setPickerOpen(false);
+    setPickerQuery("");
+    setErrors((current) => ({ ...current, recipient: undefined, form: undefined }));
+  };
   const closeIfIdle = () => {
     if (!submittingRef.current) onClose();
   };
@@ -202,6 +261,7 @@ export function SendDialog({
       });
       setResult(submitted);
       setPhase("complete");
+      if (note.trim()) extras.setNote(submitted.txid, note);
       onCompleted(
         `Sent ${formatAtoms(submitted.amount_atoms)} CMFD; ${formatAtoms(submitted.fee_burned_atoms)} CMFD burned.`,
       );
@@ -249,24 +309,81 @@ export function SendDialog({
             </p>
 
             <div className="form-field">
-              <label className="form-label" htmlFor="send-recipient">Recipient</label>
+              <div className="form-label-row">
+                <label className="form-label" htmlFor="send-recipient">Recipient</label>
+                <button
+                  className="text-button"
+                  type="button"
+                  onClick={() => setPickerOpen((current) => !current)}
+                  aria-expanded={pickerOpen}
+                  aria-controls="send-address-picker"
+                >
+                  <BookUser aria-hidden="true" size={14} /> Address book
+                </button>
+              </div>
               <input
                 className="form-input form-input-mono"
                 id="send-recipient"
                 value={recipient}
-                onChange={(event) => {
-                  setRecipient(event.target.value);
-                  setErrors((current) => ({ ...current, recipient: undefined, form: undefined }));
-                }}
+                onChange={(event) => changeRecipient(event.target.value)}
                 aria-invalid={Boolean(errors.recipient)}
-                aria-describedby={errors.recipient ? "send-recipient-error" : undefined}
-                placeholder={`${addressHrp}1… address or 64-character hex key`}
+                aria-describedby={errors.recipient ? "send-recipient-error" : "send-recipient-help"}
+                placeholder={`${addressHrp}1… address, hex key or cmfd: payment link`}
                 autoComplete="off"
                 spellCheck={false}
               />
-              {errors.recipient && (
+              {pickerOpen ? (
+                <div className="address-picker" id="send-address-picker">
+                  {extras.contacts.length > 5 ? (
+                    <input
+                      className="form-input compact"
+                      type="search"
+                      value={pickerQuery}
+                      onChange={(event) => setPickerQuery(event.target.value)}
+                      placeholder="Search saved addresses"
+                      aria-label="Search saved addresses"
+                    />
+                  ) : null}
+                  {pickerContacts.length === 0 && pickerRecent.length === 0 ? (
+                    <p className="form-help">
+                      {extras.contacts.length === 0 ? "No saved addresses yet. Save them from the Address book page or after a payment." : "No saved address matches."}
+                    </p>
+                  ) : null}
+                  {pickerContacts.length > 0 ? (
+                    <ul aria-label="Saved addresses">
+                      {pickerContacts.map((contact) => (
+                        <li key={contact.address}>
+                          <button type="button" onClick={() => pickRecipient(contact.address)}>
+                            <strong>{contact.name}</strong>
+                            <code>{shortenHash(displayAddress(wallet?.network, contact.address), 12, 8)}</code>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                  {pickerRecent.length > 0 ? (
+                    <>
+                      <p className="address-picker-heading">Recently paid</p>
+                      <ul aria-label="Recently paid addresses">
+                        {pickerRecent.map((key) => (
+                          <li key={key}>
+                            <button type="button" onClick={() => pickRecipient(key)}>
+                              <code>{shortenHash(displayAddress(wallet?.network, key), 14, 10)}</code>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    </>
+                  ) : null}
+                </div>
+              ) : null}
+              {errors.recipient ? (
                 <p className="form-error" id="send-recipient-error">{errors.recipient}</p>
-              )}
+              ) : recipientContact || fromLink ? (
+                <p className="form-help recipient-match" id="send-recipient-help">
+                  {[recipientContact ? `Saved as ${recipientContact.name}.` : null, fromLink].filter(Boolean).join(" ")}
+                </p>
+              ) : null}
             </div>
 
             <div className="form-field">
@@ -322,6 +439,20 @@ export function SendDialog({
               )}
             </div>
 
+            <div className="form-field">
+              <label className="form-label" htmlFor="send-note">Private note <span className="form-label-optional">optional</span></label>
+              <input
+                className="form-input"
+                id="send-note"
+                value={note}
+                maxLength={NOTE_MAX}
+                onChange={(event) => setNote(event.target.value)}
+                aria-describedby="send-note-help"
+                autoComplete="off"
+              />
+              <p className="form-help" id="send-note-help">Only kept on this computer, next to the transaction. It is not sent.</p>
+            </div>
+
             <div className="review-summary" aria-label="Transaction preview">
               <div className="review-row">
                 <span className="review-label">Recipient receives</span>
@@ -363,6 +494,12 @@ export function SendDialog({
               Verify every detail. The fee is destroyed when the transaction is mined.
             </p>
             <div className="review-summary">
+              {recipientContact ? (
+                <div className="review-row">
+                  <span className="review-label">Saved as</span>
+                  <strong className="review-value">{recipientContact.name}</strong>
+                </div>
+              ) : null}
               <div className="review-row review-row-block">
                 <span className="review-label">Recipient</span>
                 <output className="review-value review-value-address" aria-label="Full recipient public key">
@@ -389,6 +526,12 @@ export function SendDialog({
                 <span className="review-label">Total</span>
                 <strong className="review-value">{formatAtoms(totalAtoms ?? 0n)} CMFD</strong>
               </div>
+              {note.trim() ? (
+                <div className="review-row review-row-block">
+                  <span className="review-label">Private note</span>
+                  <span className="review-value">{note.trim()}</span>
+                </div>
+              ) : null}
             </div>
             {errors.form && <p className="form-error form-error-summary" role="alert">{errors.form}</p>}
             {wallet?.insecure_demo_wallet ? (
@@ -444,6 +587,34 @@ export function SendDialog({
               </div>
             </div>
             <p className="form-help" role="note">Pending confirmation: this transaction is not final until mined.</p>
+            {typeof recipientAddress !== "string" && !recipientContact && recipientAddress.hex !== wallet?.destination ? (
+              <form
+                className="details-inline-form"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const failed = extras.saveContact(contactName, recipientAddress.hex);
+                  setContactState(failed ? { error: failed } : { saved: contactName.trim() });
+                }}
+                noValidate
+              >
+                <label className="form-label" htmlFor="send-save-contact">Save this address as</label>
+                <div className="inline-form-row">
+                  <input
+                    className="form-input"
+                    id="send-save-contact"
+                    value={contactName}
+                    maxLength={CONTACT_NAME_MAX}
+                    onChange={(event) => { setContactName(event.target.value); setContactState({}); }}
+                    placeholder="Name"
+                    autoComplete="off"
+                  />
+                  <button className="button-secondary compact" type="submit">Save</button>
+                </div>
+                {contactState.error ? <p className="form-error" role="alert">{contactState.error}</p> : null}
+              </form>
+            ) : recipientContact ? (
+              <p className="form-help" role="status">{contactState.saved ? `Saved to the address book as ${recipientContact.name}.` : `Paid ${recipientContact.name}.`}</p>
+            ) : null}
             <div className="dialog-actions dialog-actions-single">
               <button className="button-primary" type="button" onClick={onClose}>Done</button>
             </div>

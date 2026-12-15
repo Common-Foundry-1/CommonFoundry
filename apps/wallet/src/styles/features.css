@@ -1,0 +1,590 @@
+/* Address book, transaction details, payment requests and settings. */
+
+.form-label {
+  color: var(--ink-700);
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: 0.025em;
+}
+
+.inline-form-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.inline-form-row > input,
+.search-field input,
+.address-picker input,
+.settings-select select {
+  min-width: 0;
+  height: 34px;
+  flex: 1 1 160px;
+  padding: 0 10px;
+  color: var(--ink-900);
+  background: var(--field-bg, #fff);
+  border: 1px solid var(--field-border, #cbc2b8);
+  border-radius: 5px;
+  font-size: 12px;
+}
+
+.inline-form-row > input:focus,
+.search-field input:focus,
+.address-picker input:focus,
+.settings-select select:focus {
+  border-color: var(--copper-500);
+  outline: 3px solid rgba(221, 92, 28, 0.11);
+}
+
+.inline-form-row > .form-error {
+  flex-basis: 100%;
+}
+
+.button-primary.compact,
+.button-danger.compact {
+  min-height: 32px;
+  padding: 0 12px;
+}
+
+.button-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  color: #fff;
+  background: var(--red-600);
+  border: 1px solid var(--red-600);
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 750;
+}
+
+.button-danger:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.form-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.form-label-optional {
+  margin-left: 4px;
+  color: var(--ink-500);
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+.recipient-match {
+  color: var(--green-600);
+}
+
+/* Transaction rows */
+.transaction-note {
+  display: block;
+  margin-top: 4px;
+  overflow: hidden;
+  color: var(--ink-700);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.transaction-contact {
+  font-weight: 700;
+}
+
+/* Transaction details */
+.dialog-panel-details {
+  width: min(560px, 100%);
+}
+
+.details-amount {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 20px 23px 6px;
+}
+
+.details-amount > div {
+  display: grid;
+  gap: 6px;
+}
+
+.details-amount strong {
+  font-size: 22px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+
+.details-list {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px 16px;
+  margin: 14px 23px 4px;
+  padding: 14px 0;
+  border-top: 1px solid var(--mineral-200);
+  border-bottom: 1px solid var(--mineral-200);
+}
+
+.details-list > div {
+  min-width: 0;
+}
+
+.details-list .details-block {
+  grid-column: 1 / -1;
+}
+
+.details-list dt {
+  margin-bottom: 4px;
+  color: var(--ink-500);
+  font-size: 9px;
+  font-weight: 750;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.details-list dd {
+  margin: 0;
+  color: var(--ink-900);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.details-copy-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.details-copy-line code {
+  min-width: 0;
+  flex: 1;
+  padding: 8px 9px;
+  overflow-wrap: anywhere;
+  color: var(--ink-700);
+  background: var(--mineral-100);
+  border: 1px solid var(--mineral-200);
+  border-radius: 5px;
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.copy-button {
+  flex: none;
+  font-size: 15px;
+}
+
+.details-inline-form {
+  display: grid;
+  gap: 6px;
+  margin: 14px 23px 0;
+}
+
+.details-add-contact {
+  margin: 12px 23px 0;
+}
+
+.dialog-panel-details > .dialog-actions,
+.dialog-panel-details > .form-error {
+  margin-left: 23px;
+  margin-right: 23px;
+}
+
+.dialog-panel-details > .dialog-actions {
+  margin: 16px 0 0;
+}
+
+/* Address picker in Send */
+.address-picker {
+  display: grid;
+  gap: 6px;
+  max-height: 230px;
+  padding: 8px;
+  overflow-y: auto;
+  background: var(--mineral-100);
+  border: 1px solid var(--mineral-200);
+  border-radius: 6px;
+}
+
+.address-picker ul {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.address-picker li button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 9px;
+  color: var(--ink-900);
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  text-align: left;
+}
+
+.address-picker li button:hover,
+.address-picker li button:focus-visible {
+  background: var(--mineral-50);
+}
+
+.address-picker strong {
+  font-size: 11px;
+}
+
+.address-picker code {
+  color: var(--ink-500);
+  font-size: 9px;
+}
+
+.address-picker-heading {
+  margin: 4px 0 0;
+  color: var(--ink-500);
+  font-size: 9px;
+  font-weight: 750;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* Payment request in Receive */
+.request-toggle {
+  margin: 0 auto 14px;
+}
+
+.payment-request {
+  display: grid;
+  gap: 10px;
+  margin: 0 0 14px;
+  text-align: left;
+}
+
+.payment-request-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr);
+  gap: 10px;
+  margin: 0 23px;
+}
+
+.payment-request > .text-button,
+.payment-request > .button-copy {
+  justify-self: center;
+}
+
+.payment-link {
+  color: var(--ink-900);
+}
+
+/* Address book */
+.address-book-layout,
+.settings-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  align-items: start;
+  gap: 20px;
+}
+
+.address-book-card {
+  min-height: 400px;
+}
+
+.search-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 21px 10px;
+  color: var(--ink-500);
+}
+
+.contact-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.contact-row {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 21px;
+  border-bottom: 1px solid var(--mineral-200);
+}
+
+.contact-row:last-child {
+  border-bottom: 0;
+}
+
+.contact-avatar {
+  width: 34px;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--copper-600);
+  background: var(--copper-100);
+  border-radius: 50%;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.contact-main {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.contact-main strong {
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.contact-main code {
+  color: var(--ink-500);
+  font-size: 9px;
+}
+
+.contact-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.contact-confirm span {
+  margin-right: 4px;
+  color: var(--red-600);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.empty-state-icon {
+  margin-bottom: 12px;
+  color: var(--ink-500);
+}
+
+.address-book-side h2 {
+  margin: 0;
+}
+
+.recent-recipients {
+  display: grid;
+  gap: 8px;
+  margin-top: 22px;
+  padding-top: 18px;
+  border-top: 1px solid var(--mineral-200);
+}
+
+.recent-recipients ul {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.recent-recipients li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.recent-recipients code {
+  color: var(--ink-700);
+  font-size: 9px;
+}
+
+.address-book-note,
+.settings-note {
+  display: block;
+  margin-top: 16px;
+  color: var(--ink-500);
+  font-size: 9px;
+  line-height: 1.5;
+}
+
+/* Settings */
+.settings-card {
+  min-height: 0;
+  padding-bottom: 8px;
+}
+
+.settings-group {
+  display: grid;
+  gap: 9px;
+  margin: 0;
+  padding: 16px 21px 18px;
+  border: 0;
+  border-top: 1px solid var(--mineral-200);
+}
+
+.settings-group legend {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  float: left;
+  width: 100%;
+  margin-bottom: 4px;
+  color: var(--ink-900);
+  font-size: 12px;
+  font-weight: 750;
+}
+
+.settings-group legend svg {
+  color: var(--copper-600);
+}
+
+.settings-group .settings-note {
+  margin-top: 0;
+}
+
+.segmented-control {
+  display: inline-flex;
+  width: max-content;
+  padding: 3px;
+  background: var(--mineral-150);
+  border: 1px solid var(--mineral-200);
+  border-radius: 7px;
+}
+
+.segmented-control label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  color: var(--ink-700);
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.segmented-control label.is-active {
+  color: var(--ink-900);
+  background: var(--mineral-50);
+  box-shadow: 0 1px 3px rgba(23, 20, 17, 0.12);
+}
+
+.segmented-control label:focus-within {
+  outline: 3px solid rgba(221, 92, 28, 0.28);
+}
+
+.segmented-control input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.settings-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.settings-toggle input {
+  width: 16px;
+  height: 16px;
+  margin: 1px 0 0;
+  accent-color: var(--copper-500);
+}
+
+.settings-toggle span {
+  display: grid;
+  gap: 3px;
+}
+
+.settings-toggle strong {
+  color: var(--ink-900);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.settings-toggle small {
+  color: var(--ink-500);
+  font-size: 9px;
+  line-height: 1.5;
+}
+
+.settings-select {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  color: var(--ink-700);
+  font-size: 11px;
+}
+
+.settings-select select {
+  flex: 0 1 230px;
+}
+
+.settings-select select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.settings-side > p {
+  margin: 0 0 14px;
+}
+
+.settings-file-actions {
+  display: grid;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.settings-side .form-help,
+.settings-side .form-error {
+  margin-top: 10px;
+}
+
+.settings-network-link {
+  margin-top: 20px;
+  text-align: left;
+}
+
+.sidebar-settings.is-active {
+  color: #fff7f1;
+  background: #2d2927;
+}
+
+.topbar-settings.is-pressed {
+  color: var(--copper-600);
+  border-color: var(--copper-500);
+}
+
+@media (max-width: 1020px) {
+  .address-book-layout,
+  .settings-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 560px) {
+  .details-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .payment-request-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .contact-row {
+    grid-template-columns: 34px minmax(0, 1fr);
+  }
+
+  .contact-actions {
+    grid-column: 1 / -1;
+  }
+}

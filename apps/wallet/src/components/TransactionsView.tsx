@@ -1,7 +1,7 @@
 import { ArrowRightLeft, ExternalLink, Layers3 } from "lucide-react";
 import { useExplorerLink } from "../hooks/useExplorerLink";
 import { formatAtoms, formatBytes, shortenHash } from "../lib/amount";
-import type { MempoolSnapshot, WalletSnapshot } from "../types";
+import type { MempoolSnapshot, WalletHistoryEntry, WalletSnapshot } from "../types";
 import type { useAutoConsolidation } from "../hooks/useAutoConsolidation";
 import { TransactionList } from "./TransactionList";
 
@@ -10,9 +10,10 @@ interface TransactionsViewProps {
   mempool: MempoolSnapshot | null;
   onConsolidate: () => void;
   autoConsolidation: ReturnType<typeof useAutoConsolidation>;
+  onSelectTransaction?: (entry: WalletHistoryEntry) => void;
 }
 
-export function TransactionsView({ wallet, mempool, onConsolidate, autoConsolidation }: TransactionsViewProps) {
+export function TransactionsView({ wallet, mempool, onConsolidate, autoConsolidation, onSelectTransaction }: TransactionsViewProps) {
   const canConsolidate = (wallet?.spendable_utxo_count ?? 0) >= 2;
   const explorer = useExplorerLink();
 
@@ -26,7 +27,7 @@ export function TransactionsView({ wallet, mempool, onConsolidate, autoConsolida
           </div>
           <span className="record-count">{wallet?.history.length ?? 0} records</span>
         </div>
-        <TransactionList entries={wallet?.history ?? []} />
+        <TransactionList entries={wallet?.history ?? []} onSelect={onSelectTransaction} />
       </section>
 
       <aside className="hygiene-card">

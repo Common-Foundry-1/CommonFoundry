@@ -1,6 +1,7 @@
 mod address;
 mod commands;
 mod cuda;
+mod desktop;
 mod explorer;
 mod mining;
 mod runtime;
@@ -142,6 +143,7 @@ pub fn run() -> i32 {
     let webview_data_directory = node_config.webview_data_directory();
     let app = match tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
@@ -221,6 +223,9 @@ pub fn run() -> i32 {
             commands::migrate_wallet_encryption,
             commands::restore_wallet,
             commands::resync_chain,
+            desktop::show_wallet_notification,
+            desktop::export_wallet_extras,
+            desktop::import_wallet_extras,
             updater::commands::get_update_status,
             updater::commands::set_update_automatic,
             updater::commands::check_for_updates,

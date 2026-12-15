@@ -7,8 +7,9 @@ import {
   RefreshCw,
   WalletCards,
 } from "lucide-react";
-import { formatBalanceAtoms, formatBytes, shortenHash, sumAtoms } from "../lib/amount";
-import type { NodeStatus, WalletSnapshot } from "../types";
+import { useAmountMask } from "../hooks/useUiSettings";
+import { formatBalanceAtoms as formatBalance, formatBytes, shortenHash, sumAtoms } from "../lib/amount";
+import type { NodeStatus, WalletHistoryEntry, WalletSnapshot } from "../types";
 import { TransactionList } from "./TransactionList";
 
 interface OverviewProps {
@@ -20,6 +21,7 @@ interface OverviewProps {
   onViewTransactions: () => void;
   onViewNetwork: () => void;
   onRefresh: () => void;
+  onSelectTransaction?: (entry: WalletHistoryEntry) => void;
 }
 
 export function Overview({
@@ -31,7 +33,10 @@ export function Overview({
   onViewTransactions,
   onViewNetwork,
   onRefresh,
+  onSelectTransaction,
 }: OverviewProps) {
+  const mask = useAmountMask();
+  const formatBalanceAtoms = (value: string | bigint) => mask(formatBalance(value));
   const balances = wallet?.balances;
   const verifying = BigInt(balances?.verifying_atoms ?? "0");
   // A catching-up wallet reports its available height; its Verifying coins wait for the newest blocks.
@@ -136,7 +141,7 @@ export function Overview({
             View all <ArrowRight aria-hidden="true" size={15} />
           </button>
         </div>
-        <TransactionList entries={wallet?.history ?? []} compact />
+        <TransactionList entries={wallet?.history ?? []} compact onSelect={onSelectTransaction} />
       </section>
 
       <section className="wallet-health-card">

@@ -1,0 +1,170 @@
+/*
+ * Dark palette. The light palette is the default in tokens.css and app.css;
+ * this file swaps the shared colors and the few fixed light ones. QR codes
+ * keep their white background so phones can scan them.
+ */
+
+:root[data-theme="dark"] {
+  color: #ecebe7;
+  background: #141616;
+  --mineral-50: #1d2020;
+  --mineral-100: #161818;
+  --mineral-150: #252828;
+  --mineral-200: #2d3131;
+  --mineral-300: #3a3e3e;
+  --ink-900: #ecebe7;
+  --ink-700: #c4c3be;
+  --ink-600: #b0afaa;
+  --ink-500: #97968f;
+  --copper-600: #f08550;
+  --copper-100: #3a261b;
+  --green-600: #6cc489;
+  --green-100: #1b3123;
+  --red-600: #ec857c;
+  --red-100: #3a2220;
+  --amber-100: #36291b;
+  --field-bg: #121414;
+  --field-border: #3d4242;
+  --shadow-soft: 0 12px 32px rgba(0, 0, 0, 0.32);
+  --shadow-dialog: 0 26px 80px rgba(0, 0, 0, 0.6);
+}
+
+:root[data-theme="dark"] .topbar {
+  background: rgba(22, 24, 24, 0.9);
+}
+
+:root[data-theme="dark"] .connection-pill {
+  color: #93d4a8;
+  background: #1b3123;
+  border-color: #2e4f39;
+}
+
+:root[data-theme="dark"] .connection-pill.is-offline,
+:root[data-theme="dark"] .offline-banner,
+:root[data-theme="dark"] .form-error,
+:root[data-theme="dark"] .mining-state.is-error {
+  border-color: #5c302c;
+}
+
+:root[data-theme="dark"] .topbar-settings.needs-attention {
+  border-color: #8a5a35;
+}
+
+:root[data-theme="dark"] .custody-banner {
+  color: #f1b68e;
+  background: #2b2118;
+  border-bottom-color: #4a3626;
+}
+
+:root[data-theme="dark"] .custody-banner:hover {
+  background: #352819;
+}
+
+:root[data-theme="dark"] .button-secondary:hover:not(:disabled),
+:root[data-theme="dark"] .button-quiet:hover:not(:disabled) {
+  background: #2a2e2e;
+  border-color: #4c5151;
+}
+
+:root[data-theme="dark"] .button-primary:disabled {
+  color: #c9a28f;
+  background: #643a26;
+  border-color: #74442d;
+}
+
+:root[data-theme="dark"] .transaction-icon.kind-consolidated {
+  color: #b9a8e3;
+  background: #2b2640;
+}
+
+:root[data-theme="dark"] .transaction-status,
+:root[data-theme="dark"] .service-state {
+  color: #9fd0ab;
+  background: #1d3125;
+}
+
+:root[data-theme="dark"] .transaction-status.status-pending,
+:root[data-theme="dark"] .transaction-status.status-immature,
+:root[data-theme="dark"] .transaction-status.status-verifying,
+:root[data-theme="dark"] .status-pill {
+  color: #f1b48a;
+  background: #3a2a1e;
+}
+
+:root[data-theme="dark"] .record-count {
+  color: var(--ink-500);
+  background: var(--mineral-150);
+}
+
+:root[data-theme="dark"] .empty-state-mark {
+  stroke: #5f5a55;
+}
+
+:root[data-theme="dark"] .statusbar {
+  color: #8c8b86;
+  background: #121414;
+}
+
+:root[data-theme="dark"] .full-history-card .transaction-list {
+  scrollbar-color: #4a4e4e transparent;
+}
+
+:root[data-theme="dark"] .security-inline,
+:root[data-theme="dark"] .security-panel {
+  color: #f1b68e;
+  border-color: #4a3626;
+}
+
+:root[data-theme="dark"] .security-copy {
+  color: #d8a585;
+}
+
+:root[data-theme="dark"] .mining-state.is-running {
+  border-color: #2e4f39;
+}
+
+:root[data-theme="dark"] .form-field input,
+:root[data-theme="dark"] .form-group input,
+:root[data-theme="dark"] .dialog input,
+:root[data-theme="dark"] .pool-configuration input {
+  color: var(--ink-900);
+  background: var(--field-bg);
+  border-color: var(--field-border);
+}
+
+:root[data-theme="dark"] .pool-configuration input[aria-invalid="true"] {
+  border-color: #b8645c;
+}
+
+:root[data-theme="dark"] .dialog,
+:root[data-theme="dark"] .dialog-panel,
+:root[data-theme="dark"] .modal-panel {
+  border-color: var(--mineral-300);
+}
+
+:root[data-theme="dark"] .custody-icon {
+  background: var(--field-bg);
+}
+
+:root[data-theme="dark"] .custody-icon.custody-encrypted {
+  color: #7fd1a1;
+  background: #1b3123;
+  border-color: #2e4f39;
+}
+
+:root[data-theme="dark"] .custody-action-switch button.is-active {
+  color: #161818;
+}
+
+:root[data-theme="dark"] .address-box button,
+:root[data-theme="dark"] .receive-address button {
+  background: var(--mineral-50);
+}
+
+:root[data-theme="dark"] .segmented-control label.is-active {
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
+}
+
+:root[data-theme="dark"] select {
+  color-scheme: dark;
+}

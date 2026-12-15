@@ -23,6 +23,9 @@ fn main() {
         "migrate_wallet_encryption",
         "restore_wallet",
         "resync_chain",
+        "show_wallet_notification",
+        "export_wallet_extras",
+        "import_wallet_extras",
         "get_update_status",
         "set_update_automatic",
         "check_for_updates",
@@ -35,14 +38,15 @@ fn main() {
 
     same_commands("COMMANDS", COMMANDS, COMMANDS);
 
-    // Handler lines name `commands::<name>` or `updater::commands::<name>`;
-    // only those two exact prefixes count, so other `updater::` lines in
-    // lib.rs (`updater::forward::...`) never do.
+    // Handler lines name `commands::<name>`, `desktop::<name>` or
+    // `updater::commands::<name>`; only those exact prefixes count, so other
+    // `updater::` lines in lib.rs (`updater::forward::...`) never do.
     let registered: Vec<_> = include_str!("src/lib.rs")
         .lines()
         .filter_map(|line| {
             let line = line.trim();
             line.strip_prefix("commands::")
+                .or_else(|| line.strip_prefix("desktop::"))
                 .or_else(|| line.strip_prefix("updater::commands::"))
         })
         .map(|command| command.trim_end_matches(','))

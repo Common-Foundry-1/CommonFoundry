@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Rent a GPU on Common Foundry</title>
-<meta name="description" content="Rent GPUs on the Common Foundry marketplace and pay in CMFD. See available machines and prices, and download Common Foundry Hub for Windows or Linux.">
+<meta name="description" content="Rent GPUs on the Common Foundry marketplace and pay in CMFD or USDT. See available machines and prices, and download Common Foundry Hub for Windows or Linux.">
 <link rel="icon" href="/assets/common-foundry-mark.png">
 <style>
 @font-face { font-family: "Rajdhani"; font-style: normal; font-weight: 600; font-display: swap; src: url("/exchanges/fonts/rajdhani-latin-600-normal.woff2") format("woff2"); }
@@ -80,12 +80,18 @@ section:last-of-type { border-bottom: 0; }
 .price b { font-family: var(--display); font-weight: 700; font-size: 1.5rem; line-height: 1; display: block; font-variant-numeric: tabular-nums; }
 .price small { color: var(--muted); font-size: 0.75rem; }
 .price .usd { display: block; color: var(--muted); font-size: 0.82rem; margin-top: 2px; }
+.price b.or { margin-top: 8px; }
+.price b.or::before { content: "or "; font: 400 0.8rem var(--body); color: var(--muted); }
+.pay-filter { font-size: 0.85rem; color: var(--muted); margin: 0 0 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pay-filter[hidden] { display: none; }
+.pay-filter button { font: 600 0.8rem var(--body); padding: 5px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: inherit; cursor: pointer; }
+.pay-filter button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .specs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 14px; margin: 0; font-size: 0.9rem; }
 .specs div { display: grid; }
 .specs dt { font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); }
 .specs dd { margin: 0; font-variant-numeric: tabular-nums; }
 .pill { font: 600 0.7rem var(--body); text-transform: uppercase; letter-spacing: 0.08em; padding: 3px 9px; border-radius: 999px; border: 1px solid currentColor; white-space: nowrap; display: inline-block; }
-.pill.ok { color: var(--good); } .pill.no { color: var(--bad); } .pill.idle { color: var(--muted); }
+.pill.ok { color: var(--good); } .pill.no { color: var(--bad); } .pill.idle { color: var(--muted); } .pill.pay { color: var(--accent); }
 .card-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 0.8rem; color: var(--muted); flex-wrap: wrap; }
 .empty { border: 1px dashed var(--line); border-radius: 10px; padding: 28px; color: var(--muted); text-align: center; }
 
@@ -122,8 +128,8 @@ footer a:hover { color: var(--accent); }
 
   <div class="hero">
     <div class="eyebrow">GPU marketplace</div>
-    <h1>Rent a GPU. Pay in CMFD.</h1>
-    <p class="lede">Pick a machine below, open <strong>Common Foundry Hub</strong> on your own PC, and get a container with SSH on a verified GPU. You pay the host directly from a wallet that stays on your computer, by the second, and unused deposit comes back when you stop.</p>
+    <h1>Rent a GPU. Pay in CMFD or USDT.</h1>
+    <p class="lede">Pick a machine below, open <strong>Common Foundry Hub</strong> on your own PC, and get a container with SSH on a verified GPU. Pay in CMFD from a wallet that stays on your computer, or in USDT on BNB Chain from your own wallet. Either way you pay for the time you use, and the rest of your deposit comes back when you stop.</p>
     <div class="hero-actions">
       <a class="button primary" href="https://github.com/Common-Foundry-1/CommonFoundry-Marketplace-Binaries/releases/latest/download/CommonFoundry-Windows.exe">Download for Windows</a>
       <a class="button" href="https://github.com/Common-Foundry-1/CommonFoundry-Marketplace-Binaries/releases/latest/download/CommonFoundry-Linux.tar.gz">Download for Linux</a>
@@ -136,9 +142,10 @@ footer a:hover { color: var(--accent); }
       <h2 id="gpus-title">Available now</h2>
       <div class="status" id="status" aria-live="polite">Loading the live list…</div>
     </div>
+    <div class="pay-filter" id="pay-filter" hidden>Pay with <button type="button" data-pay="any" aria-pressed="true">Any</button><button type="button" data-pay="cmfd" aria-pressed="false">CMFD</button><button type="button" data-pay="usdt" aria-pressed="false">USDT</button></div>
     <ul class="cards" id="cards"></ul>
     <div class="empty" id="empty" hidden>No GPUs are listed right now. The list updates by itself; check back soon.</div>
-    <p class="status" style="margin-top:12px">Every machine's claims are signed by its host. <span class="pill ok">Tested</span> means Common Foundry's own tester rented it and the hardware measured as claimed; the test is repeated after the host changes anything. Prices are set by the host.</p>
+    <p class="status" style="margin-top:12px">Every machine's claims are signed by its host. <span class="pill ok">Tested</span> means Common Foundry's own tester rented it and the hardware measured as claimed; the test is repeated after the host changes anything. Prices are set by the host, and each machine shows whether its host takes CMFD, USDT or both.</p>
   </section>
 
   <section id="how" aria-labelledby="how-title">
@@ -150,8 +157,9 @@ footer a:hover { color: var(--accent); }
         <p>The Hub checks for signed updates when it opens and every 15 minutes while running. Updates preserve your wallet, settings and active rentals.</p>
       </li>
       <li>
-        <h3>Fund your renter wallet</h3>
-        <p>Open <strong>Wallet</strong> in the Hub to see your renter wallet's address. Fund it with enough CMFD for the deposit shown in your rental quote and network fees. Keep your wallet backup and passphrase safe.</p>
+        <h3>Get ready to pay</h3>
+        <p><strong>CMFD:</strong> open <strong>Wallet</strong> in the Hub to see your renter wallet's address, and fund it with enough CMFD for the deposit shown in your rental quote and network fees. Keep your wallet backup and passphrase safe.</p>
+        <p><strong>USDT:</strong> you pay from your own BNB Chain wallet in your browser, such as MetaMask. It needs the USDT for the deposit and a little BNB for network fees.</p>
       </li>
       <li>
         <h3>Pick a GPU and a template</h3>
@@ -159,7 +167,7 @@ footer a:hover { color: var(--accent); }
       </li>
       <li>
         <h3>Connect over SSH</h3>
-        <p>The app gives you an SSH command pinned to your rental's host key. Paste it into PowerShell or a terminal. Stop the rental whenever you like; what you didn't use is refunded to your renter wallet, and you can withdraw it back to your own wallet from the app.</p>
+        <p>The app gives you an SSH command pinned to your rental's host key. Paste it into PowerShell or a terminal. Stop the rental whenever you like; what you didn't use is refunded. CMFD returns to your renter wallet, and you can withdraw it to your own wallet from the app; USDT returns to the wallet that paid.</p>
       </li>
     </ol>
     <div class="note">
@@ -172,7 +180,7 @@ footer a:hover { color: var(--accent); }
     <ul class="facts">
       <li><b>The whole machine</b><span>One rental per host: all of its GPU, CPU threads, RAM and the disk quota shown, not a slice.</span></li>
       <li><b>Verified hardware</b><span>Listings carry a signed test record. If a host fails a test, renters see it before paying.</span></li>
-      <li><b>Pay by the second</b><span>Deposits fund a payment channel. The host is paid for time served; the rest returns to you.</span></li>
+      <li><b>Pay for time used</b><span>CMFD is paid by the second, USDT by the minute, out of your deposit. The host is paid for time served; the rest returns to you.</span></li>
       <li><b>Keys stay with you</b><span>Your wallet and SSH key live on your PC. The host sees only your public key.</span></li>
     </ul>
   </section>

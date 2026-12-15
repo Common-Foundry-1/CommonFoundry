@@ -7,6 +7,9 @@
   var cards = document.getElementById("cards");
   var empty = document.getElementById("empty");
   var status = document.getElementById("status");
+  var payFilter = document.getElementById("pay-filter");
+  var pay = "any";
+  var last = null;
 
   function text(tag, className, value) {
     var node = document.createElement(tag);
@@ -22,6 +25,8 @@
   }
   // Memory as GPU clouds list it: the nearest whole GB (a 16 GB card reports 15.92 GiB usable).
   function gib(mib) { var v = mib / 1024; return (v >= 4 ? String(Math.round(v)) : v.toFixed(1)) + " GB"; }
+  // System RAM as GPU clouds list it: the MiB the machine reports, over 1,000, to the nearest whole GB.
+  function ramGb(mib) { return Math.round(mib / 1000) + " GB"; }
   function hours(seconds) {
     var h = Math.round(Number(seconds) / 3600);
     return h >= 24 && h % 24 === 0 ? (h / 24) + (h === 24 ? " day" : " days") : h + " h";
@@ -30,6 +35,17 @@
     var cmfd = Number(host.price_cmfd_per_hour);
     return (cmfd >= 10 ? cmfd.toFixed(1) : cmfd.toFixed(2)) + " CMFD";
   }
+  // What a machine accepts, when the catalog says so (an older catalog file has no "payments": then only the CMFD
+  // price is shown, as before). USDT is on BNB Chain and priced per GPU per hour; the card shows the whole machine.
+  function takesCmfd(host) { return !host.payments || host.payments.cmfd !== false; }
+  function usdtPerHour(host) {
+    var terms = host.payments && host.payments.usdt && host.payments.usdt["bnb-chain"];
+    var micro = terms ? Number(terms.micro_usdt_per_gpu_hour) : 0;
+    return micro > 0 ? micro * ((host.gpus && host.gpus.length) || 1) / 1e6 : null;
+  }
+  function takesUsdt(host) { return !!(host.payments && host.payments.usdt && host.payments.usdt["bnb-chain"]); }
+  function usdtPrice(value) { return (value >= 10 ? value.toFixed(1) : value.toFixed(2)) + " USDT"; }
+  function accepted(host) { return pay === "any" || (pay === "cmfd" ? takesCmfd(host) : takesUsdt(host)); }
   var VERIFICATION = {
     passed: ["ok", "Tested"],
     not_tested: ["idle", "Not tested yet"],
@@ -49,9 +65,16 @@
     title.appendChild(text("small", null, sub.join(" · ")));
     top.appendChild(title);
     var p = text("div", "price");
-    p.appendChild(text("b", null, price(host)));
-    p.appendChild(text("small", null, "per hour"));
-    if (host.price_usd_per_hour !== undefined) p.appendChild(text("span", "usd", "≈ $" + Number(host.price_usd_per_hour).toFixed(2)));
+    var usdt = usdtPerHour(host);
+    if (takesCmfd(host)) {
+      p.appendChild(text("b", null, price(host)));
+      p.appendChild(text("small", null, "per hour"));
+      if (host.price_usd_per_hour !== undefined) p.appendChild(text("span", "usd", "≈ $" + Number(host.price_usd_per_hour).toFixed(2)));
+    }
+    if (takesUsdt(host)) {
+      p.appendChild(text("b", takesCmfd(host) ? "or" : null, usdt === null ? "USDT" : usdtPrice(usdt)));
+      p.appendChild(text("small", null, usdt === null ? "price shown in the Hub" : "per hour"));
+    }
     top.appendChild(p);
     li.appendChild(top);
 
@@ -59,7 +82,7 @@
     var cpu = host.cpu_cores + " cores" + (host.cpu_threads ? " / " + host.cpu_threads + " threads" : "");
     if (host.cpu_model) spec(dl, "CPU", host.cpu_model.replace(/ with Radeon Graphics$/, "") + " · " + cpu);
     else spec(dl, "CPU", cpu);
-    spec(dl, "RAM", gib(host.ram_mib));
+    spec(dl, "RAM", ramGb(host.ram_mib));
     spec(dl, "Disk", host.disk_gib + " GiB");
     spec(dl, "Network", host.download_mbps + " ↓ / " + host.upload_mbps + " ↑ Mbit/s");
     spec(dl, "Driver", host.driver_version + " · CUDA " + host.cuda_version);
@@ -69,16 +92,23 @@
     var foot = text("div", "card-foot");
     var v = VERIFICATION[host.verification] || ["idle", host.verification];
     foot.appendChild(text("span", "pill " + v[0], v[1]));
+    if (host.payments) foot.appendChild(text("span", "pill pay", takesCmfd(host) && takesUsdt(host) ? "CMFD or USDT" : takesUsdt(host) ? "USDT only" : takesCmfd(host) ? "CMFD only" : "Not taking rentals"));
     foot.appendChild(text("span", null, (host.region || "") + (host.traffic_price_per_gb_atoms === "0" ? " · no traffic charge" : "")));
     li.appendChild(foot);
     return li;
   }
 
   function render(data) {
-    var hosts = (data && data.hosts) || [];
+    last = data;
+    var all = (data && data.hosts) || [];
+    // The "Pay with" choice appears once the catalog says what machines accept.
+    if (payFilter) payFilter.hidden = !all.some(function (host) { return !!host.payments; });
+    var hosts = all.filter(accepted);
     cards.textContent = "";
     hosts.forEach(function (host) { cards.appendChild(card(host)); });
     empty.hidden = hosts.length > 0;
+    empty.textContent = all.length && !hosts.length ? "No listed machine takes " + (pay === "cmfd" ? "CMFD" : "USDT") + " right now." :
+      "No GPUs are listed right now. The list updates by itself; check back soon.";
     var when = new Date(data.observed_unix * 1000);
     var age = Math.round((Date.now() - when.getTime()) / 60000);
     status.textContent = hosts.length + (hosts.length === 1 ? " machine" : " machines") + " · height " + data.checked_height +
@@ -96,6 +126,13 @@
         if (!cards.children.length) empty.hidden = false;
       });
   }
+  if (payFilter) payFilter.addEventListener("click", function (event) {
+    var choice = event.target && event.target.getAttribute && event.target.getAttribute("data-pay");
+    if (!choice) return;
+    pay = choice;
+    Array.prototype.forEach.call(payFilter.querySelectorAll("[data-pay]"), function (b) { b.setAttribute("aria-pressed", String(b.getAttribute("data-pay") === pay)); });
+    if (last) render(last);
+  });
   load();
   setInterval(load, REFRESH_MS);
 })();

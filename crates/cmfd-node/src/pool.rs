@@ -1287,11 +1287,11 @@ enum PoolPayoutTransactionState {
     Broadcast,
     Confirmed,
     Abandoned,
-    /// Retired by an operator: an input was spent on the active chain by
-    /// another transaction at least `COINBASE_MATURITY` deep, the depth the
-    /// pool already treats as final when it settles a confirmed payment. The
-    /// signature can no longer confirm, so it reserves neither credit nor
-    /// inputs. `spent_input` records the proof.
+    /// Released by an operator: an input was spent on the active chain by
+    /// another transaction at least `POOL_LEDGER_RETIRE_CONFIRMATIONS` deep,
+    /// the depth at which the pool archives settled records as beyond any
+    /// reorganization. The signature can no longer confirm, so it reserves
+    /// neither credit nor inputs. `spent_input` records the proof.
     InputsSpent,
 }
 
@@ -2896,7 +2896,7 @@ fn validate_ledger(ledger: &Ledger) -> Result<(), PoolError> {
                 != record.spent_input.is_some()
             || record.spent_input.is_some_and(|spent| {
                 spent.spender_txid == *txid
-                    || spent.confirmations < COINBASE_MATURITY
+                    || spent.confirmations < POOL_LEDGER_RETIRE_CONFIRMATIONS
                     || !record
                         .transaction
                         .inputs

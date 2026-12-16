@@ -24,6 +24,9 @@ enum Reason {
     MissingPayoutFunding,
     FundingShortfall,
     LegacyPaymentUncertain,
+    /// The block holding the spend that released a payment left the active
+    /// chain: the released signature may be valid again.
+    ReleasedSpendReorganized,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -120,8 +123,9 @@ pub struct PoolPayoutSpentInput {
     pub spent_height: u64,
     pub spent_block: String,
     pub confirmations: u64,
-    /// At least `COINBASE_MATURITY` confirmations: the depth at which the pool
-    /// already settles a confirmed payment as final.
+    /// At least `POOL_LEDGER_RETIRE_CONFIRMATIONS` (600) confirmations: the
+    /// depth at which the pool archives settled records as beyond any
+    /// reorganization.
     pub releasable: bool,
 }
 
@@ -137,8 +141,8 @@ pub struct PoolPayoutReconciliationRequest {
     pub fee_atoms: u64,
     pub operator_note: String,
     /// Signed payments to release: each must be blocking, with an input
-    /// spent by another transaction at least `COINBASE_MATURITY` deep on the
-    /// active chain. Every blocking payment must be named.
+    /// spent by another transaction at least `POOL_LEDGER_RETIRE_CONFIRMATIONS`
+    /// deep on the active chain. Every blocking payment must be named.
     pub release_spent_payments: Vec<[u8; 32]>,
 }
 
@@ -192,7 +196,9 @@ pub(super) fn holds(ledger: &Ledger) -> Holds {
                         .extend(block.allocations.iter().map(|a| a.payout));
                 }
             }
-            Reason::MissingPayoutFunding | Reason::LegacyPaymentUncertain => {
+            Reason::MissingPayoutFunding
+            | Reason::LegacyPaymentUncertain
+            | Reason::ReleasedSpendReorganized => {
                 if let Some(record) = incident
                     .payout_txid
                     .and_then(|id| ledger.payout_transactions.get(&id))
@@ -221,6 +227,7 @@ pub(super) fn snapshot(ledger: &Ledger) -> PoolPayoutProtectionSnapshot {
                 Reason::MissingPayoutFunding => "missing_payout_funding",
                 Reason::FundingShortfall => "funding_shortfall",
                 Reason::LegacyPaymentUncertain => "legacy_payment_uncertain",
+                Reason::ReleasedSpendReorganized => "released_spend_reorganized",
             }
             .into(),
             block_id: incident.block_id.map(hex::encode),
@@ -398,8 +405,9 @@ fn coverage(node: &Node, ledger: &Ledger, fee_atoms: u64) -> Result<Coverage, Po
 /// Lifts holds the chain has since contradicted, without an operator: a
 /// reward block that is canonical and mature again, a payout confirmed
 /// `COINBASE_MATURITY` deep, an unchanged pending payout that validates again
-/// without input conflicts, or a funding shortfall once mature funds cover
-/// every outstanding credit again. Like a manual reconcile it first requires
+/// without input conflicts, a funding shortfall once mature funds cover
+/// every outstanding credit again, or a released payment whose spend is back
+/// on the active chain. Like a manual reconcile it first requires
 /// full coverage, and it records the same receipt with an automatic note.
 /// Legacy-payment incidents always wait for an operator.
 pub(super) fn auto_resolve(
@@ -464,6 +472,14 @@ pub(super) fn auto_resolve(
                     }
                     Reason::FundingShortfall => {
                         "automatic: mature funds cover every outstanding credit again".to_owned()
+                    }
+                    Reason::ReleasedSpendReorganized => {
+                        let spent = state
+                            .payout_transactions
+                            .get(&incident.payout_txid?)?
+                            .spent_input?;
+                        on_active_chain(node, spent.spent_at)
+                            .then(|| "automatic: the released payment's spend is on the active chain again".to_owned())?
                     }
                     Reason::LegacyPaymentUncertain => return None,
                 };
@@ -655,6 +671,15 @@ pub(super) fn refresh_payment_states(
                     .map_or(record.state, |(_, refresh)| refresh.state);
                 let reason = if status == PoolPayoutTransactionState::Abandoned {
                     Reason::LegacyPaymentUncertain
+                } else if status == PoolPayoutTransactionState::InputsSpent {
+                    // Checked by block identifier only: no block is read.
+                    if record
+                        .spent_input
+                        .is_none_or(|spent| on_active_chain(node, spent.spent_at))
+                    {
+                        return None;
+                    }
+                    Reason::ReleasedSpendReorganized
                 } else if matches!(
                     status,
                     PoolPayoutTransactionState::Prepared | PoolPayoutTransactionState::Broadcast
@@ -809,11 +834,12 @@ fn spent_inputs(
         .collect())
 }
 
-/// Whether `spent` proves the payment `txid` can never confirm on any chain
-/// the pool would follow without a reorganization below its settlement depth.
+/// Whether `spent` proves the payment `txid` can no longer confirm without a
+/// reorganization deeper than the pool treats as possible when it archives
+/// settled records.
 fn releasable(ledger: &Ledger, txid: [u8; 32], spent: &PayoutSpentInput) -> bool {
     spent.spender_txid != txid
-        && spent.confirmations >= COINBASE_MATURITY
+        && spent.confirmations >= POOL_LEDGER_RETIRE_CONFIRMATIONS
         && ledger
             .payout_transactions
             .get(&txid)
@@ -1053,20 +1079,30 @@ pub fn reconcile_pool_payout_protection_with_limit(
         .collect::<Result<_, _>>()?;
     let named: HashSet<[u8; 32]> = request.release_spent_payments.iter().copied().collect();
     let mut releases = HashMap::new();
+    for spent in before
+        .spent_payout_inputs
+        .iter()
+        .filter(|spent| spent.releasable)
     {
-        let state = ledger
-            .state
-            .lock()
-            .map_err(|_| PoolError::SharedStatePoisoned)?;
-        for (txid, spent) in spent_inputs(node, &state)? {
-            if named.contains(&txid) && releasable(&state, txid, &spent) {
-                releases.entry(txid).or_insert(spent);
-            }
+        let txid = decode_hex_32(&spent.payout_txid)?;
+        if named.contains(&txid) {
+            releases.entry(txid).or_insert(PayoutSpentInput {
+                input: OutPoint {
+                    txid: decode_hex_32(&spent.input_txid)?,
+                    index: spent.input_index,
+                },
+                spender_txid: decode_hex_32(&spent.spender_txid)?,
+                spent_at: PayoutTransactionLocation {
+                    height: spent.spent_height,
+                    block_id: decode_hex_32(&spent.spent_block)?,
+                },
+                confirmations: spent.confirmations,
+            });
         }
     }
     if let Some(txid) = named.iter().find(|txid| !releases.contains_key(*txid)) {
         return Err(PoolError::Reconciliation(format!(
-            "signed payment {} is not a blocking payment with an input spent by another transaction at least {COINBASE_MATURITY} blocks deep; reservations were not released",
+            "signed payment {} is not a blocking payment with an input spent by another transaction at least {POOL_LEDGER_RETIRE_CONFIRMATIONS} blocks deep; reservations were not released",
             hex::encode(txid)
         )));
     }
@@ -1133,7 +1169,9 @@ pub(super) fn validate(ledger: &Ledger) -> Result<(), PoolError> {
                         ledger.pplns_blocks.get(&id).is_some_and(|r| r.distributed)
                     })
             }
-            Reason::MissingPayoutFunding | Reason::LegacyPaymentUncertain => {
+            Reason::MissingPayoutFunding
+            | Reason::LegacyPaymentUncertain
+            | Reason::ReleasedSpendReorganized => {
                 incident.block_id.is_none()
                     && incident
                         .payout_txid

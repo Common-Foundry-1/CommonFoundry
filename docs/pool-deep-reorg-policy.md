@@ -64,9 +64,11 @@ wallet. It does not approve an actual ledger adjustment or money movement.
   inputs disappear. Held inputs are excluded from other automatic payments.
   Legacy `abandoned` signatures are held for explicit manual review, not reused
   as permission to issue a replacement. The one exception is a signed payment
-  whose input another transaction spent on the active chain at least
-  `COINBASE_MATURITY` (100) blocks deep, the depth at which the pool already
-  settles a confirmed payment as final: an operator can release it (step 5).
+  whose input another transaction spent on the active chain at least 600
+  blocks deep (six coinbase maturities, the depth at which the pool archives
+  settled records): an operator can release it (step 5). If the block holding
+  that spend ever leaves the active chain, the recipient is held again
+  (`released_spend_reorganized`) until the spend is back on the active chain.
 - During incident handling, coverage includes **all** outstanding miner credits,
   pending payment fees and one configured fee per remaining unreserved account.
   Only mature, pool-owned chain UTXOs count. Inputs committed to unrelated
@@ -101,8 +103,10 @@ wallet. It does not approve an actual ledger adjustment or money movement.
    signatures. `spent_payout_inputs` lists, for each blocking signed payment,
    every input another active-chain transaction spent: `spender_txid`,
    `spent_height`, `spent_block`, `confirmations` and `releasable` (at least
-   100 confirmations). A spend that is still shallow may yet be reorganized
-   away; one that is deep is permanent for the pool's purposes. A blocking
+   600 confirmations). A spend that is still shallow may yet be reorganized
+   away; one that is deep is permanent for the pool's purposes. Finding the
+   spender reads the blocks above the tip each payment was created at, so this
+   report can take longer while a payment blocks. A blocking
    payment with no entry has no such proof (its inputs are unspent but
    conflicted, or their funding transaction left the chain) and stays held. A separate wallet sharing the key must exclude those outpoints
    and coordinate with the stopped pool: this offline snapshot does not lock
@@ -174,7 +178,7 @@ There is intentionally no force-clear, credit-forgiveness or automatic
 shortfall-recovery command. If an old signed payment is invalid on the current
 branch, adding money alone does not make it safe to discard: its original
 inputs might return on another reorg. Only `--release-spent-payment` discards
-one, and only on proof that another transaction spent an input at least 100
+one, and only on proof that another transaction spent an input at least 600
 blocks deep on the active chain. A ledger with a released payment cannot be
 opened by an older pool binary. Incidents are bounded at 4096; exceeding
 that bound fails closed instead of dropping audit history.

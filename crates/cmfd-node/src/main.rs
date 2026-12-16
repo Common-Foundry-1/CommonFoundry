@@ -908,7 +908,7 @@ enum Command {
         #[arg(long, required = true)]
         acknowledge_reconciliation: bool,
         /// Release a blocking signed payment whose input another transaction
-        /// spent at least 100 blocks deep (`releasable` in pool-payout-status
+        /// spent at least 600 blocks deep (`releasable` in pool-payout-status
         /// `spent_payout_inputs`); its credit becomes payable again. Repeat for
         /// each such payment.
         #[arg(long = "release-spent-payment", value_parser = parse_hex32)]

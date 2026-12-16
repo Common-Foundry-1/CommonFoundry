@@ -1434,6 +1434,7 @@ fn custody_error(error: WalletBackupError) -> NodeClientError {
         WalletBackupError::AlreadyEncrypted => ("wallet_already_encrypted", 409),
         WalletBackupError::WalletKeyAlreadyExists => ("wallet_key_already_exists", 409),
         WalletBackupError::OverlappingPaths => ("wallet_paths_overlap", 400),
+        WalletBackupError::ProtectedWebBackup => ("wallet_backup_two_factor", 400),
         WalletBackupError::InvalidBackup | WalletBackupError::DestinationMismatch => {
             ("wallet_backup_invalid", 400)
         }

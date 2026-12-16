@@ -15,6 +15,10 @@ use super::{DataDirLock, NodeError, WALLET_KEY_FILE, sync_parent_directory};
 
 const BACKUP_MAGIC: [u8; 8] = *b"CMFDWLT1";
 const BACKUP_VERSION: u16 = 1;
+/// Start of a web wallet backup protected with Google Authenticator. Opening one needs the
+/// web wallet's two-factor service, so the desktop wallet only recognises it to explain that.
+const PROTECTED_WEB_BACKUP_MAGIC: &[u8] = b"CMFD2FA1\n";
+const MAX_PROTECTED_WEB_BACKUP_BYTES: u64 = 4_096;
 const KDF_ARGON2ID: u8 = 1;
 const CIPHER_XCHACHA20_POLY1305: u8 = 1;
 const ARGON2_MEMORY_KIB: u32 = 65_536;
@@ -65,6 +69,10 @@ pub enum WalletBackupError {
     InsecurePassphraseFilePermissions,
     #[error("wallet backup is corrupt or unsupported")]
     InvalidBackup,
+    #[error(
+        "this is a Google Authenticator-protected backup from the web wallet, which the desktop wallet cannot open. Open it at https://wallet.commonfoundry.ai, turn off two-factor protection there, and restore the passphrase-only backup that downloads"
+    )]
+    ProtectedWebBackup,
     #[error("wallet backup belongs to a different network")]
     WrongNetwork,
     #[error("wallet backup authentication failed")]
@@ -463,6 +471,9 @@ pub fn restore_encrypted_wallet_backup(
         .map_err(|source| io_error("inspect wallet backup", input, source))?
         .len();
     if input_len != ENCRYPTED_WALLET_KEY_BYTES as u64 {
+        if input_len <= MAX_PROTECTED_WEB_BACKUP_BYTES && is_protected_web_backup(input)? {
+            return Err(WalletBackupError::ProtectedWebBackup);
+        }
         return Err(WalletBackupError::InvalidBackup);
     }
     let backup = fs::read(input).map_err(|source| io_error("read wallet backup", input, source))?;
@@ -470,6 +481,17 @@ pub fn restore_encrypted_wallet_backup(
     let _data_dir_lock = DataDirLock::acquire(data_dir)?;
     write_private_create_new(&data_dir.join(WALLET_KEY_FILE), &backup)?;
     Ok(info)
+}
+
+fn is_protected_web_backup(input: &Path) -> Result<bool, WalletBackupError> {
+    let mut start = Vec::with_capacity(PROTECTED_WEB_BACKUP_MAGIC.len());
+    fs::File::open(input)
+        .and_then(|file| {
+            file.take(PROTECTED_WEB_BACKUP_MAGIC.len() as u64)
+                .read_to_end(&mut start)
+        })
+        .map_err(|source| io_error("read wallet backup", input, source))?;
+    Ok(start == PROTECTED_WEB_BACKUP_MAGIC)
 }
 
 pub fn migrate_plaintext_wallet_key(
@@ -777,6 +799,41 @@ mod tests {
         assert!(!restored.join(WALLET_KEY_FILE).exists());
         let _ = fs::remove_file(backup);
         let _ = fs::remove_dir_all(source);
+        let _ = fs::remove_dir_all(restored);
+    }
+
+    #[test]
+    fn protected_web_backup_is_named_and_other_files_stay_invalid() {
+        let restored = test_dir("protected-web-restored");
+        let protected = restored.with_extension("protected-2fa.cmfd-backup");
+        fs::write(
+            &protected,
+            b"CMFD2FA1\n{\"id\":\"00\",\"network\":\"00\",\"destination\":\"00\"}",
+        )
+        .unwrap();
+        let error = restore_encrypted_wallet_backup(
+            &protected,
+            &restored,
+            [0x62; 32],
+            b"any long passphrase",
+        )
+        .unwrap_err();
+        assert!(matches!(error, WalletBackupError::ProtectedWebBackup));
+        assert!(
+            error
+                .to_string()
+                .contains("https://wallet.commonfoundry.ai")
+        );
+
+        let other = restored.with_extension("other.cmfd-backup");
+        fs::write(&other, b"CMFD2FA0\n not a protected backup").unwrap();
+        assert!(matches!(
+            restore_encrypted_wallet_backup(&other, &restored, [0x62; 32], b"any long passphrase"),
+            Err(WalletBackupError::InvalidBackup)
+        ));
+        assert!(!restored.join(WALLET_KEY_FILE).exists());
+        let _ = fs::remove_file(protected);
+        let _ = fs::remove_file(other);
         let _ = fs::remove_dir_all(restored);
     }
 

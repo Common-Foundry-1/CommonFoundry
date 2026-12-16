@@ -68,6 +68,7 @@ fn confirmed_payment(payout: [u8; 32], amount_atoms: u64, confirmations: u64) ->
             created_at: None,
             confirmed_at: None,
             absent_through: None,
+            spent_input: None,
         },
     )
 }

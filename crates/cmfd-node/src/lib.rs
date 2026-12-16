@@ -8133,6 +8133,65 @@ impl Node {
         self.latch_authenticated_storage_failure(result)
     }
 
+    /// The active-chain transaction that spends each outpoint, scanning from
+    /// the tip down to the outpoint's floor height: the height above which it
+    /// was last known unspent. Each block is read once; the scan stops when
+    /// every outpoint is found. An outpoint with no spender at or above its
+    /// floor is absent from the result: it is unspent, or it no longer exists
+    /// on the active chain (its funding transaction was reorganized away).
+    pub(crate) fn active_input_spends(
+        &mut self,
+        floors: &HashMap<OutPoint, u64>,
+    ) -> Result<HashMap<OutPoint, ([u8; 32], TransactionLookupResult)>, NodeError> {
+        let result = (|| {
+            let chain_len = self.index.active_chain.len();
+            let mut pending: HashMap<OutPoint, usize> = floors
+                .iter()
+                .map(|(outpoint, floor)| {
+                    (
+                        *outpoint,
+                        usize::try_from(*floor).unwrap_or(usize::MAX).max(1),
+                    )
+                })
+                .collect();
+            let lowest = pending.values().copied().min().unwrap_or(chain_len);
+            let mut found = HashMap::new();
+            for position in (lowest..chain_len).rev() {
+                pending.retain(|_, floor| *floor <= position);
+                if pending.is_empty() {
+                    break;
+                }
+                let block_id = self.index.active_chain[position];
+                let indexed = self.index.blocks.get(&block_id).cloned().ok_or_else(|| {
+                    NodeError::CorruptLog("input spend lookup refers to an absent block".to_owned())
+                })?;
+                let block = read_indexed_block(
+                    &self.log,
+                    &self.data_dir.join(BLOCK_LOG_FILE),
+                    &indexed,
+                    block_id,
+                    self.params.network_id,
+                    matches!(self.profile.proof, ProofProfile::ProductionV3),
+                )?;
+                for transaction in &block.transactions {
+                    for input in &transaction.inputs {
+                        if pending.remove(&input.previous).is_some() {
+                            found.insert(
+                                input.previous,
+                                (
+                                    transaction.txid(),
+                                    active_transaction_result(&self.index.active_chain, position)?,
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(found)
+        })();
+        self.latch_authenticated_storage_failure(result)
+    }
+
     /// Confirmations of active-chain transactions with no floor and no hint:
     /// [`Self::active_transaction_lookups`] bounded by the scan marks alone.
     /// They count only blocks up to the exchange served height

@@ -63,7 +63,10 @@ wallet. It does not approve an actual ledger adjustment or money movement.
 - Signed payments retain their exact bytes and credit reservations if their
   inputs disappear. Held inputs are excluded from other automatic payments.
   Legacy `abandoned` signatures are held for explicit manual review, not reused
-  as permission to issue a replacement.
+  as permission to issue a replacement. The one exception is a signed payment
+  whose input another transaction spent on the active chain at least
+  `COINBASE_MATURITY` (100) blocks deep, the depth at which the pool already
+  settles a confirmed payment as final: an operator can release it (step 5).
 - During incident handling, coverage includes **all** outstanding miner credits,
   pending payment fees and one configured fee per remaining unreserved account.
   Only mature, pool-owned chain UTXOs count. Inputs committed to unrelated
@@ -95,7 +98,13 @@ wallet. It does not approve an actual ledger adjustment or money movement.
    `planned_payout_fees_atoms`. Nothing is signed or sent.
    `reserved_payout_inputs` lists `payout_txid`, `input_txid` and `input_index`
    for each input the pool planner excludes, including held and legacy abandoned
-   signatures. A separate wallet sharing the key must exclude those outpoints
+   signatures. `spent_payout_inputs` lists, for each blocking signed payment,
+   every input another active-chain transaction spent: `spender_txid`,
+   `spent_height`, `spent_block`, `confirmations` and `releasable` (at least
+   100 confirmations). A spend that is still shallow may yet be reorganized
+   away; one that is deep is permanent for the pool's purposes. A blocking
+   payment with no entry has no such proof (its inputs are unspent but
+   conflicted, or their funding transaction left the chain) and stays held. A separate wallet sharing the key must exclude those outpoints
    and coordinate with the stopped pool: this offline snapshot does not lock
    inputs in another process or remain current after the pool resumes.
 4. Reconcile funding and signed-payment history. A separate, explicitly authorized
@@ -105,7 +114,14 @@ wallet. It does not approve an actual ledger adjustment or money movement.
 5. Only after review, pass the exact inspected tip/generation to reconciliation.
    It refuses stale state, insufficient funding, invalid/conflicting signed
    payments and unresolved legacy abandoned payments. It records an operator note
-   locally, resolves the existing incidents and sends nothing.
+   locally, resolves the existing incidents and sends nothing. A blocking
+   payment marked `releasable` is accepted only when named with
+   `--release-spent-payment <payout_txid>` (repeat per payment; every blocking
+   payment must be named, and every named one must be releasable). It moves to
+   state `inputs_spent`, keeps its signature and the spend that proves it can
+   no longer confirm, reserves neither credit nor inputs, and is never looked
+   up again. The recipient's credit is unchanged; the next automatic run pays
+   it with a new signature.
 6. Restart the usual pool service. It checks backing again before settlement;
    a subsequent reorg/shortfall creates a fresh hold.
 
@@ -116,6 +132,8 @@ normal global model/verifier/wallet options before the subcommand):
 cmfd-node --data-dir <existing-pool-data> <runtime-options> pool-payout-status --pool-payout-fee-atoms <configured-fee-atoms> --pool-minimum-payout-atoms <configured-minimum-atoms> --pool-bonus-rate-bps <configured-bonus-rate-bps>
 
 cmfd-node --data-dir <existing-pool-data> <runtime-options> pool-payout-reconcile --pool-payout-fee-atoms <configured-fee-atoms> --pool-bonus-rate-bps <configured-bonus-rate-bps> --expected-tip <64-hex-inspected-tip> --expected-ledger-generation <inspected-generation> --note "Reviewed funding and outstanding signed payments" --acknowledge-reconciliation
+
+cmfd-node --data-dir <existing-pool-data> <runtime-options> pool-payout-reconcile --pool-payout-fee-atoms <configured-fee-atoms> --pool-bonus-rate-bps <configured-bonus-rate-bps> --expected-tip <64-hex-inspected-tip> --expected-ledger-generation <inspected-generation> --note "Released payments whose inputs were spent on chain" --acknowledge-reconciliation --release-spent-payment <64-hex-payout-txid> --release-spent-payment <64-hex-payout-txid>
 ```
 
 Omit `--pool-bonus-rate-bps` on a pool without a bonus reserve. With one, pass
@@ -152,11 +170,13 @@ rollback, not malicious replacement of the entire directory with a coherent old
 backup. Any backup restore must be reconciled against subsequent signed and
 on-chain payment history before automatic settlement is enabled.
 
-There is intentionally no force-clear, credit-forgiveness, replacement-payment
-or automatic shortfall-recovery command. If an old signed payment is invalid
-on the current branch, adding money alone does not make it safe to discard:
-its original inputs might return on another reorg. That case stays paused for
-a separate, reviewed recovery plan. Incidents are bounded at 4096; exceeding
+There is intentionally no force-clear, credit-forgiveness or automatic
+shortfall-recovery command. If an old signed payment is invalid on the current
+branch, adding money alone does not make it safe to discard: its original
+inputs might return on another reorg. Only `--release-spent-payment` discards
+one, and only on proof that another transaction spent an input at least 100
+blocks deep on the active chain. A ledger with a released payment cannot be
+opened by an older pool binary. Incidents are bounded at 4096; exceeding
 that bound fails closed instead of dropping audit history.
 
 ## Evidence and remaining rollout work

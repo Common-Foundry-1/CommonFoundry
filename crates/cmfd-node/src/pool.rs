@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 use cmfd_consensus::forgematrix::target_with_leading_zero_bits;
 use cmfd_consensus::{
     BlockChallenge, BlockProof, COINBASE_MATURITY, ConsensusPowVerifier,
-    ForgeMatrixV2AcceleratorBatch, ForgeMatrixV2AcceleratorModel, ForgeMatrixV2Error, OutputLock,
-    PowError, Transaction, block_work, v2_reference_for_network,
+    ForgeMatrixV2AcceleratorBatch, ForgeMatrixV2AcceleratorModel, ForgeMatrixV2Error, OutPoint,
+    OutputLock, PowError, Transaction, block_work, v2_reference_for_network,
 };
 use fs2::FileExt;
 use k256::schnorr::{
@@ -157,7 +157,7 @@ const POOL_LEDGER_ARCHIVE_SCHEMA: &str = "CMFD/POOL/LEDGER-ARCHIVE/V1";
 mod payout_protection;
 pub use payout_protection::{
     PoolPayoutInputReservation, PoolPayoutProtectionReport, PoolPayoutProtectionSnapshot,
-    PoolPayoutReconciliationRequest, inspect_pool_payout_protection,
+    PoolPayoutReconciliationRequest, PoolPayoutSpentInput, inspect_pool_payout_protection,
     inspect_pool_payout_protection_with_limit, reconcile_pool_payout_protection,
     reconcile_pool_payout_protection_with_limit, require_existing_pool_ledger,
 };
@@ -1287,6 +1287,12 @@ enum PoolPayoutTransactionState {
     Broadcast,
     Confirmed,
     Abandoned,
+    /// Retired by an operator: an input was spent on the active chain by
+    /// another transaction at least `COINBASE_MATURITY` deep, the depth the
+    /// pool already treats as final when it settles a confirmed payment. The
+    /// signature can no longer confirm, so it reserves neither credit nor
+    /// inputs. `spent_input` records the proof.
+    InputsSpent,
 }
 
 impl PoolPayoutTransactionState {
@@ -1296,11 +1302,18 @@ impl PoolPayoutTransactionState {
             Self::Broadcast => "broadcast",
             Self::Confirmed => "confirmed",
             Self::Abandoned => "abandoned",
+            Self::InputsSpent => "inputs_spent",
         }
     }
 
     const fn reserves_credit(self) -> bool {
-        !matches!(self, Self::Abandoned)
+        !matches!(self, Self::Abandoned | Self::InputsSpent)
+    }
+
+    /// Whether the signature may still spend its inputs, so the wallet
+    /// planner must not select them for another payment.
+    const fn reserves_inputs(self) -> bool {
+        matches!(self, Self::Prepared | Self::Broadcast | Self::Abandoned)
     }
 }
 
@@ -1331,6 +1344,20 @@ struct PayoutTransactionRecord {
     /// reorganization has replaced it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     absent_through: Option<PayoutTransactionLocation>,
+    /// For `InputsSpent` only: the input another active-chain transaction
+    /// spent, and where, when the operator retired the payment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spent_input: Option<PayoutSpentInput>,
+}
+
+/// An input of a retired payment and the transaction that spent it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PayoutSpentInput {
+    input: OutPoint,
+    spender_txid: [u8; 32],
+    spent_at: PayoutTransactionLocation,
+    confirmations: u64,
 }
 
 /// A position on the chain the pool saw at the time, verified by block
@@ -2865,6 +2892,17 @@ fn validate_ledger(ledger: &Ledger) -> Result<(), PoolError> {
             })
             || (record.state == PoolPayoutTransactionState::Confirmed) != (record.confirmations > 0)
             || !ledger.payouts.contains_key(&record.payout)
+            || (record.state == PoolPayoutTransactionState::InputsSpent)
+                != record.spent_input.is_some()
+            || record.spent_input.is_some_and(|spent| {
+                spent.spender_txid == *txid
+                    || spent.confirmations < COINBASE_MATURITY
+                    || !record
+                        .transaction
+                        .inputs
+                        .iter()
+                        .any(|input| input.previous == spent.input)
+            })
         {
             return Err(PoolError::LedgerCorrupt(
                 "stored payout transaction is inconsistent".to_owned(),
@@ -5732,7 +5770,7 @@ fn reconcile_pool_payouts(shared: &SharedServer, create_new: bool) -> Result<(),
             .map_err(|_| PoolError::SharedStatePoisoned)?
             .payout_transactions
             .values()
-            .filter(|record| record.state != PoolPayoutTransactionState::Confirmed)
+            .filter(|record| record.state.reserves_inputs())
             .flat_map(|record| record.transaction.inputs.iter().map(|input| input.previous))
             .collect();
         let (transaction, _) = match node.prepare_pool_wallet_payment(
@@ -5802,6 +5840,7 @@ fn reconcile_pool_payouts(shared: &SharedServer, create_new: bool) -> Result<(),
                         created_at,
                         confirmed_at: None,
                         absent_through: None,
+                        spent_input: None,
                     },
                 )
                 .is_some()
@@ -9146,6 +9185,7 @@ mod tests {
                             created_at: None,
                             confirmed_at: None,
                             absent_through: None,
+                            spent_input: None,
                         },
                     );
                     Ok(())

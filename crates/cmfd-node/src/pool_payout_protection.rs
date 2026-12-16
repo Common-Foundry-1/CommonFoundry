@@ -88,6 +88,12 @@ pub struct PoolPayoutProtectionReport {
     /// abandoned signatures. Snapshot only; a separate wallet must coordinate
     /// with the pool before selecting inputs.
     pub reserved_payout_inputs: Vec<PoolPayoutInputReservation>,
+    /// For each blocking signed payment, the inputs another active-chain
+    /// transaction has spent, with the spender and its depth. A payment with
+    /// a `releasable` entry can be released by `pool-payout-reconcile
+    /// --release-spent-payment`. A blocking payment with no entry has no such
+    /// proof (its inputs are unspent, or their funding left the chain).
+    pub spent_payout_inputs: Vec<PoolPayoutSpentInput>,
     pub legacy_abandoned_transactions_require_review: bool,
     /// Dry run of the next automatic payout run at this minimum: every
     /// payment it would make, in order, without signing or sending anything.
@@ -106,6 +112,20 @@ pub struct PoolPayoutInputReservation {
 }
 
 #[derive(Debug, Serialize)]
+pub struct PoolPayoutSpentInput {
+    pub payout_txid: String,
+    pub input_txid: String,
+    pub input_index: u32,
+    pub spender_txid: String,
+    pub spent_height: u64,
+    pub spent_block: String,
+    pub confirmations: u64,
+    /// At least `COINBASE_MATURITY` confirmations: the depth at which the pool
+    /// already settles a confirmed payment as final.
+    pub releasable: bool,
+}
+
+#[derive(Debug, Serialize)]
 pub struct PlannedPayoutView {
     pub payout: String,
     pub amount_atoms: String,
@@ -116,6 +136,10 @@ pub struct PoolPayoutReconciliationRequest {
     pub expected_ledger_generation: u64,
     pub fee_atoms: u64,
     pub operator_note: String,
+    /// Signed payments to release: each must be blocking, with an input
+    /// spent by another transaction at least `COINBASE_MATURITY` deep on the
+    /// active chain. Every blocking payment must be named.
+    pub release_spent_payments: Vec<[u8; 32]>,
 }
 
 #[derive(Default)]
@@ -548,6 +572,9 @@ pub(super) fn refresh_payment_states(
         .map_err(|_| PoolError::SharedStatePoisoned)?
         .payout_transactions
         .iter()
+        // A released payment is final at the depth the pool settles
+        // confirmed payments; it is never looked up again.
+        .filter(|(_, r)| r.state != PoolPayoutTransactionState::InputsSpent)
         .map(|(id, r)| (*id, r.clone()))
         .collect();
     let next_height = node.state.next_height();
@@ -701,7 +728,7 @@ fn blocking_signed_transactions(node: &Node, ledger: &Ledger) -> Vec<[u8; 32]> {
     for record in ledger
         .payout_transactions
         .values()
-        .filter(|r| r.state != PoolPayoutTransactionState::Confirmed)
+        .filter(|r| r.state.reserves_inputs())
     {
         for input in &record.transaction.inputs {
             *input_counts.entry(input.previous).or_insert(0usize) += 1;
@@ -741,8 +768,60 @@ fn blocking_signed_transactions(node: &Node, ledger: &Ledger) -> Vec<[u8; 32]> {
         .collect()
 }
 
+/// The missing inputs of each blocking signed payment that another
+/// active-chain transaction spent, each looked up above the tip its payment
+/// was created at: the input was unspent there, as the wallet selected it.
+fn spent_inputs(
+    node: &mut Node,
+    ledger: &Ledger,
+) -> Result<Vec<([u8; 32], PayoutSpentInput)>, PoolError> {
+    let mut floors = HashMap::<OutPoint, u64>::new();
+    let mut missing = Vec::new();
+    for txid in blocking_signed_transactions(node, ledger) {
+        let record = &ledger.payout_transactions[&txid];
+        let floor = lookup_floor(node, record.created_at);
+        for input in &record.transaction.inputs {
+            if node.state.utxos().get(&input.previous).is_none() {
+                let entry = floors.entry(input.previous).or_insert(floor);
+                *entry = (*entry).min(floor);
+                missing.push((txid, input.previous));
+            }
+        }
+    }
+    if floors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let spends = node.active_input_spends(&floors)?;
+    Ok(missing
+        .into_iter()
+        .filter_map(|(txid, input)| {
+            let (spender_txid, found) = spends.get(&input)?;
+            Some((
+                txid,
+                PayoutSpentInput {
+                    input,
+                    spender_txid: *spender_txid,
+                    spent_at: found.location.into(),
+                    confirmations: found.confirmations,
+                },
+            ))
+        })
+        .collect())
+}
+
+/// Whether `spent` proves the payment `txid` can never confirm on any chain
+/// the pool would follow without a reorganization below its settlement depth.
+fn releasable(ledger: &Ledger, txid: [u8; 32], spent: &PayoutSpentInput) -> bool {
+    spent.spender_txid != txid
+        && spent.confirmations >= COINBASE_MATURITY
+        && ledger
+            .payout_transactions
+            .get(&txid)
+            .is_some_and(|record| record.state == PoolPayoutTransactionState::Prepared)
+}
+
 fn report(
-    node: &Node,
+    node: &mut Node,
     ledger: &DurableLedger,
     fee_atoms: u64,
     minimum_payout_atoms: Option<u64>,
@@ -751,6 +830,7 @@ fn report(
         .state
         .lock()
         .map_err(|_| PoolError::SharedStatePoisoned)?;
+    let spent = spent_inputs(node, &state)?;
     let funds = coverage(node, &state, fee_atoms)?;
     let planned = match minimum_payout_atoms {
         Some(minimum) => super::payout_candidates(&state, minimum)?,
@@ -791,7 +871,7 @@ fn report(
         reserved_payout_inputs: state
             .payout_transactions
             .iter()
-            .filter(|(_, record)| record.state != PoolPayoutTransactionState::Confirmed)
+            .filter(|(_, record)| record.state.reserves_inputs())
             .flat_map(|(txid, record)| {
                 record
                     .transaction
@@ -802,6 +882,19 @@ fn report(
                         input_txid: hex::encode(input.previous.txid),
                         input_index: input.previous.index,
                     })
+            })
+            .collect(),
+        spent_payout_inputs: spent
+            .iter()
+            .map(|(txid, spent)| PoolPayoutSpentInput {
+                payout_txid: hex::encode(txid),
+                input_txid: hex::encode(spent.input.txid),
+                input_index: spent.input.index,
+                spender_txid: hex::encode(spent.spender_txid),
+                spent_height: spent.spent_at.height,
+                spent_block: hex::encode(spent.spent_at.block_id),
+                confirmations: spent.confirmations,
+                releasable: releasable(&state, *txid, spent),
             })
             .collect(),
         legacy_abandoned_transactions_require_review: state
@@ -950,12 +1043,48 @@ pub fn reconcile_pool_payout_protection_with_limit(
             "no unresolved payout holds".into(),
         ));
     }
-    if !before.blocking_signed_transactions.is_empty()
-        || before.legacy_abandoned_transactions_require_review
+    if before.legacy_abandoned_transactions_require_review {
+        return Err(PoolError::Reconciliation("legacy abandoned signed payments require manual review; reservations were not released".into()));
+    }
+    let blocking: HashSet<[u8; 32]> = before
+        .blocking_signed_transactions
+        .iter()
+        .map(|txid| decode_hex_32(txid))
+        .collect::<Result<_, _>>()?;
+    let named: HashSet<[u8; 32]> = request.release_spent_payments.iter().copied().collect();
+    let mut releases = HashMap::new();
     {
-        return Err(PoolError::Reconciliation("unresolved or legacy-retired signed payments require manual review; reservations were not released".into()));
+        let state = ledger
+            .state
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)?;
+        for (txid, spent) in spent_inputs(node, &state)? {
+            if named.contains(&txid) && releasable(&state, txid, &spent) {
+                releases.entry(txid).or_insert(spent);
+            }
+        }
+    }
+    if let Some(txid) = named.iter().find(|txid| !releases.contains_key(*txid)) {
+        return Err(PoolError::Reconciliation(format!(
+            "signed payment {} is not a blocking payment with an input spent by another transaction at least {COINBASE_MATURITY} blocks deep; reservations were not released",
+            hex::encode(txid)
+        )));
+    }
+    if let Some(txid) = blocking.iter().find(|txid| !named.contains(*txid)) {
+        return Err(PoolError::Reconciliation(format!(
+            "signed payment {} still blocks payouts; release it with --release-spent-payment only if spent_payout_inputs marks it releasable, otherwise it requires manual review; reservations were not released",
+            hex::encode(txid)
+        )));
     }
     ledger.transaction(|state| {
+        for (txid, spent) in &releases {
+            let record = state
+                .payout_transactions
+                .get_mut(txid)
+                .ok_or_else(|| PoolError::LedgerCorrupt("released payment is missing".into()))?;
+            record.state = PoolPayoutTransactionState::InputsSpent;
+            record.spent_input = Some(*spent);
+        }
         let funds = coverage(node, state, request.fee_atoms)?;
         if funds.assets < funds.required {
             return Err(PoolError::Reconciliation(
@@ -978,6 +1107,16 @@ pub fn reconcile_pool_payout_protection_with_limit(
         }
         Ok(())
     })?;
+    for (txid, spent) in &releases {
+        tracing::info!(
+            txid = %hex::encode(txid),
+            input = %format!("{}:{}", hex::encode(spent.input.txid), spent.input.index),
+            spender = %hex::encode(spent.spender_txid),
+            spent_height = spent.spent_at.height,
+            confirmations = spent.confirmations,
+            "pool payout released: an input was spent on the active chain; its credit is available again"
+        );
+    }
     report(node, &ledger, request.fee_atoms, None)
 }
 

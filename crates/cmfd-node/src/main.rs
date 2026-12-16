@@ -907,6 +907,12 @@ enum Command {
         /// Confirm that the incident and all outstanding signed payments were reviewed.
         #[arg(long, required = true)]
         acknowledge_reconciliation: bool,
+        /// Release a blocking signed payment whose input another transaction
+        /// spent at least 100 blocks deep (`releasable` in pool-payout-status
+        /// `spent_payout_inputs`); its credit becomes payable again. Repeat for
+        /// each such payment.
+        #[arg(long = "release-spent-payment", value_parser = parse_hex32)]
+        release_spent_payments: Vec<[u8; 32]>,
     },
     /// Copy a stopped, guarded v2 pool ledger to a new consensus fingerprint.
     PoolLedgerRebind {
@@ -2445,6 +2451,7 @@ fn run_command() -> Result<(), Box<dyn std::error::Error>> {
             expected_ledger_generation,
             note,
             acknowledge_reconciliation,
+            release_spent_payments,
         } => {
             if !acknowledge_reconciliation {
                 return Err("payout reconciliation must be acknowledged".into());
@@ -2464,6 +2471,7 @@ fn run_command() -> Result<(), Box<dyn std::error::Error>> {
                     expected_ledger_generation,
                     fee_atoms: pool_payout_fee_atoms,
                     operator_note: note,
+                    release_spent_payments,
                 },
                 pool_ledger_max_bytes,
                 pool_bonus_rate_bps,
@@ -5255,6 +5263,32 @@ mod tests {
                     .chain(["--acknowledge-reconciliation"])
             )
             .is_ok()
+        );
+        let first = "22".repeat(32);
+        let second = "33".repeat(32);
+        let Command::PoolPayoutReconcile {
+            release_spent_payments,
+            ..
+        } = Cli::try_parse_from(arguments.into_iter().chain([
+            "--acknowledge-reconciliation",
+            "--release-spent-payment",
+            &first,
+            "--release-spent-payment",
+            &second,
+        ]))
+        .unwrap()
+        .command
+        else {
+            unreachable!()
+        };
+        assert_eq!(release_spent_payments, vec![[0x22; 32], [0x33; 32]]);
+        assert!(
+            Cli::try_parse_from(arguments.into_iter().chain([
+                "--acknowledge-reconciliation",
+                "--release-spent-payment",
+                "not-a-txid",
+            ]))
+            .is_err()
         );
     }
 

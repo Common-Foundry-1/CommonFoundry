@@ -4,11 +4,48 @@
   "use strict";
   var CATALOG_URL = "https://sg-rpc.commonfoundry.ai/stats/marketplace.json";
   var REFRESH_MS = 60000;
+
+  // Uptime, when the catalog carries it: a number is the measured share (already rounded down to 0.1), null means the
+  // machine is new on the marketplace, a missing key means unknown (an older catalog file): then nothing is shown.
+  function uptimeKind(host) {
+    if (typeof host.uptime_percent === "number") return "measured";
+    return host.uptime_percent === null ? "new" : null;
+  }
+  function uptimePill(host) {
+    var kind = uptimeKind(host);
+    if (kind === "new") return { text: "New on the marketplace", title: null };
+    if (kind !== "measured") return null;
+    var v = host.uptime_percent;
+    var shown = v === 100 ? "100" : (Math.floor(v * 10 + 1e-9) / 10).toFixed(1);
+    var days = Number(host.uptime_days_observed);
+    var n = days >= 0 && days < 30 ? Math.max(3, Math.floor(days)) : 30;
+    return { text: "Uptime " + shown + "%", title: "Measured over the last " + n + " days" };
+  }
+  // "Highest uptime": measured machines by uptime, then new ones, then ones without a figure; the catalog's own price
+  // order breaks ties. "Lowest price" keeps the catalog's order.
+  function sortHosts(hosts, mode) {
+    if (mode !== "uptime") return hosts.slice();
+    function group(host) { var k = uptimeKind(host); return k === "measured" ? 0 : k === "new" ? 1 : 2; }
+    return hosts.map(function (host, i) { return { host: host, i: i }; }).sort(function (a, b) {
+      var ga = group(a.host), gb = group(b.host);
+      if (ga !== gb) return ga - gb;
+      if (ga === 0 && a.host.uptime_percent !== b.host.uptime_percent) return b.host.uptime_percent - a.host.uptime_percent;
+      return a.i - b.i;
+    }).map(function (x) { return x.host; });
+  }
+  if (typeof module === "object" && module.exports) {
+    module.exports = { uptimeKind: uptimeKind, uptimePill: uptimePill, sortHosts: sortHosts };
+    return;
+  }
+
   var cards = document.getElementById("cards");
   var empty = document.getElementById("empty");
   var status = document.getElementById("status");
   var payFilter = document.getElementById("pay-filter");
+  var sortControl = document.getElementById("sort-control");
+  var uptimeNote = document.getElementById("uptime-note");
   var pay = "any";
+  var sort = "price";
   var last = null;
 
   function text(tag, className, value) {
@@ -93,6 +130,12 @@
     var v = VERIFICATION[host.verification] || ["idle", host.verification];
     foot.appendChild(text("span", "pill " + v[0], v[1]));
     if (host.payments) foot.appendChild(text("span", "pill pay", takesCmfd(host) && takesUsdt(host) ? "CMFD or USDT" : takesUsdt(host) ? "USDT only" : takesCmfd(host) ? "CMFD only" : "Not taking rentals"));
+    var up = uptimePill(host);
+    if (up) {
+      var upNode = text("span", "pill idle", up.text);
+      if (up.title) upNode.title = up.title;
+      foot.appendChild(upNode);
+    }
     foot.appendChild(text("span", null, (host.region || "") + (host.traffic_price_per_gb_atoms === "0" ? " · no traffic charge" : "")));
     li.appendChild(foot);
     return li;
@@ -103,7 +146,11 @@
     var all = (data && data.hosts) || [];
     // The "Pay with" choice appears once the catalog says what machines accept.
     if (payFilter) payFilter.hidden = !all.some(function (host) { return !!host.payments; });
-    var hosts = all.filter(accepted);
+    // The sort choice and the uptime line appear once the catalog carries uptime.
+    var hasUptime = all.some(function (host) { return uptimeKind(host) !== null; });
+    if (sortControl) sortControl.hidden = !hasUptime;
+    if (uptimeNote) uptimeNote.hidden = !hasUptime;
+    var hosts = sortHosts(all.filter(accepted), hasUptime ? sort : "price");
     cards.textContent = "";
     hosts.forEach(function (host) { cards.appendChild(card(host)); });
     empty.hidden = hosts.length > 0;
@@ -131,6 +178,13 @@
     if (!choice) return;
     pay = choice;
     Array.prototype.forEach.call(payFilter.querySelectorAll("[data-pay]"), function (b) { b.setAttribute("aria-pressed", String(b.getAttribute("data-pay") === pay)); });
+    if (last) render(last);
+  });
+  if (sortControl) sortControl.addEventListener("click", function (event) {
+    var choice = event.target && event.target.getAttribute && event.target.getAttribute("data-sort");
+    if (!choice) return;
+    sort = choice;
+    Array.prototype.forEach.call(sortControl.querySelectorAll("[data-sort]"), function (b) { b.setAttribute("aria-pressed", String(b.getAttribute("data-sort") === sort)); });
     if (last) render(last);
   });
   load();

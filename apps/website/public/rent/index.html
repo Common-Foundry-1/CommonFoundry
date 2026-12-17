@@ -84,6 +84,7 @@ section:last-of-type { border-bottom: 0; }
 .price b.or::before { content: "or "; font: 400 0.8rem var(--body); color: var(--muted); }
 .pay-filter { font-size: 0.85rem; color: var(--muted); margin: 0 0 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .pay-filter[hidden] { display: none; }
+.filters { display: flex; flex-wrap: wrap; column-gap: 28px; }
 .pay-filter button { font: 600 0.8rem var(--body); padding: 5px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: inherit; cursor: pointer; }
 .pay-filter button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .specs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 14px; margin: 0; font-size: 0.9rem; }
@@ -142,9 +143,13 @@ footer a:hover { color: var(--accent); }
       <h2 id="gpus-title">Available now</h2>
       <div class="status" id="status" aria-live="polite">Loading the live list…</div>
     </div>
+    <div class="filters">
     <div class="pay-filter" id="pay-filter" hidden>Pay with <button type="button" data-pay="any" aria-pressed="true">Any</button><button type="button" data-pay="cmfd" aria-pressed="false">CMFD</button><button type="button" data-pay="usdt" aria-pressed="false">USDT</button></div>
+    <div class="pay-filter" id="sort-control" role="group" aria-label="Sort machines" hidden>Sort: <button type="button" data-sort="price" aria-pressed="true">Lowest price</button><button type="button" data-sort="uptime" aria-pressed="false">Highest uptime</button></div>
+    </div>
     <ul class="cards" id="cards"></ul>
     <div class="empty" id="empty" hidden>No GPUs are listed right now. The list updates by itself; check back soon.</div>
+    <p class="status" id="uptime-note" style="margin-top:12px" hidden>Uptime is the share of the last 30 days this machine's host was running and reached the marketplace, measured by the marketplace. It does not show whether a renter could reach the machine. Time in our own checks, required updates and marketplace maintenance does not count against the host.</p>
     <p class="status" style="margin-top:12px">Every machine's claims are signed by its host. <span class="pill ok">Tested</span> means Common Foundry's own tester rented it and the hardware measured as claimed; the test is repeated after the host changes anything. Prices are set by the host, and each machine shows whether its host takes CMFD, USDT or both.</p>
   </section>
 

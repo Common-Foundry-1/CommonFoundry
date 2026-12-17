@@ -298,7 +298,8 @@ fn address_history_and_balances_follow_forks_orphans_reconfirmation_and_replay()
     let orphaned = query(&mut node, recipient);
     assert_eq!(orphaned.confirmed_atoms, "0");
     assert!(orphaned.history.is_empty());
-    node.submit_transaction(payment).unwrap();
+    // The reorganization returned the orphaned payment to the mempool.
+    assert!(node.mempool.contains_key(&payment.txid()));
     let b4 = mine(&mut node, insecure_dev_destination(0x42));
     assert_eq!(
         query(&mut node, recipient).history[0].block_id,

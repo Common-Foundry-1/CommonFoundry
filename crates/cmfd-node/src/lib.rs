@@ -21,14 +21,15 @@ use cmfd_consensus::{
     ChainState, Coinbase, ConsensusPowVerifier, DEFAULT_MONETARY_POLICY,
     DecodedReversibleStateDelta, EconomicsError, FixedRewardDestinations, ForgeMatrixError,
     ForgeMatrixV2AcceleratorBatch, ForgeMatrixV2AcceleratorModel, ForgeMatrixV2Error, InputWitness,
-    MAX_BLOCK_BYTES, MAX_CHAIN_STATE_SNAPSHOT_BYTES, MAX_FUTURE_OFFSET_SECS,
+    MAX_BLOCK_AGGREGATE_INPUTS, MAX_BLOCK_AGGREGATE_OUTPUTS, MAX_BLOCK_BYTES,
+    MAX_BLOCK_SIGNATURE_CHECKS, MAX_CHAIN_STATE_SNAPSHOT_BYTES, MAX_FUTURE_OFFSET_SECS,
     MAX_REVERSIBLE_STATE_DELTA_BYTES, MAX_TRANSACTION_BYTES, MAX_TRANSACTION_INPUTS,
     NETWORK_PROTOCOL_VERSION, NetworkError, NetworkParams, OutPoint, OutputLock, PowError,
     PreverifiedBlockProof, ReversibleStateDeltaError, SuccessorHeaderPreflight,
-    TRANSACTION_VERSION, Transaction, TxInput, TxOutput, WireError, add_chain_work,
-    chain_work_bytes, decode_block, decode_transaction, encode_block, encode_transaction,
-    max_block_bytes_for_network, merkle_root, v2_reference_for_network, validate_block_preamble,
-    validate_block_resources,
+    TRANSACTION_VERSION, Transaction, TransactionSetValidation, TxInput, TxOutput, WireError,
+    add_chain_work, chain_work_bytes, decode_block, decode_transaction, encode_block,
+    encode_transaction, max_block_bytes_for_network, merkle_root, v2_reference_for_network,
+    validate_block_preamble, validate_block_resources,
 };
 #[cfg(feature = "production-v3")]
 use cmfd_consensus::{
@@ -184,6 +185,10 @@ pub const MAX_MEMPOOL_BYTES: usize = 512 * 1024;
 /// so without a budget of their own closes could hold every place.
 pub const MAX_MEMPOOL_CLOSES: usize = 128;
 pub const MAX_MEMPOOL_CLOSE_BYTES: usize = 96 * 1024;
+/// Most replaced blocks, oldest first, whose transactions a reorganization
+/// returns to the mempool. Each is read from the block log while the node is
+/// locked, so this bounds those reads.
+pub const MAX_RETURNED_BLOCKS: usize = 16;
 pub const MIN_RELAY_FEE_PER_KIB: u64 = 1;
 pub const MAX_WALLET_HISTORY: usize = 100;
 pub const MAX_OBSERVED_PEERS: usize = 64;
@@ -8491,15 +8496,11 @@ impl Node {
         self.submit_transaction_inner(transaction, true)
     }
 
-    fn submit_transaction_inner(
-        &mut self,
-        mut transaction: Transaction,
-        allow_exchange_withdrawal_reservations: bool,
-    ) -> Result<MempoolEntry, NodeError> {
-        rebase_channel_close(&mut transaction, self.state.next_height());
-        if self.exchange_custody_v3_wallet_state.locks_native_wallet()
-            && !allow_exchange_withdrawal_reservations
-        {
+    /// Refuses a transaction that spends what exchange custody keeps for its
+    /// own signing path: an output of the locked native wallet, or an input
+    /// reserved for a journaled withdrawal.
+    fn ensure_not_exchange_reserved(&self, transaction: &Transaction) -> Result<(), NodeError> {
+        if self.exchange_custody_v3_wallet_state.locks_native_wallet() {
             let wallet_destination = self.wallet_destination();
             if transaction.inputs.iter().any(|input| {
                 self.state
@@ -8510,15 +8511,25 @@ impl Node {
                 return Err(NodeError::ExchangeCustodyV3WalletExclusive);
             }
         }
-        if !allow_exchange_withdrawal_reservations {
-            for input in &transaction.inputs {
-                if self
-                    .exchange_withdrawal_reservations
-                    .contains_key(&input.previous)
-                {
-                    return Err(NodeError::ExchangeWithdrawalInputReserved(input.previous));
-                }
+        for input in &transaction.inputs {
+            if self
+                .exchange_withdrawal_reservations
+                .contains_key(&input.previous)
+            {
+                return Err(NodeError::ExchangeWithdrawalInputReserved(input.previous));
             }
+        }
+        Ok(())
+    }
+
+    fn submit_transaction_inner(
+        &mut self,
+        mut transaction: Transaction,
+        allow_exchange_withdrawal_reservations: bool,
+    ) -> Result<MempoolEntry, NodeError> {
+        rebase_channel_close(&mut transaction, self.state.next_height());
+        if !allow_exchange_withdrawal_reservations {
+            self.ensure_not_exchange_reserved(&transaction)?;
         }
         let canonical = encode_transaction(&transaction)?;
         let txid = transaction.txid();
@@ -8559,7 +8570,8 @@ impl Node {
         }
 
         let fee_burned =
-            validate_mempool_transaction(&self.state, &transaction, canonical.len(), &spent)?;
+            validate_mempool_transaction(&self.state, &transaction, canonical.len(), &spent)?
+                .total_burned_fees;
 
         let mut ordered_transactions = Vec::with_capacity(self.mempool.len() + 1);
         let mut inserted = false;
@@ -9412,6 +9424,11 @@ impl Node {
                             );
                     }
                     self.revalidate_mempool(&confirmed_txids);
+                    if block.challenge.previous_block != previous_tip
+                        && let Some((_, replaced_chain)) = &outcome.retained_state
+                    {
+                        self.return_replaced_transactions(replaced_chain);
+                    }
                 }
                 if let Some(guard) = commit_guard.take() {
                     guard.finish(RemoteProofRequestState::Completed);
@@ -9482,7 +9499,7 @@ impl Node {
             }
             #[cfg(test)]
             count_revalidated_transactions(1);
-            let Ok(fee_burned) = validate_mempool_transaction(
+            let Ok(validation) = validate_mempool_transaction(
                 &self.state,
                 &entry.transaction,
                 entry.encoded_bytes,
@@ -9492,7 +9509,7 @@ impl Node {
             };
             candidate_spends.extend(entry.transaction.inputs.iter().map(|input| input.previous));
             candidates.push(MempoolEntry {
-                fee_burned,
+                fee_burned: validation.total_burned_fees,
                 ..entry
             });
         }
@@ -9532,12 +9549,173 @@ impl Node {
         self.mempool_bytes = kept.iter().map(|entry| entry.encoded_bytes).sum();
         self.mempool = kept.into_iter().map(|entry| (entry.txid, entry)).collect();
     }
+
+    /// Returns the transactions of the blocks a reorganization took off the
+    /// active chain to the mempool, oldest block first, so a payment that a
+    /// replaced block confirmed waits for a block again instead of being
+    /// lost. `replaced_chain` is the active chain as it was before.
+    ///
+    /// Each transaction is checked against the new chain as an ordinary
+    /// submission is, which refuses one that chain already confirmed or
+    /// spent the inputs of. One that spends what exchange custody reserves
+    /// is left to custody, which re-sends its own. The mempool's own entries
+    /// keep their place: returned transactions take only the room those
+    /// left, in the mempool and in one block.
+    ///
+    /// The block is already durable when this runs, with the node locked.
+    /// So it never fails, and its work is bounded: it reads at most
+    /// [`MAX_RETURNED_BLOCKS`] blocks, skipping one that cannot be read, and
+    /// stops once the transactions it checked hold one block's
+    /// [`MAX_BLOCK_SIGNATURE_CHECKS`] inputs.
+    fn return_replaced_transactions(&mut self, replaced_chain: &[[u8; 32]]) {
+        let shared = replaced_chain
+            .iter()
+            .zip(&self.index.active_chain)
+            .take_while(|(replaced, active)| replaced == active)
+            .count();
+        let own = self
+            .mempool
+            .values()
+            .map(|entry| entry.transaction.clone())
+            .collect::<Vec<_>>();
+        #[cfg(test)]
+        count_revalidated_transactions(own.len());
+        let Ok(mut used) = self.state.validate_transactions_for_next_block(&own) else {
+            return;
+        };
+        let log_path = self.data_dir.join(BLOCK_LOG_FILE);
+        let next_height = self.state.next_height();
+        let mut spent = mempool_spent_inputs(&self.mempool);
+        let mut bytes = self.mempool_bytes;
+        let (mut closes, mut close_bytes) = self
+            .mempool
+            .values()
+            .filter(|entry| is_channel_close(&entry.transaction))
+            .fold((0_usize, 0_usize), |(count, bytes), entry| {
+                (count + 1, bytes.saturating_add(entry.encoded_bytes))
+            });
+        let mut checked_inputs = 0_usize;
+        let mut returned = Vec::new();
+        'blocks: for block_id in replaced_chain[shared..].iter().take(MAX_RETURNED_BLOCKS) {
+            let Some(indexed) = self.index.blocks.get(block_id) else {
+                continue;
+            };
+            let block = match read_indexed_block(
+                &self.log,
+                &log_path,
+                indexed,
+                *block_id,
+                self.params.network_id,
+                matches!(self.profile.proof, ProofProfile::ProductionV3),
+            ) {
+                Ok(block) => block,
+                Err(error) => {
+                    tracing::warn!(
+                        block = %hex::encode(block_id),
+                        %error,
+                        "a replaced block could not be read; its transactions are not returned to the mempool"
+                    );
+                    continue;
+                }
+            };
+            for mut transaction in block.transactions {
+                if self.mempool.len() + returned.len() >= MAX_MEMPOOL_TRANSACTIONS {
+                    break 'blocks;
+                }
+                if self.ensure_not_exchange_reserved(&transaction).is_err() {
+                    continue;
+                }
+                rebase_channel_close(&mut transaction, next_height);
+                let Ok(canonical) = encode_transaction(&transaction) else {
+                    continue;
+                };
+                let encoded_bytes = canonical.len();
+                let close = is_channel_close(&transaction);
+                if bytes.saturating_add(encoded_bytes) > MAX_MEMPOOL_BYTES
+                    || close
+                        && (closes >= MAX_MEMPOOL_CLOSES
+                            || close_bytes.saturating_add(encoded_bytes) > MAX_MEMPOOL_CLOSE_BYTES)
+                {
+                    continue;
+                }
+                // One the new chain confirmed, or spent the inputs of, is
+                // refused before any signature is checked, so it is not
+                // counted.
+                if transaction.inputs.iter().any(|input| {
+                    self.state.utxos().get(&input.previous).is_none()
+                        || spent.contains(&input.previous)
+                }) {
+                    continue;
+                }
+                checked_inputs += transaction.inputs.len();
+                if checked_inputs > MAX_BLOCK_SIGNATURE_CHECKS {
+                    break 'blocks;
+                }
+                #[cfg(test)]
+                count_revalidated_transactions(1);
+                let Ok(validation) =
+                    validate_mempool_transaction(&self.state, &transaction, encoded_bytes, &spent)
+                else {
+                    continue;
+                };
+                if used.aggregate_inputs + validation.aggregate_inputs > MAX_BLOCK_AGGREGATE_INPUTS
+                    || used.aggregate_outputs + validation.aggregate_outputs
+                        > MAX_BLOCK_AGGREGATE_OUTPUTS
+                    || used.signature_checks + validation.signature_checks
+                        > MAX_BLOCK_SIGNATURE_CHECKS
+                {
+                    continue;
+                }
+                used.aggregate_inputs += validation.aggregate_inputs;
+                used.aggregate_outputs += validation.aggregate_outputs;
+                used.signature_checks += validation.signature_checks;
+                spent.extend(transaction.inputs.iter().map(|input| input.previous));
+                bytes += encoded_bytes;
+                if close {
+                    closes += 1;
+                    close_bytes += encoded_bytes;
+                }
+                returned.push(MempoolEntry {
+                    txid: transaction.txid(),
+                    transaction,
+                    encoded_bytes,
+                    fee_burned: validation.total_burned_fees,
+                });
+            }
+        }
+        if returned.is_empty() {
+            return;
+        }
+
+        // Templates take the mempool in txid order, so that is the order the
+        // whole set has to be valid in. It decides: the counts above only
+        // choose what to offer it.
+        let mut entries: Vec<_> = self.mempool.values().chain(&returned).collect();
+        entries.sort_unstable_by_key(|entry| entry.txid);
+        let transactions = entries
+            .into_iter()
+            .map(|entry| entry.transaction.clone())
+            .collect::<Vec<_>>();
+        #[cfg(test)]
+        count_revalidated_transactions(transactions.len());
+        if self
+            .state
+            .validate_transactions_for_next_block(&transactions)
+            .is_err()
+        {
+            return;
+        }
+        self.mempool_bytes = bytes;
+        self.mempool
+            .extend(returned.into_iter().map(|entry| (entry.txid, entry)));
+    }
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Transactions that block-set checks in [`Node::revalidate_mempool`]
-    /// covered on this thread, each counted once per check it was in.
+    /// Transactions that block-set checks in [`Node::revalidate_mempool`] and
+    /// [`Node::return_replaced_transactions`] covered on this thread, each
+    /// counted once per check it was in.
     static REVALIDATED_TRANSACTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -9588,7 +9766,7 @@ fn validate_mempool_transaction(
     transaction: &Transaction,
     encoded_bytes: usize,
     mempool_spends: &HashSet<OutPoint>,
-) -> Result<u64, NodeError> {
+) -> Result<TransactionSetValidation, NodeError> {
     for input in &transaction.inputs {
         if state.utxos().get(&input.previous).is_none() {
             return Err(NodeError::MempoolUnconfirmedInput(input.previous));
@@ -9606,7 +9784,7 @@ fn validate_mempool_transaction(
             actual: validation.total_burned_fees,
         });
     }
-    Ok(validation.total_burned_fees)
+    Ok(validation)
 }
 
 fn validate_wallet_minimum_fee(network_id: [u8; 32], actual: u64) -> Result<(), NodeError> {
@@ -17893,6 +18071,663 @@ mod tests {
     }
 
     #[test]
+    fn reorg_returns_the_replaced_blocks_payment_to_the_mempool() {
+        let path = test_dir("mempool-reorg-return");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let genesis = node.params.genesis_hash;
+        let t1 = DEVNET_GENESIS_TIMESTAMP + 60;
+        let t2 = t1 + 60;
+        let t3 = t2 + 60;
+        let common = mined_child(&node, genesis, t1, 0x70);
+        node.submit_block(common.clone(), t1).unwrap();
+
+        let payment = spend_coinbase_output(&node, &common, 2, 0x12, 0x72, 10);
+        node.submit_transaction(payment.clone()).unwrap();
+        let pool_bytes = node.mempool_bytes;
+        let confirming = mined_child_with_transactions(
+            &node,
+            common.block_id(),
+            t2,
+            0x71,
+            vec![payment.clone()],
+        );
+        node.submit_block(confirming.clone(), t2).unwrap();
+        assert_eq!(node.state.tip(), confirming.block_id());
+        assert!(node.mempool.is_empty());
+
+        let side = mined_child(&node, common.block_id(), t2, 0x74);
+        node.submit_block(side.clone(), t2).unwrap();
+        assert_eq!(node.state.tip(), confirming.block_id());
+        assert!(node.mempool.is_empty());
+
+        let heavier = mined_child(&node, side.block_id(), t3, 0x75);
+        node.submit_block(heavier.clone(), t3).unwrap();
+        assert_eq!(node.state.tip(), heavier.block_id());
+        assert_eq!(node.mempool.len(), 1);
+        assert!(node.mempool.contains_key(&payment.txid()));
+        assert_eq!(node.mempool_bytes, pool_bytes);
+
+        let next = node
+            .mine_once(
+                insecure_dev_destination(0x76),
+                t3 + 60,
+                DEFAULT_MINING_ATTEMPTS,
+            )
+            .unwrap();
+        assert_eq!(next.transactions, vec![payment]);
+        assert!(node.mempool.is_empty());
+        assert_eq!(node.mempool_bytes, 0);
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn reorg_returns_a_replaced_payment_beside_one_already_waiting() {
+        let path = test_dir("mempool-reorg-return-beside");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let genesis = node.params.genesis_hash;
+        let t1 = DEVNET_GENESIS_TIMESTAMP + 60;
+        let t2 = t1 + 60;
+        let t3 = t2 + 60;
+        let common = mined_child(&node, genesis, t1, 0x70);
+        node.submit_block(common.clone(), t1).unwrap();
+
+        let replaced = spend_coinbase_output(&node, &common, 1, 0x11, 0x72, 10);
+        let confirming = mined_child_with_transactions(
+            &node,
+            common.block_id(),
+            t2,
+            0x71,
+            vec![replaced.clone()],
+        );
+        node.submit_block(confirming.clone(), t2).unwrap();
+        let waiting = spend_coinbase_output(&node, &common, 2, 0x12, 0x72, 10);
+        node.submit_transaction(waiting.clone()).unwrap();
+        let waiting_bytes = node.mempool_bytes;
+
+        let side = mined_child(&node, common.block_id(), t2, 0x74);
+        node.submit_block(side.clone(), t2).unwrap();
+        assert_eq!(node.state.tip(), confirming.block_id());
+        let heavier = mined_child(&node, side.block_id(), t3, 0x75);
+        node.submit_block(heavier.clone(), t3).unwrap();
+        assert_eq!(node.state.tip(), heavier.block_id());
+
+        let mut expected = vec![replaced.txid(), waiting.txid()];
+        expected.sort_unstable();
+        assert_eq!(node.mempool.keys().copied().collect::<Vec<_>>(), expected);
+        assert_eq!(
+            node.mempool_bytes,
+            waiting_bytes + encode_transaction(&replaced).unwrap().len()
+        );
+        let next = node
+            .mine_once(
+                insecure_dev_destination(0x76),
+                t3 + 60,
+                DEFAULT_MINING_ATTEMPTS,
+            )
+            .unwrap();
+        assert_eq!(
+            next.transactions
+                .iter()
+                .map(Transaction::txid)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(node.mempool.is_empty());
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn reorg_does_not_return_what_the_new_chain_confirmed_or_spent() {
+        let path = test_dir("mempool-reorg-return-spent");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let genesis = node.params.genesis_hash;
+        let t1 = DEVNET_GENESIS_TIMESTAMP + 60;
+        let t2 = t1 + 60;
+        let t3 = t2 + 60;
+        let common = mined_child(&node, genesis, t1, 0x70);
+        node.submit_block(common.clone(), t1).unwrap();
+
+        let in_both = spend_coinbase_output(&node, &common, 2, 0x12, 0x72, 10);
+        let replaced = spend_coinbase_output(&node, &common, 1, 0x11, 0x72, 10);
+        let confirming = mined_child_with_transactions(
+            &node,
+            common.block_id(),
+            t2,
+            0x71,
+            vec![in_both.clone(), replaced],
+        );
+        node.submit_block(confirming.clone(), t2).unwrap();
+        assert_eq!(node.state.tip(), confirming.block_id());
+
+        let conflicting = spend_coinbase_output(&node, &common, 1, 0x11, 0x73, 11);
+        let side = mined_child_with_transactions(
+            &node,
+            common.block_id(),
+            t2,
+            0x74,
+            vec![in_both, conflicting],
+        );
+        node.submit_block(side.clone(), t2).unwrap();
+        let heavier = mined_child(&node, side.block_id(), t3, 0x75);
+        node.submit_block(heavier.clone(), t3).unwrap();
+        assert_eq!(node.state.tip(), heavier.block_id());
+        assert!(node.mempool.is_empty());
+        assert_eq!(node.mempool_bytes, 0);
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn reorg_keeps_a_mempool_entry_over_a_returned_transaction_it_cannot_share_a_block_with() {
+        let path = test_dir("mempool-reorg-return-set");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let genesis = node.params.genesis_hash;
+        let t1 = DEVNET_GENESIS_TIMESTAMP + 60;
+        let t2 = t1 + 60;
+        let t3 = t2 + 60;
+        let common = mined_child(&node, genesis, t1, 0x70);
+        node.submit_block(common.clone(), t1).unwrap();
+
+        // Two fundings of one channel: each valid alone, not both in one block.
+        let channel_id = [0x5c; 32];
+        let funding = |output_index: u32, owner: u8| {
+            let mut transaction =
+                spend_coinbase_output(&node, &common, output_index, owner, 0x35, 1);
+            transaction.outputs[0].lock = OutputLock::InferenceChannel { channel_id };
+            transaction
+                .sign_all(&[&SigningKey::from_slice(&[owner; 32]).unwrap()])
+                .unwrap();
+            transaction
+        };
+        let (replaced, waiting) = (funding(1, 0x11), funding(2, 0x12));
+        let confirming =
+            mined_child_with_transactions(&node, common.block_id(), t2, 0x71, vec![replaced]);
+        node.submit_block(confirming.clone(), t2).unwrap();
+        let side = mined_child(&node, common.block_id(), t2, 0x74);
+        node.submit_block(side.clone(), t2).unwrap();
+        assert_eq!(node.state.tip(), confirming.block_id());
+
+        let encoded_bytes = encode_transaction(&waiting).unwrap().len();
+        node.mempool_bytes = encoded_bytes;
+        node.mempool.insert(
+            waiting.txid(),
+            MempoolEntry {
+                txid: waiting.txid(),
+                transaction: waiting.clone(),
+                encoded_bytes,
+                fee_burned: 1,
+            },
+        );
+        let heavier = mined_child(&node, side.block_id(), t3, 0x75);
+        node.submit_block(heavier.clone(), t3).unwrap();
+        assert_eq!(node.state.tip(), heavier.block_id());
+        assert_eq!(
+            node.mempool.keys().copied().collect::<Vec<_>>(),
+            [waiting.txid()]
+        );
+        assert_eq!(node.mempool_bytes, encoded_bytes);
+        node.build_template(insecure_dev_destination(0x76), t3 + 60)
+            .unwrap();
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn reorg_succeeds_when_a_replaced_block_cannot_be_read() {
+        let path = test_dir("mempool-reorg-return-unreadable");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let genesis = node.params.genesis_hash;
+        let t1 = DEVNET_GENESIS_TIMESTAMP + 60;
+        let t2 = t1 + 60;
+        let t3 = t2 + 60;
+        let common = mined_child(&node, genesis, t1, 0x70);
+        node.submit_block(common.clone(), t1).unwrap();
+        let payment = spend_coinbase_output(&node, &common, 2, 0x12, 0x72, 10);
+        let confirming =
+            mined_child_with_transactions(&node, common.block_id(), t2, 0x71, vec![payment]);
+        node.submit_block(confirming.clone(), t2).unwrap();
+        let side = mined_child(&node, common.block_id(), t2, 0x74);
+        node.submit_block(side.clone(), t2).unwrap();
+        assert_eq!(node.state.tip(), confirming.block_id());
+
+        // The stored record of the block to be replaced no longer matches
+        // its locator, as after damage to the log.
+        Arc::make_mut(node.index.blocks.get_mut(&confirming.block_id()).unwrap())
+            .locator
+            .complete_digest[0] ^= 1;
+
+        let heavier = mined_child(&node, side.block_id(), t3, 0x75);
+        node.submit_block(heavier.clone(), t3).unwrap();
+        assert_eq!(node.state.tip(), heavier.block_id());
+        assert!(node.mempool.is_empty());
+        assert_eq!(node.mempool_bytes, 0);
+        assert!(!node.storage_faulted);
+        assert!(node.canonical_block(confirming.block_id()).is_err());
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn reorg_returns_the_transactions_of_the_oldest_replaced_blocks_only() {
+        let path = test_dir("mempool-reorg-return-depth");
+        let branch_path = test_dir("mempool-reorg-return-depth-branch");
+        clean_test_dir(&path);
+        clean_test_dir(&branch_path);
+        let mut node = Node::open(&path).unwrap();
+        let mut branch = Node::open(&branch_path).unwrap();
+        let depth = MAX_RETURNED_BLOCKS + 1;
+        let time = |height: usize| DEVNET_GENESIS_TIMESTAMP + height as u64 * 60;
+
+        // Shared history: one spendable output for each payment to come.
+        let mut funding = Vec::new();
+        for height in 1..=depth {
+            let block = node
+                .mine_once(
+                    default_miner_destination(),
+                    time(height),
+                    DEFAULT_MINING_ATTEMPTS,
+                )
+                .unwrap();
+            branch.submit_block(block.clone(), time(height)).unwrap();
+            funding.push(block);
+        }
+        // The chain to be replaced confirms one payment in each block.
+        let mut payments = Vec::new();
+        for (offset, funded) in funding.iter().enumerate() {
+            let payment = spend_coinbase_output(&node, funded, 2, 0x12, 0x72, 10);
+            node.submit_transaction(payment.clone()).unwrap();
+            let block = node
+                .mine_once(
+                    default_miner_destination(),
+                    time(depth + 1 + offset),
+                    DEFAULT_MINING_ATTEMPTS,
+                )
+                .unwrap();
+            assert_eq!(block.transactions, vec![payment.clone()]);
+            payments.push(payment.txid());
+        }
+        assert!(node.mempool.is_empty());
+        // An empty branch one block longer replaces all of it.
+        for offset in 0..=depth {
+            let block = branch
+                .mine_once(
+                    insecure_dev_destination(0x74),
+                    time(depth + 1 + offset),
+                    DEFAULT_MINING_ATTEMPTS,
+                )
+                .unwrap();
+            node.submit_block(block, time(depth + 1 + offset)).unwrap();
+        }
+        assert_eq!(node.state.tip(), branch.state.tip());
+
+        let mut expected = payments[..MAX_RETURNED_BLOCKS].to_vec();
+        expected.sort_unstable();
+        assert_eq!(node.mempool.keys().copied().collect::<Vec<_>>(), expected);
+        assert_eq!(
+            node.mempool_bytes,
+            node.mempool
+                .values()
+                .map(|entry| entry.encoded_bytes)
+                .sum::<usize>()
+        );
+        drop(node);
+        drop(branch);
+        clean_test_dir(&path);
+        clean_test_dir(&branch_path);
+    }
+
+    #[test]
+    fn reorg_returns_a_replaced_channel_close_carried_to_the_next_height() {
+        let path = test_dir("mempool-reorg-return-close");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let (terms, funding) = funded_channels(&mut node, 1).remove(0);
+        let fork = node.state.tip();
+        let height = node.state.next_height();
+        let time = |height: u64| DEVNET_GENESIS_TIMESTAMP + 60 * height;
+        let close = settlement_close(&node, &terms, funding);
+        let confirming =
+            mined_child_with_transactions(&node, fork, time(height), 0x71, vec![close.clone()]);
+        node.submit_block(confirming.clone(), time(height)).unwrap();
+        let side = mined_child(&node, fork, time(height), 0x74);
+        node.submit_block(side.clone(), time(height)).unwrap();
+        assert_eq!(node.state.tip(), confirming.block_id());
+        let heavier = mined_child(&node, side.block_id(), time(height + 1), 0x75);
+        node.submit_block(heavier.clone(), time(height + 1))
+            .unwrap();
+        assert_eq!(node.state.tip(), heavier.block_id());
+
+        // Only a close whose outputs name the height that mines it is valid,
+        // so it comes back as a new transaction spending the same funding.
+        let returned: Vec<_> = node.mempool.values().cloned().collect();
+        assert_eq!(returned.len(), 1);
+        assert_ne!(returned[0].txid, close.txid());
+        assert_eq!(returned[0].txid, returned[0].transaction.txid());
+        assert_eq!(returned[0].transaction.inputs, close.inputs);
+        assert!(
+            returned[0]
+                .transaction
+                .outputs
+                .iter()
+                .all(|output| output.spendable_height == height + 2)
+        );
+        assert_eq!(node.mempool_bytes, returned[0].encoded_bytes);
+        let next = node
+            .mine_once(
+                default_miner_destination(),
+                time(height + 2),
+                DEFAULT_MINING_ATTEMPTS,
+            )
+            .unwrap();
+        assert_eq!(next.transactions, vec![returned[0].transaction.clone()]);
+        assert!(node.mempool.is_empty());
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    /// Spends `funded`'s coinbase output 2 into as many equal outputs as one
+    /// transaction may have, each spendable by the key of secret `0x72`.
+    fn fan_out(node: &Node, funded: &Block) -> Transaction {
+        let mut transaction = spend_coinbase_output(node, funded, 2, 0x12, 0x72, 10_000);
+        let output = transaction.outputs.remove(0);
+        let count = cmfd_consensus::MAX_TRANSACTION_OUTPUTS;
+        transaction.outputs = vec![
+            TxOutput {
+                value: output.value / count as u64,
+                ..output
+            };
+            count
+        ];
+        transaction
+            .sign_all(&[&SigningKey::from_slice(&[0x12; 32]).unwrap()])
+            .unwrap();
+        transaction
+    }
+
+    #[test]
+    fn reorg_returns_the_transactions_one_block_has_room_for() {
+        let path = test_dir("mempool-reorg-return-room");
+        let branch_path = test_dir("mempool-reorg-return-room-branch");
+        clean_test_dir(&path);
+        clean_test_dir(&branch_path);
+        let mut node = Node::open(&path).unwrap();
+        let mut branch = Node::open(&branch_path).unwrap();
+        let time = |height: usize| DEVNET_GENESIS_TIMESTAMP + height as u64 * 60;
+        let mine = |node: &mut Node, branch: Option<&mut Node>, height: usize| {
+            let block = node
+                .mine_once(
+                    default_miner_destination(),
+                    time(height),
+                    DEFAULT_MINING_ATTEMPTS,
+                )
+                .unwrap();
+            if let Some(branch) = branch {
+                branch.submit_block(block.clone(), time(height)).unwrap();
+            }
+            block
+        };
+
+        // One transaction more than fill the outputs of one block.
+        let count = MAX_BLOCK_AGGREGATE_OUTPUTS / cmfd_consensus::MAX_TRANSACTION_OUTPUTS + 1;
+        let funding: Vec<_> = (1..=count)
+            .map(|height| mine(&mut node, Some(&mut branch), height))
+            .collect();
+        let fan_outs: Vec<_> = funding
+            .iter()
+            .map(|funded| fan_out(&node, funded))
+            .collect();
+        // The chain to be replaced confirms all but the last in one block.
+        for transaction in &fan_outs[..count - 1] {
+            node.submit_transaction(transaction.clone()).unwrap();
+        }
+        assert_eq!(
+            mine(&mut node, None, count + 1).transactions.len(),
+            count - 1
+        );
+        node.submit_transaction(fan_outs[count - 1].clone())
+            .unwrap();
+        assert_eq!(mine(&mut node, None, count + 2).transactions.len(), 1);
+        for height in count + 1..=count + 3 {
+            let block = branch
+                .mine_once(
+                    insecure_dev_destination(0x74),
+                    time(height),
+                    DEFAULT_MINING_ATTEMPTS,
+                )
+                .unwrap();
+            node.submit_block(block, time(height)).unwrap();
+        }
+        assert_eq!(node.state.tip(), branch.state.tip());
+
+        let mut expected: Vec<_> = fan_outs[..count - 1]
+            .iter()
+            .map(Transaction::txid)
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(node.mempool.keys().copied().collect::<Vec<_>>(), expected);
+        node.build_template(default_miner_destination(), time(count + 4))
+            .unwrap();
+        drop(node);
+        drop(branch);
+        clean_test_dir(&path);
+        clean_test_dir(&branch_path);
+    }
+
+    /// Mines on `node`, and gives `branch`, the blocks that confirm one
+    /// fan-out more than fill the signature checks of one block when every
+    /// output is spent. Returns the blocks whose coinbases funded them and,
+    /// not yet submitted, a transaction for each that spends all its outputs.
+    fn fan_out_spends(node: &mut Node, branch: &mut Node) -> (Vec<Block>, Vec<Transaction>) {
+        let count = MAX_BLOCK_SIGNATURE_CHECKS / MAX_TRANSACTION_INPUTS + 1;
+        let mut shared = |node: &mut Node, height: usize| {
+            let now = DEVNET_GENESIS_TIMESTAMP + height as u64 * 60;
+            let block = node
+                .mine_once(default_miner_destination(), now, DEFAULT_MINING_ATTEMPTS)
+                .unwrap();
+            branch.submit_block(block.clone(), now).unwrap();
+            block
+        };
+        let funding: Vec<_> = (1..=count).map(|height| shared(node, height)).collect();
+        let fan_outs: Vec<_> = funding.iter().map(|funded| fan_out(node, funded)).collect();
+        for transaction in &fan_outs {
+            node.submit_transaction(transaction.clone()).unwrap();
+        }
+        assert_eq!(shared(node, count + 1).transactions.len(), count);
+        let owner = SigningKey::from_slice(&[0x72; 32]).unwrap();
+        let spends = fan_outs
+            .iter()
+            .map(|fan_out| {
+                let mut transaction = Transaction {
+                    network_id: node.params.network_id,
+                    version: TRANSACTION_VERSION,
+                    inputs: (0..MAX_TRANSACTION_INPUTS as u32)
+                        .map(|index| TxInput {
+                            previous: OutPoint {
+                                txid: fan_out.txid(),
+                                index,
+                            },
+                            witness: InputWitness::Key {
+                                public_key: [0; 32],
+                                signature: Vec::new(),
+                            },
+                        })
+                        .collect(),
+                    outputs: vec![TxOutput {
+                        value: fan_out.outputs[0].value * MAX_TRANSACTION_INPUTS as u64 - 10_000,
+                        lock: OutputLock::Key(insecure_dev_destination(0x73)),
+                        spendable_height: node.state.next_height(),
+                    }],
+                };
+                transaction
+                    .sign_all(&vec![&owner; MAX_TRANSACTION_INPUTS])
+                    .unwrap();
+                transaction
+            })
+            .collect();
+        (funding, spends)
+    }
+
+    #[test]
+    fn reorg_stops_checking_returned_transactions_at_one_block_of_inputs() {
+        let path = test_dir("mempool-reorg-return-work");
+        let branch_path = test_dir("mempool-reorg-return-work-branch");
+        clean_test_dir(&path);
+        clean_test_dir(&branch_path);
+        let mut node = Node::open(&path).unwrap();
+        let mut branch = Node::open(&branch_path).unwrap();
+        let time = |height: usize| DEVNET_GENESIS_TIMESTAMP + height as u64 * 60;
+        let (_, spends) = fan_out_spends(&mut node, &mut branch);
+        let count = spends.len();
+
+        // The chain to be replaced confirms all but the last in one block.
+        let fork = node.state.tip();
+        let first = mined_child_with_transactions(
+            &node,
+            fork,
+            time(count + 2),
+            0x71,
+            spends[..count - 1].to_vec(),
+        );
+        node.submit_block(first.clone(), time(count + 2)).unwrap();
+        let second = mined_child_with_transactions(
+            &node,
+            first.block_id(),
+            time(count + 3),
+            0x71,
+            vec![spends[count - 1].clone()],
+        );
+        node.submit_block(second, time(count + 3)).unwrap();
+        for height in count + 2..=count + 4 {
+            let block = branch
+                .mine_once(
+                    insecure_dev_destination(0x74),
+                    time(height),
+                    DEFAULT_MINING_ATTEMPTS,
+                )
+                .unwrap();
+            REVALIDATED_TRANSACTIONS.with(|counted| counted.set(0));
+            node.submit_block(block, time(height)).unwrap();
+        }
+        assert_eq!(node.state.tip(), branch.state.tip());
+
+        // Each transaction of the first block once alone and once in the
+        // whole set; the one after them not at all.
+        assert_eq!(
+            REVALIDATED_TRANSACTIONS.with(std::cell::Cell::get),
+            2 * (count - 1)
+        );
+        let mut expected: Vec<_> = spends[..count - 1].iter().map(Transaction::txid).collect();
+        expected.sort_unstable();
+        assert_eq!(node.mempool.keys().copied().collect::<Vec<_>>(), expected);
+        drop(node);
+        drop(branch);
+        clean_test_dir(&path);
+        clean_test_dir(&branch_path);
+    }
+
+    #[test]
+    fn reorg_returns_a_payment_behind_transactions_the_new_chain_confirmed() {
+        let path = test_dir("mempool-reorg-return-behind");
+        let branch_path = test_dir("mempool-reorg-return-behind-branch");
+        clean_test_dir(&path);
+        clean_test_dir(&branch_path);
+        let mut node = Node::open(&path).unwrap();
+        let mut branch = Node::open(&branch_path).unwrap();
+        let time = |height: usize| DEVNET_GENESIS_TIMESTAMP + height as u64 * 60;
+        let (funding, spends) = fan_out_spends(&mut node, &mut branch);
+        let count = spends.len();
+        let payment = spend_coinbase_output(&node, &funding[0], 1, 0x11, 0x73, 10);
+
+        // Both chains confirm the same transactions, of more inputs than
+        // one block may check. Only the one to be replaced then confirms
+        // the payment.
+        let both = [&spends[..count - 1], &spends[count - 1..]];
+        let mut parent = node.state.tip();
+        let payment_only = std::slice::from_ref(&payment);
+        for (height, transactions) in (count + 2..).zip([both[0], both[1], payment_only]) {
+            let block = mined_child_with_transactions(
+                &node,
+                parent,
+                time(height),
+                0x71,
+                transactions.to_vec(),
+            );
+            node.submit_block(block.clone(), time(height)).unwrap();
+            parent = block.block_id();
+        }
+        for (height, transactions) in (count + 2..).zip([both[0], both[1], &[], &[]]) {
+            for transaction in transactions {
+                branch.submit_transaction(transaction.clone()).unwrap();
+            }
+            let block = branch
+                .mine_once(
+                    insecure_dev_destination(0x74),
+                    time(height),
+                    DEFAULT_MINING_ATTEMPTS,
+                )
+                .unwrap();
+            assert_eq!(block.transactions.len(), transactions.len());
+            REVALIDATED_TRANSACTIONS.with(|counted| counted.set(0));
+            node.submit_block(block, time(height)).unwrap();
+        }
+        assert_eq!(node.state.tip(), branch.state.tip());
+
+        // The payment once alone and once in the whole set; what the new
+        // chain confirmed is not checked at all.
+        assert_eq!(REVALIDATED_TRANSACTIONS.with(std::cell::Cell::get), 2);
+        assert_eq!(
+            node.mempool.keys().copied().collect::<Vec<_>>(),
+            vec![payment.txid()]
+        );
+        drop(node);
+        drop(branch);
+        clean_test_dir(&path);
+        clean_test_dir(&branch_path);
+    }
+
+    #[test]
+    fn reorg_does_not_return_a_spend_of_an_exchange_reserved_output() {
+        let path = test_dir("mempool-reorg-return-reserved");
+        clean_test_dir(&path);
+        let mut node = Node::open(&path).unwrap();
+        let genesis = node.params.genesis_hash;
+        let t1 = DEVNET_GENESIS_TIMESTAMP + 60;
+        let t2 = t1 + 60;
+        let t3 = t2 + 60;
+        let common = mined_child(&node, genesis, t1, 0x70);
+        node.submit_block(common.clone(), t1).unwrap();
+        let payment = spend_coinbase_output(&node, &common, 1, 0x11, 0x72, 10);
+        let confirming = mined_child_with_transactions(
+            &node,
+            common.block_id(),
+            t2,
+            0x71,
+            vec![payment.clone()],
+        );
+        node.submit_block(confirming.clone(), t2).unwrap();
+        let side = mined_child(&node, common.block_id(), t2, 0x74);
+        node.submit_block(side.clone(), t2).unwrap();
+        assert_eq!(node.state.tip(), confirming.block_id());
+
+        // An exchange withdrawal re-sends its own transaction.
+        node.exchange_withdrawal_reservations
+            .insert(payment.inputs[0].previous, [0x42; 32]);
+        let heavier = mined_child(&node, side.block_id(), t3, 0x75);
+        node.submit_block(heavier.clone(), t3).unwrap();
+        assert_eq!(node.state.tip(), heavier.block_id());
+        assert!(node.mempool.is_empty());
+        drop(node);
+        clean_test_dir(&path);
+    }
+
+    #[test]
     fn exchange_withdrawal_reorg_rebroadcasts_the_exact_signed_transaction() {
         use crate::exchange_withdrawal::{
             ExchangeWithdrawalJournal, WithdrawalRequest, WithdrawalStatus, encode_external_anchor,
@@ -20848,6 +21683,10 @@ mod tests {
             node.submit_block(block.clone(), block.challenge.timestamp)
                 .unwrap();
         }
+        // The reorganization returned the orphaned transaction to the
+        // mempool. Take it out again to look at the index alone.
+        let returned = node.mempool.remove(&transaction.txid()).unwrap();
+        node.mempool_bytes -= returned.encoded_bytes;
         let reads = node.explorer_block_reads;
         assert!(
             node.explorer_transaction(&query).unwrap().is_none(),

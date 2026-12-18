@@ -52,6 +52,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 pub mod address;
+pub mod block_lock;
 mod canonical_read;
 #[cfg(windows)]
 pub(crate) mod exchange_acl;
@@ -102,6 +103,15 @@ pub mod honest_work;
 mod late_branch;
 #[cfg(test)]
 mod late_branch_tests;
+mod lock_floor;
+#[cfg(test)]
+mod lock_floor_tests;
+#[cfg(test)]
+mod lock_rpc_tests;
+pub mod lock_signer;
+pub use lock_floor::{
+    BlockLocksStatus, LockSignerStatus, LockedBlockStatus, set_trial_block_locks,
+};
 pub mod logging;
 #[cfg(feature = "production-v4")]
 pub mod mainnet_custody;
@@ -643,6 +653,12 @@ pub enum NodeError {
     DuplicateBlock([u8; 32]),
     #[error("block parent is not indexed: {0:?}")]
     UnknownParent([u8; 32]),
+    #[error("block leaves the chain below a locked block: {0:?}")]
+    BelowLockFloor([u8; 32]),
+    #[error("this node is moving to a locked block and has no mining work until it is there")]
+    LockTargetPending,
+    #[error("block locks are not in use on this node")]
+    BlockLocksOff,
     #[error("block {} was pruned; this node no longer stores its proof", hex::encode(.0))]
     BlockProofPruned([u8; 32]),
     #[error(
@@ -855,6 +871,9 @@ impl NodeError {
             Self::StorageFaulted => ("storage_faulted", 503, false),
             Self::DuplicateBlock(_) => ("duplicate_block", 409, false),
             Self::UnknownParent(_) => ("unknown_parent", 422, true),
+            Self::BelowLockFloor(_) => ("below_lock_floor", 409, false),
+            Self::LockTargetPending => ("lock_target_pending", 503, true),
+            Self::BlockLocksOff => ("block_locks_off", 404, false),
             Self::BlockProofPruned(_) => ("block_proof_pruned", 404, false),
             Self::BelowPrunePoint(_) => ("below_prune_point", 409, false),
             Self::InvalidPruneSetting(_) => ("invalid_prune_setting", 400, false),
@@ -2621,6 +2640,8 @@ pub struct NodeStatus {
     pub history_scrub_verified_records: u64,
     /// The release work rule, for a network that has one.
     pub work_rule: Option<work_gate::WorkRuleStatus>,
+    /// Block locks, on a node that has them on.
+    pub block_locks: Option<lock_floor::BlockLocksStatus>,
     pub peers: Vec<PeerObservation>,
 }
 
@@ -2652,9 +2673,18 @@ pub struct PeerObservation {
     pub active_connections: usize,
     pub remote_height: Option<u64>,
     pub remote_tip: Option<String>,
+    /// The work the peer last stated for its tip, at the start of a session.
+    pub remote_cumulative_work: Option<String>,
+    /// When it stated that, in unix seconds.
+    pub remote_cumulative_work_at: Option<u64>,
     /// The tip this peer advertises builds on a block this node knows is
-    /// invalid; its height is not a sign that this node is behind.
+    /// invalid, or the peer is on a branch this node refuses below its
+    /// locked block; its height is not a sign that this node is behind.
     pub on_invalid_chain: bool,
+    /// The work above was stated for a tip on a branch this node refuses
+    /// below its locked block: a block was refused in a session in which
+    /// the peer stated that same tip.
+    pub remote_work_on_refused_branch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -2674,15 +2704,22 @@ struct PeerObservationRecord {
     active_connections: usize,
     remote_height: Option<u64>,
     remote_tip: Option<[u8; 32]>,
+    /// The work the peer last stated for its tip, when, and the tip.
+    remote_work: Option<(peer::ChainWork, u64, [u8; 32])>,
     /// An advertised tip that was found to build on a known-invalid block.
     invalid_tip: Option<[u8; 32]>,
+    /// A block of the peer's was refused below this node's locked block, and
+    /// it has not since advertised a tip on a chain that holds that block.
+    /// The tip is the one it stated in the session of the last refusal.
+    below_lock_floor: Option<[u8; 32]>,
     sync_cursor: Option<[u8; 32]>,
     relay_cursor: Option<[u8; 32]>,
 }
 
 impl PeerObservationRecord {
     fn on_invalid_chain(&self) -> bool {
-        self.invalid_tip.is_some() && self.invalid_tip == self.remote_tip
+        self.below_lock_floor.is_some()
+            || (self.invalid_tip.is_some() && self.invalid_tip == self.remote_tip)
     }
 }
 
@@ -4065,6 +4102,8 @@ pub struct Node {
     record_count: u64,
     /// Opt-in proof pruning: full blocks kept below the tip, if enabled.
     prune_keep_blocks: Option<u64>,
+    /// Block locks, when this node uses them; see [`lock_floor`].
+    locks: Option<lock_floor::NodeLocks>,
     mempool: BTreeMap<[u8; 32], MempoolEntry>,
     mempool_bytes: usize,
     /// Active exchange-withdrawal reservations, bound to the exact unsigned
@@ -4200,6 +4239,9 @@ struct BlockIndex {
     /// Chain state at the newest pruned block, when the log is pruned. State
     /// reconstruction starts here; blocks below it carry no proof.
     anchor: Option<Arc<PruneAnchor>>,
+    /// The locked block the active chain stands on, if any. Fork choice
+    /// never leaves the chain at or below it; see [`lock_floor`].
+    lock_floor: Option<block_lock::LockPlace>,
 }
 
 /// The newest pruned block and the chain state after it.
@@ -4353,6 +4395,7 @@ impl BlockIndex {
             addresses: explorer_address_index::AddressHistoryIndex::default(),
             active_chain: vec![genesis],
             anchor: None,
+            lock_floor: None,
             active_work: U512::zero(),
         }
     }
@@ -6127,6 +6170,7 @@ impl Node {
             chain_revision,
             record_count: replay.record_count,
             prune_keep_blocks: None,
+            locks: None,
             mempool: BTreeMap::new(),
             mempool_bytes: 0,
             exchange_withdrawal_reservations: HashMap::new(),
@@ -6197,6 +6241,7 @@ impl Node {
             history_verified,
             "startup: node open"
         );
+        node.enable_network_block_locks()?;
         Ok(node)
     }
 
@@ -6610,6 +6655,7 @@ impl Node {
             history_scrub_complete: self.history_scrub.complete,
             history_scrub_verified_records: self.history_scrub.verified_records,
             work_rule: self.work_rule_status(),
+            block_locks: self.block_locks_status(),
             peers: self.peer_observations(),
         })
     }
@@ -6635,6 +6681,7 @@ impl Node {
         remote_tip: [u8; 32],
         now: u64,
     ) {
+        let on_lock_floor = self.stands_on_lock_floor(remote_tip);
         let Some(record) = self.peer_observation_mut(direction, address, now) else {
             return;
         };
@@ -6644,6 +6691,9 @@ impl Node {
         record.successful_sessions = record.successful_sessions.saturating_add(1);
         record.remote_height = Some(remote_height);
         record.remote_tip = Some(remote_tip);
+        if on_lock_floor {
+            record.below_lock_floor = None;
+        }
     }
 
     /// Notes that the tip a peer advertised builds on a block this node knows
@@ -6748,7 +6798,9 @@ impl Node {
                     active_connections: 0,
                     remote_height: None,
                     remote_tip: None,
+                    remote_work: None,
                     invalid_tip: None,
+                    below_lock_floor: None,
                     sync_cursor: None,
                     relay_cursor: None,
                 }),
@@ -6777,6 +6829,11 @@ impl Node {
                 active_connections: record.active_connections,
                 remote_height: record.remote_height,
                 remote_tip: record.remote_tip.map(hex::encode),
+                remote_cumulative_work: record.remote_work.map(|(work, _, _)| hex::encode(work.0)),
+                remote_cumulative_work_at: record.remote_work.map(|(_, at, _)| at),
+                remote_work_on_refused_branch: record
+                    .remote_work
+                    .is_some_and(|(_, _, tip)| record.below_lock_floor == Some(tip)),
                 on_invalid_chain: record.on_invalid_chain(),
             })
             .collect();
@@ -8438,6 +8495,9 @@ impl Node {
         if self.storage_faulted {
             return Err(NodeError::StorageFaulted);
         }
+        if self.lock_target_pending() {
+            return Err(NodeError::LockTargetPending);
+        }
         let transactions: Vec<_> = self
             .mempool
             .values()
@@ -8738,6 +8798,7 @@ impl Node {
                 NodeError::CachedInvalidBlock(block_id)
             });
         }
+        self.lock_floor_preflight(block)?;
         if !matches!(
             self.profile.proof,
             ProofProfile::ProductionV3
@@ -9255,6 +9316,7 @@ impl Node {
         if self.storage_faulted {
             return Err(NodeError::StorageFaulted);
         }
+        self.lock_floor_preflight(&block)?;
         let granted = self.require_work_verdict(&block)?;
         let previous_tip = self.state.tip();
         let confirmed_txids: HashSet<_> =
@@ -9449,6 +9511,7 @@ impl Node {
                     );
                     self.save_prune_candidate(false);
                 }
+                self.follow_lock_after_commit();
                 // Keep the authenticated fast-start state current while the
                 // node is running, including after nonwinning side-branch
                 // appends that change the retained log but not the active tip.
@@ -11285,7 +11348,7 @@ fn is_local_only_rpc_target(target: &str) -> bool {
     let path = target.split_once('?').map_or(target, |(path, _)| path);
     matches!(
         path,
-        "/v1/wallet" | "/v1/mine" | "/v1/transaction" | "/v1/block"
+        "/v1/wallet" | "/v1/mine" | "/v1/transaction" | "/v1/block" | "/v1/lock-votes"
     ) || path.starts_with("/v1/wallet/")
 }
 
@@ -11509,10 +11572,62 @@ fn route_rpc_request_inner(request: RpcRequest, node: &mut Node) -> RpcResponse 
                 Ok(template) => {
                     RpcResponse::json(200, "OK", template_json(&template, node.profile))
                 }
-                Err(NodeError::StorageFaulted) => {
-                    RpcResponse::json_error(503, "Service Unavailable", NodeError::StorageFaulted)
+                Err(error @ (NodeError::StorageFaulted | NodeError::LockTargetPending)) => {
+                    RpcResponse::json_error(503, "Service Unavailable", error)
                 }
                 Err(error) => RpcResponse::json_error(422, "Unprocessable Content", error),
+            }
+        }
+        ("POST", "/v1/lock-votes") => {
+            if !has_octet_stream_content_type(request.content_type.as_deref()) {
+                return RpcResponse::json_error(
+                    415,
+                    "Unsupported Media Type",
+                    "Content-Type must be application/octet-stream",
+                );
+            }
+            let votes: Result<Vec<_>, _> = request
+                .body
+                .chunks(block_lock::LOCK_VOTE_BYTES)
+                .map(block_lock::LockVote::decode)
+                .collect();
+            let votes = match votes {
+                Ok(votes) if !votes.is_empty() => votes,
+                _ => {
+                    return RpcResponse::json_error(
+                        400,
+                        "Bad Request",
+                        "the body must be one or more whole lock votes",
+                    );
+                }
+            };
+            // A signer hands a vote over only while it is young, and it
+            // shares this machine's clock. A vote that was held up on the
+            // way here, or dated by another clock, is not taken.
+            let young = unix_time_seconds()
+                .is_ok_and(|now| votes.iter().all(|vote| vote.may_be_handed_over_at(now)));
+            if !young {
+                return RpcResponse::json_error(
+                    409,
+                    "Conflict",
+                    "a vote's time is not within the seconds a signer has to hand it over",
+                );
+            }
+            match node.submit_lock_votes(&votes) {
+                Ok(added) => RpcResponse::json(
+                    200,
+                    "OK",
+                    json!({
+                        "kept": added.kept,
+                        "refused": added.refused,
+                        "double_votes": added.double_votes.len(),
+                        "block_locks": node.block_locks_status(),
+                    }),
+                ),
+                Err(error @ NodeError::BlockLocksOff) => {
+                    RpcResponse::json_error(404, "Not Found", error)
+                }
+                Err(error) => RpcResponse::node_error(error),
             }
         }
         ("POST", "/v1/transaction") => {
@@ -12023,9 +12138,13 @@ fn read_rpc_request_body(
     })
 }
 
+/// Lock votes one `/v1/lock-votes` request may carry: a signer hands in one.
+const MAX_RPC_LOCK_VOTES: usize = 16;
+
 fn rpc_body_limit(method: &str, target: &str, network_id: [u8; 32]) -> usize {
     match (method, target) {
         ("POST", "/v1/transaction") => MAX_TRANSACTION_BYTES,
+        ("POST", "/v1/lock-votes") => MAX_RPC_LOCK_VOTES * block_lock::LOCK_VOTE_BYTES,
         ("POST", "/") => EXCHANGE_RPC_JSON_BODY_LIMIT,
         ("POST", "/v1/wallet/send" | "/v1/wallet/consolidate") => WALLET_JSON_BODY_LIMIT,
         ("POST", "/v1/block") => max_block_bytes_for_network(network_id),
@@ -13584,15 +13703,40 @@ fn replay_log_into(
     // The traversal above visits forks in tree order. The active chain is
     // chosen by deciding the records again in the order they were appended,
     // as the running node decided them.
+    // A node that stood on a locked block is put back on that block's chain:
+    // from the tip its lock store names while the log still matches it, by
+    // deciding the records stored since; otherwise from the locked block
+    // itself, by deciding every record.
+    let lock_start = lock_floor::read_lock_start(data_dir, &params.network_id)
+        .filter(|start| index.blocks.contains_key(&start.floor.1));
+    let (seed, decided_from) = match lock_start {
+        Some(start) => {
+            // For this choice only: the floor holds once locks are turned on.
+            index.lock_floor = Some(start.floor);
+            let anchor = start.anchor;
+            usize::try_from(anchor.records)
+                .ok()
+                .filter(|count| {
+                    count
+                        .checked_sub(1)
+                        .and_then(|last| scanned.records.get(last))
+                        .is_some_and(|last| last.complete_digest == anchor.last_record_digest)
+                        && index.ancestor_at_height(anchor.tip, start.floor.0).ok()
+                            == Some(start.floor.1)
+                })
+                .map_or((start.floor.1, 0), |count| (anchor.tip, count))
+        }
+        None => (root, 0),
+    };
     late_branch::select_active_chain(
         index,
-        root,
-        scanned
-            .records
+        seed,
+        scanned.records[decided_from..]
             .iter()
             .filter(|record| record.version != BlockRecordVersion::Pruned)
             .map(|record| record.block_id),
     )?;
+    index.lock_floor = None;
     let winning_tip = index
         .active_chain
         .last()

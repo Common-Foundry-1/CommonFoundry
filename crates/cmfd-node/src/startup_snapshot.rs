@@ -454,16 +454,32 @@ fn load_slot(
     // arrived, so the records are decided again in log order, as a full
     // replay decides them. A state saved by a release that chose by work
     // alone is at the first block with the most work and is kept as it is.
-    late_branch::select_active_chain(&mut index, fork_choice_start, fork_choice_records)?;
-    if index.active_chain.last() != Some(&state.tip()) {
-        if state.tip() != winning_tip {
-            return Err(NodeError::CorruptLog(
-                "startup snapshot state does not match fork choice".to_owned(),
-            ));
-        }
+    // A node standing on a locked block holds that block's chain, which
+    // deciding the records again need not give. This state is bound to the
+    // whole log, so it names the tip the node was on.
+    let lock_floor = crate::lock_floor::read_lock_start(data_dir, &params.network_id)
+        .map(|start| start.floor)
+        .filter(|(height, block_id)| {
+            index.ancestor_at_height(state.tip(), *height).ok() == Some(*block_id)
+        });
+    if lock_floor.is_some() {
         index.active_chain = vec![index.genesis];
-        index.active_chain.extend(index.path_to(winning_tip)?);
-        index.active_work = winning_work;
+        index.active_chain.extend(index.path_to(state.tip())?);
+        index.active_work = index.work_at(state.tip()).ok_or_else(|| {
+            NodeError::CorruptLog("startup snapshot state is at an absent block".to_owned())
+        })?;
+    } else {
+        late_branch::select_active_chain(&mut index, fork_choice_start, fork_choice_records)?;
+        if index.active_chain.last() != Some(&state.tip()) {
+            if state.tip() != winning_tip {
+                return Err(NodeError::CorruptLog(
+                    "startup snapshot state does not match fork choice".to_owned(),
+                ));
+            }
+            index.active_chain = vec![index.genesis];
+            index.active_chain.extend(index.path_to(winning_tip)?);
+            index.active_work = winning_work;
+        }
     }
     validate_active_state(&state, &index)?;
     // Cached transaction locations are hints: every lookup reads and

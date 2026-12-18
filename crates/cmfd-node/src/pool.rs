@@ -5120,7 +5120,15 @@ fn rotate_if_tip_changed(shared: &Arc<SharedServer>) -> Result<bool, PoolError> 
         if state.current.wire.challenge.previous_block == tip {
             false
         } else {
-            let mining = node.build_mining_job(shared.block_destination, unix_time_seconds()?)?;
+            let mining = match node.build_mining_job(shared.block_destination, unix_time_seconds()?)
+            {
+                Ok(mining) => mining,
+                // The node is switching to a locked block and hands out no
+                // work until it has. The old job stays, and its shares are
+                // stale.
+                Err(NodeError::LockTargetPending) => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
             debug_assert_eq!(mining.challenge().previous_block, tip);
             let sequence = state.next_job_sequence;
             state.next_job_sequence = state.next_job_sequence.wrapping_add(1);
@@ -8217,6 +8225,41 @@ mod tests {
         config.allow_address_only_payouts = allow_address_only_payouts;
         let server = spawn_pool_server(Arc::clone(&node), config).unwrap();
         (root, server, node, pin)
+    }
+
+    #[test]
+    fn a_node_switching_to_a_locked_block_keeps_the_old_job_until_it_has_it() {
+        use crate::lock_floor_tests::{block_time, mine, rules, votes};
+
+        let (_root, server, node, _pin) = server("lock-target");
+        let genesis = server.current_job().unwrap().challenge.previous_block;
+        let locked = {
+            // One hold of the node, so the listener sees the new tip only
+            // once the node is already waiting for the locked block.
+            let mut node = node.lock().unwrap();
+            node.enable_block_locks(rules()).unwrap();
+            let tip = mine(&node, genesis, 0x11);
+            let locked = mine(&node, genesis, 0x21);
+            node.submit_block(tip, block_time(1)).unwrap();
+            let cast = votes(&node, [1, 2], 1, locked.block_id());
+            node.submit_lock_votes(&cast).unwrap();
+            assert!(node.lock_target_pending());
+            locked
+        };
+        // The tip moved, but the node hands out no work: the job stays.
+        assert!(!rotate_if_tip_changed(&server.shared).unwrap());
+        let job = server.current_job().unwrap();
+        assert_eq!(job.challenge.previous_block, genesis);
+
+        let locked_id = locked.block_id();
+        node.lock()
+            .unwrap()
+            .submit_block(locked, block_time(1))
+            .unwrap();
+        rotate_if_tip_changed(&server.shared).unwrap();
+        let job = server.current_job().unwrap();
+        assert_eq!(job.challenge.previous_block, locked_id);
+        server.stop().unwrap();
     }
 
     #[test]

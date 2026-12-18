@@ -1566,6 +1566,14 @@ impl Node {
         self.work_gate.as_ref().is_some_and(WorkGate::halted)
     }
 
+    /// Whether the release checkpoint pins another block than `block_id` at
+    /// `height`, so that this node can never store it.
+    pub(crate) fn conflicts_with_work_checkpoint(&self, height: u64, block_id: [u8; 32]) -> bool {
+        self.work_gate
+            .as_ref()
+            .is_some_and(|gate| gate.rule.conflicts_with_canonical_list(height, block_id))
+    }
+
     /// Replaces the compiled work rule, or removes it with `None`. Blocks are
     /// then checked against `rule`, reading reference proofs' claims too, so
     /// Devnet can exercise admission. Tests and local qualification only.

@@ -903,6 +903,9 @@ impl super::Node {
             );
             limit = unverified.saturating_sub(1);
         }
+        if let Some(lock_limit) = self.lock_prune_limit(tip_height) {
+            limit = limit.min(lock_limit);
+        }
         let floor = self.prune_height().unwrap_or(0);
         let mut chosen = None;
         for height in list_candidates(&self.data_dir).into_iter().rev() {
@@ -1149,6 +1152,8 @@ impl super::Node {
         self.transaction_scan_marks.clear();
         self.remember_active_branch_checkpoint(true);
         let _ = self.persist_startup_snapshot();
+        // The log was rewritten: the lock store names the records it holds now.
+        self.persist_locks();
         // The new file was written from authenticated reads, so it counts as
         // verified history; work planned against the old file restarts. Hint
         // address entries from an older index cache still need the scrub to

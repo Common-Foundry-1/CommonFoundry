@@ -41,6 +41,9 @@ serde.workspace = true
 serde_json.workspace = true
 same-file = { workspace = true, optional = true }
 
+[dev-dependencies]
+k256.workspace = true
+
 [[bin]]
 name = "cmfd-miner"
 path = "src/main.rs"

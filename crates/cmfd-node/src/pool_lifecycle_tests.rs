@@ -73,6 +73,7 @@ fn payout_mempool_conflict_preserves_reservation_and_exact_transaction_on_restar
                     created_at: None,
                     confirmed_at: None,
                     absent_through: None,
+                    spent_input: None,
                 },
             );
             Ok(())

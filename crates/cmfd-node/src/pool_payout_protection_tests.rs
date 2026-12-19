@@ -121,6 +121,7 @@ fn protection_request(report: &PoolPayoutProtectionReport) -> PoolPayoutReconcil
         expected_ledger_generation: report.ledger_generation,
         fee_atoms: 1,
         operator_note: "Reconciled fixture funding without altering miner credits".into(),
+        release_spent_payments: Vec::new(),
     }
 }
 
@@ -337,6 +338,7 @@ fn payout_hold_is_scoped_and_wallet_planner_keeps_signed_inputs_reserved() {
                     created_at: None,
                     confirmed_at: None,
                     absent_through: None,
+                    spent_input: None,
                 },
             );
             Ok(())
@@ -514,6 +516,7 @@ fn legacy_abandoned_signatures_are_held_and_never_automatically_replaced() {
                     created_at: None,
                     confirmed_at: None,
                     absent_through: None,
+                    spent_input: None,
                 },
             );
             Ok(())
@@ -573,6 +576,7 @@ fn payout_hold_lifts_itself_once_the_payout_is_confirmed_deep_enough() {
                         created_at: None,
                         confirmed_at: None,
                         absent_through: None,
+                        spent_input: None,
                     },
                 );
                 Ok(())
@@ -701,6 +705,7 @@ fn pending_protection_payments(
                         }),
                         confirmed_at: None,
                         absent_through: None,
+                        spent_input: None,
                     },
                 );
                 Ok(())
@@ -1113,6 +1118,7 @@ fn payout_transaction_locations_round_trip_and_stay_absent_from_legacy_bytes() {
             height: 40,
             block_id: [0x40; 32],
         }),
+        spent_input: None,
     };
     let restored: PayoutTransactionRecord =
         serde_json::from_slice(&serde_json::to_vec(&located).unwrap()).unwrap();
@@ -1161,6 +1167,7 @@ fn payout_transaction_locations_round_trip_and_stay_absent_from_legacy_bytes() {
     assert!(!payload.contains("created_at"));
     assert!(!payload.contains("confirmed_at"));
     assert!(!payload.contains("absent_through"));
+    assert!(!payload.contains("spent_input"));
 }
 
 #[test]
@@ -1203,6 +1210,7 @@ fn unmined_payouts_are_absent_through_the_tip_and_looked_up_above_it_next() {
                         created_at,
                         confirmed_at: None,
                         absent_through: None,
+                        spent_input: None,
                     },
                 );
                 Ok(())
@@ -1303,6 +1311,7 @@ fn reorganized_lookup_bounds_fall_back_to_the_fork_point() {
                         created_at: None,
                         confirmed_at,
                         absent_through: None,
+                        spent_input: None,
                     },
                 );
                 Ok(())
@@ -1364,4 +1373,361 @@ fn reorganized_lookup_bounds_fall_back_to_the_fork_point() {
     let state = ledger.state.lock().unwrap();
     validate_ledger(&state).unwrap();
     assert!(state.payout_protection.is_empty());
+}
+
+/// A pool with one prepared signed payment of 120 to `recipient` whose
+/// reserved input a same-key wallet consolidation spent, mined one block deep.
+struct SpentPaymentFixture {
+    node: Node,
+    data: PathBuf,
+    owner: [u8; 32],
+    recipient: [u8; 32],
+    signed: Transaction,
+    consolidation: Transaction,
+}
+
+impl SpentPaymentFixture {
+    fn new(root: &TestRoot) -> Self {
+        let data = root.path().join("node");
+        let node = Node::open_with_profile(&data, crate::DEVNET_PROFILE).unwrap();
+        let owner = node.wallet_destination();
+        let mut fixture = Self {
+            node,
+            data,
+            owner,
+            recipient: test_payout_signer().payout(),
+            signed: Transaction {
+                network_id: [0; 32],
+                version: TRANSACTION_VERSION,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+            },
+            consolidation: Transaction {
+                network_id: [0; 32],
+                version: TRANSACTION_VERSION,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+            },
+        };
+        fixture.mine(COINBASE_MATURITY + 2);
+        let (signed, _) = fixture
+            .node
+            .prepare_dev_wallet_payment(fixture.recipient, 120, 1)
+            .unwrap();
+        fixture.journal(fixture.recipient, 120, signed.clone(), 1);
+        // The consolidation spends the payment's reserved input and confirms:
+        // the signature can no longer confirm on this chain.
+        let (consolidation, _) = fixture
+            .node
+            .prepare_dev_wallet_payment(owner, 131, 1)
+            .unwrap();
+        assert_eq!(consolidation.inputs[0].previous, signed.inputs[0].previous);
+        fixture
+            .node
+            .submit_transaction(consolidation.clone())
+            .unwrap();
+        fixture.mine(1);
+        fixture.signed = signed;
+        fixture.consolidation = consolidation;
+        fixture
+    }
+
+    /// Mines at the target spacing, so difficulty stays put however many
+    /// blocks a test needs.
+    fn mine(&mut self, blocks: u64) {
+        for _ in 0..blocks {
+            let timestamp = crate::DEVNET_GENESIS_TIMESTAMP + self.node.state.next_height() * 60;
+            self.node.mine_once(self.owner, timestamp, 10_000).unwrap();
+        }
+    }
+
+    /// Credits `payout` and journals `transaction` as its prepared payment.
+    fn journal(&self, payout: [u8; 32], amount: u64, transaction: Transaction, session: u64) {
+        let ledger = protection_ledger(&self.node);
+        register_session(&ledger, session, format!("worker{session}"), payout).unwrap();
+        credit_accepted_share(&ledger, session, amount).unwrap();
+        ledger
+            .transaction(|state| {
+                state.payout_transactions.insert(
+                    transaction.txid(),
+                    PayoutTransactionRecord {
+                        payout,
+                        amount_atoms: amount,
+                        fee_atoms: 1,
+                        transaction: transaction.clone(),
+                        state: PoolPayoutTransactionState::Prepared,
+                        confirmations: 0,
+                        created_at: Some(PayoutTransactionLocation {
+                            height: self.node.state.next_height() - 1,
+                            block_id: self.node.state.tip(),
+                        }),
+                        confirmed_at: None,
+                        absent_through: None,
+                        spent_input: None,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn signed_payout_with_an_input_spent_on_chain_is_released_only_at_settlement_depth() {
+    let root = TestRoot::new("payout-spent-input-release");
+    let mut fixture = SpentPaymentFixture::new(&root);
+    let (recipient, owner) = (fixture.recipient, fixture.owner);
+    let signed = fixture.signed.clone();
+    let consolidation = fixture.consolidation.clone();
+    let txid = signed.txid();
+    let shallow = inspect_pool_payout_protection(&mut fixture.node, 1).unwrap();
+    assert_eq!(shallow.protection.unresolved_incidents.len(), 1);
+    assert_eq!(
+        shallow.protection.unresolved_incidents[0].reason,
+        "missing_payout_funding"
+    );
+    assert_eq!(shallow.protection.affected_payouts, vec![hex::encode(recipient)]);
+    assert_eq!(shallow.blocking_signed_transactions, vec![hex::encode(txid)]);
+    assert_eq!(shallow.spent_payout_inputs.len(), 1);
+    let spent = &shallow.spent_payout_inputs[0];
+    assert_eq!(spent.payout_txid, hex::encode(txid));
+    assert_eq!(spent.input_txid, hex::encode(signed.inputs[0].previous.txid));
+    assert_eq!(spent.input_index, signed.inputs[0].previous.index);
+    assert_eq!(spent.spender_txid, hex::encode(consolidation.txid()));
+    assert_eq!(spent.spent_height, fixture.node.state.next_height() - 1);
+    assert_eq!(spent.confirmations, 1);
+    assert!(!spent.releasable);
+
+    // Without naming it the refusal points at the release; a shallow spend
+    // is refused even when named.
+    let refused = reconcile_pool_payout_protection(&mut fixture.node, protection_request(&shallow))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(refused.contains("--release-spent-payment"), "{refused}");
+    let mut release = protection_request(&shallow);
+    release.release_spent_payments = vec![txid];
+    assert!(reconcile_pool_payout_protection(&mut fixture.node, release).is_err());
+
+    // One block short of the archive depth is still refused.
+    fixture.mine(POOL_LEDGER_RETIRE_CONFIRMATIONS - 2);
+    let almost = inspect_pool_payout_protection(&mut fixture.node, 1).unwrap();
+    assert_eq!(
+        almost.spent_payout_inputs[0].confirmations,
+        POOL_LEDGER_RETIRE_CONFIRMATIONS - 1
+    );
+    assert!(!almost.spent_payout_inputs[0].releasable);
+    let mut release = protection_request(&almost);
+    release.release_spent_payments = vec![txid];
+    assert!(reconcile_pool_payout_protection(&mut fixture.node, release).is_err());
+
+    fixture.mine(1);
+    let mut node = fixture.node;
+    let deep = inspect_pool_payout_protection(&mut node, 1).unwrap();
+    assert_eq!(
+        deep.spent_payout_inputs[0].confirmations,
+        POOL_LEDGER_RETIRE_CONFIRMATIONS
+    );
+    assert!(deep.spent_payout_inputs[0].releasable);
+    assert!(reconcile_pool_payout_protection(&mut node, protection_request(&deep)).is_err());
+    let mut wrong = protection_request(&deep);
+    wrong.release_spent_payments = vec![txid, [0x5a; 32]];
+    assert!(reconcile_pool_payout_protection(&mut node, wrong).is_err());
+    let mut stale = protection_request(&deep);
+    stale.release_spent_payments = vec![txid];
+    stale.expected_ledger_generation -= 1;
+    assert!(reconcile_pool_payout_protection(&mut node, stale).is_err());
+
+    let mut release = protection_request(&deep);
+    release.release_spent_payments = vec![txid];
+    let released = reconcile_pool_payout_protection(&mut node, release).unwrap();
+    assert!(!released.protection.requires_reconciliation);
+    assert!(released.protection.affected_payouts.is_empty());
+    assert!(released.blocking_signed_transactions.is_empty());
+    assert!(released.spent_payout_inputs.is_empty());
+    assert!(
+        released.reserved_payout_inputs.is_empty(),
+        "a spent signature reserves no inputs"
+    );
+    assert_eq!(released.outstanding_credit_atoms, "120");
+    assert!(node.mempool.is_empty(), "operator command must not send a payment");
+    {
+        let ledger = protection_ledger(&node);
+        let state = ledger.state.lock().unwrap();
+        validate_ledger(&state).unwrap();
+        let record = &state.payout_transactions[&txid];
+        assert_eq!(record.state, PoolPayoutTransactionState::InputsSpent);
+        let proof = record.spent_input.unwrap();
+        assert_eq!(proof.input, signed.inputs[0].previous);
+        assert_eq!(proof.spender_txid, consolidation.txid());
+        assert_eq!(proof.confirmations, POOL_LEDGER_RETIRE_CONFIRMATIONS);
+        assert_eq!(payout_available_atoms(&state, recipient).unwrap(), 120);
+        let mut forged = state.clone();
+        forged.payout_transactions.get_mut(&txid).unwrap().spent_input = None;
+        assert!(validate_ledger(&forged).is_err());
+        let mut forged = state.clone();
+        forged
+            .payout_transactions
+            .get_mut(&txid)
+            .unwrap()
+            .spent_input
+            .as_mut()
+            .unwrap()
+            .confirmations = POOL_LEDGER_RETIRE_CONFIRMATIONS - 1;
+        assert!(validate_ledger(&forged).is_err());
+    }
+
+    // The release survives a restart and later refreshes; the next run pays
+    // the credit once, with a new signature on unspent inputs.
+    drop(node);
+    let mut node = Node::open_with_profile(&fixture.data, crate::DEVNET_PROFILE).unwrap();
+    let restarted = inspect_pool_payout_protection(&mut node, 1).unwrap();
+    assert!(!restarted.protection.requires_reconciliation);
+    let node = Arc::new(Mutex::new(node));
+    let (cert, key, _) = certificate(&root);
+    let mut config = PoolServerConfig::devnet(
+        "127.0.0.1:0".parse().unwrap(),
+        fs::read(cert).unwrap(),
+        fs::read(key).unwrap(),
+        owner,
+    );
+    config.ledger_directory = Some(fixture.data.join("pool-ledger"));
+    config.payout_policy = Some(PoolPayoutPolicy {
+        minimum_payout_atoms: 100,
+        fee_atoms: 1,
+    });
+    let server = spawn_pool_server(Arc::clone(&node), config).unwrap();
+    for _ in 0..3 {
+        reconcile_pool_payouts(&server.shared, true).unwrap();
+    }
+    let paid = server.ledger_snapshot().unwrap();
+    assert_eq!(paid.payout_transactions.len(), 2);
+    let old = paid
+        .payout_transactions
+        .iter()
+        .find(|p| p.txid == hex::encode(txid))
+        .unwrap();
+    assert_eq!(old.state, "inputs_spent");
+    let new = paid
+        .payout_transactions
+        .iter()
+        .find(|p| p.txid != hex::encode(txid))
+        .unwrap();
+    assert_eq!(new.state, "broadcast");
+    assert_eq!(new.amount_atoms, 120);
+    assert_eq!(paid.payouts[0].reserved_payout_atoms, 120);
+    assert!(!paid.payouts[0].payout_on_hold);
+    assert_eq!(node.lock().unwrap().mempool.len(), 1);
+    server.stop().unwrap();
+
+    // Should the block holding the spend ever leave the active chain, the
+    // released signature may be valid again: the recipient is held, and the
+    // hold lifts by itself once the spend is back on the active chain.
+    let mut node = node.lock().unwrap();
+    let ledger = protection_ledger(&node);
+    let recorded = snapshot_ledger(&ledger).unwrap();
+    let proof = ledger.state.lock().unwrap().payout_transactions[&txid]
+        .spent_input
+        .unwrap();
+    ledger
+        .transaction(|state| {
+            let spent = state
+                .payout_transactions
+                .get_mut(&txid)
+                .unwrap()
+                .spent_input
+                .as_mut()
+                .unwrap();
+            spent.spent_at.block_id = [0x6b; 32];
+            Ok(())
+        })
+        .unwrap();
+    payout_protection::refresh_payment_states(&ledger, &mut node).unwrap();
+    let reorganized = snapshot_ledger(&ledger).unwrap();
+    assert_eq!(reorganized.payout_protection.unresolved_incidents.len(), 1);
+    assert_eq!(
+        reorganized.payout_protection.unresolved_incidents[0].reason,
+        "released_spend_reorganized"
+    );
+    assert!(reorganized.payouts[0].payout_on_hold);
+    payout_protection::auto_resolve(&ledger, &node, 1).unwrap();
+    assert!(snapshot_ledger(&ledger).unwrap().payout_protection.requires_reconciliation);
+    ledger
+        .transaction(|state| {
+            state
+                .payout_transactions
+                .get_mut(&txid)
+                .unwrap()
+                .spent_input = Some(proof);
+            Ok(())
+        })
+        .unwrap();
+    payout_protection::auto_resolve(&ledger, &node, 1).unwrap();
+    let restored = snapshot_ledger(&ledger).unwrap();
+    assert!(!restored.payout_protection.requires_reconciliation);
+    assert!(!restored.payouts[0].payout_on_hold);
+    assert_eq!(
+        restored.payout_transactions.len(),
+        recorded.payout_transactions.len()
+    );
+    validate_ledger(&ledger.state.lock().unwrap()).unwrap();
+}
+
+#[test]
+fn release_refuses_unproven_blockers_and_leaves_the_ledger_unchanged() {
+    let root = TestRoot::new("payout-spent-input-refusals");
+    let mut fixture = SpentPaymentFixture::new(&root);
+    let txid = fixture.signed.txid();
+    // A second payment whose input's funding is not on the active chain, as
+    // after a reorganization dropped it: its input is absent, but nothing
+    // spent it, so it could return. No proof, no release.
+    let other = PoolPayoutSigner::new(SigningKey::from_slice(&[0x75; 32]).unwrap()).payout();
+    let mut unfunded = fixture.signed.clone();
+    unfunded.inputs[0].previous = OutPoint {
+        txid: [0x77; 32],
+        index: 0,
+    };
+    unfunded.outputs[0].lock = OutputLock::Key(other);
+    unfunded.outputs.truncate(1);
+    fixture.journal(other, 120, unfunded.clone(), 2);
+    fixture.mine(POOL_LEDGER_RETIRE_CONFIRMATIONS - 1);
+    let mut node = fixture.node;
+    let report = inspect_pool_payout_protection(&mut node, 1).unwrap();
+    let mut blocking = report.blocking_signed_transactions.clone();
+    blocking.sort();
+    let mut expected = vec![hex::encode(txid), hex::encode(unfunded.txid())];
+    expected.sort();
+    assert_eq!(blocking, expected);
+    assert_eq!(report.spent_payout_inputs.len(), 1);
+    assert_eq!(report.spent_payout_inputs[0].payout_txid, hex::encode(txid));
+    assert!(report.spent_payout_inputs[0].releasable);
+    assert_eq!(report.protection.unresolved_incidents.len(), 2);
+
+    let mut releasable_only = protection_request(&report);
+    releasable_only.release_spent_payments = vec![txid];
+    let refused = reconcile_pool_payout_protection(&mut node, releasable_only)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(refused.contains(&hex::encode(unfunded.txid())), "{refused}");
+    let mut both = protection_request(&report);
+    both.release_spent_payments = vec![txid, unfunded.txid()];
+    let refused = reconcile_pool_payout_protection(&mut node, both)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(refused.contains(&hex::encode(unfunded.txid())), "{refused}");
+
+    let after = inspect_pool_payout_protection(&mut node, 1).unwrap();
+    assert_eq!(after.ledger_generation, report.ledger_generation);
+    assert_eq!(after.protection, report.protection);
+    let ledger = protection_ledger(&node);
+    let state = ledger.state.lock().unwrap();
+    assert!(
+        state
+            .payout_transactions
+            .values()
+            .all(|record| record.state == PoolPayoutTransactionState::Prepared
+                && record.spent_input.is_none())
+    );
 }

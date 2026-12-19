@@ -1,5 +1,6 @@
 {
   "accepted_height": "number",
+  "block_locks": "null",
   "bounded_reference_mining": "bool",
   "consensus_fingerprint": "string",
   "cumulative_work": "string",

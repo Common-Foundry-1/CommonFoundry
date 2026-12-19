@@ -12,6 +12,7 @@ use clap::{Parser, Subcommand};
 use cmfd_consensus::forgematrix::target_with_leading_zero_bits;
 #[cfg(feature = "production-v4-testnet")]
 use cmfd_node::RCNET1_PROFILE;
+use cmfd_node::block_lock::{LOCK_WINDOW_SECS, LockRules};
 use cmfd_node::exchange_acl_qualification::{qualify_fixture, qualify_installed_host};
 use cmfd_node::exchange_custody_tools::{
     ArchiveRestoreVerifyConfig, CanceledArchiveApplyConfig, CanceledArchivePlanConfig,
@@ -75,10 +76,11 @@ use cmfd_node::wallet_backup::{
 };
 use cmfd_node::{
     COMPILED_NETWORK_PROFILE, DEFAULT_DATA_DIR, DEFAULT_MINING_ATTEMPTS, ExchangeCustodyV3Config,
-    ExchangeWithdrawalSecurityConfig, Node, ProductionV4VerifierArtifacts, ProofProfile,
-    canonical_network_info_json_with_record, canonical_network_info_json_with_v4_artifacts,
-    compiled_production_v3_worker_sha256, parse_miner_destination, production_v3_package_layout,
-    production_v4_package_artifacts, spawn_rpc_server, unix_time_seconds,
+    ExchangeWithdrawalSecurityConfig, NetworkProfileKind, Node, ProductionV4VerifierArtifacts,
+    ProofProfile, canonical_network_info_json_with_record,
+    canonical_network_info_json_with_v4_artifacts, compiled_production_v3_worker_sha256,
+    parse_miner_destination, production_v3_package_layout, production_v4_package_artifacts,
+    spawn_rpc_server, unix_time_seconds,
 };
 use cmfd_proof_worker::{ProductionV3VerifierRecord, VerifierWorkerConfig};
 use serde_json::json;
@@ -257,8 +259,46 @@ struct Cli {
     /// Absolute external file containing the exchange-persisted withdrawal anchor.
     #[arg(long, global = true)]
     exchange_withdrawal_anchor_file: Option<PathBuf>,
+    /// Test networks only: the public key of a block-lock signer, as 64
+    /// hexadecimal characters. Give it once per signer, with the three
+    /// options below, the same on every node of the network.
+    #[arg(long = "trial-lock-signer", global = true, value_parser = parse_hex32)]
+    trial_lock_signers: Vec<[u8; 32]>,
+    /// Test networks only: how many signers must vote for a block to lock it.
+    #[arg(long, global = true)]
+    trial_lock_threshold: Option<usize>,
+    /// Test networks only: the first height at which a block can be locked.
+    #[arg(long, global = true)]
+    trial_lock_start_height: Option<u64>,
+    /// Test networks only: the height from which no block is locked.
+    #[arg(long, global = true)]
+    trial_lock_end_height: Option<u64>,
     #[command(subcommand)]
     command: Command,
+}
+
+/// The lock rules the `--trial-lock-*` options ask for on a network of
+/// `kind`, if any. They are given all together or not at all, and never on
+/// mainnet, whose rules come only with its release.
+fn trial_block_locks(cli: &Cli, kind: NetworkProfileKind) -> Result<Option<LockRules>, String> {
+    let signers = &cli.trial_lock_signers;
+    let numbers = (
+        cli.trial_lock_threshold,
+        cli.trial_lock_start_height,
+        cli.trial_lock_end_height,
+    );
+    if signers.is_empty() && numbers == (None, None, None) {
+        return Ok(None);
+    }
+    let (false, (Some(threshold), Some(start), Some(end))) = (signers.is_empty(), numbers) else {
+        return Err("the four --trial-lock options must be given together".to_owned());
+    };
+    if kind == NetworkProfileKind::Mainnet {
+        return Err("the --trial-lock options are for test networks".to_owned());
+    }
+    LockRules::new(signers.clone(), threshold, start, end, LOCK_WINDOW_SECS)
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(feature = "production-v4")]
@@ -582,6 +622,37 @@ enum Command {
         /// Output path for the secret key. Existing files are never overwritten.
         #[arg(long)]
         output: PathBuf,
+    },
+    /// Create a block-lock signer's key and its empty vote record in a new
+    /// directory (offline; no node or data directory). Prints the public
+    /// key.
+    LockSignerNew {
+        /// The directory to create. It must not exist yet.
+        #[arg(long)]
+        signer_dir: PathBuf,
+    },
+    /// Run a block-lock signer beside this machine's node. It votes for the
+    /// node's newest block when the signer rules allow.
+    LockSignerRun {
+        /// The directory `lock-signer-new` made.
+        #[arg(long)]
+        signer_dir: PathBuf,
+        /// The local interface of this machine's node.
+        #[arg(long, default_value_t = COMPILED_NETWORK_PROFILE.rpc_address())]
+        rpc: SocketAddr,
+        /// The address this machine's node dials another signer's node at,
+        /// as given to the node with --peer. Once per other signer.
+        #[arg(long = "signer-node", required = true)]
+        signer_nodes: Vec<SocketAddr>,
+        /// Seconds to wait before voting for a block that does not build on
+        /// this signer's last vote: from 30 to 35.
+        #[arg(long, default_value_t = cmfd_node::lock_signer::DEFAULT_WAIT_SECS)]
+        wait_secs: u64,
+        /// The vote record is lost or damaged. Move it away, then start with
+        /// this once: the signer begins a new record and stays silent until
+        /// the chain has grown ten blocks.
+        #[arg(long)]
+        lost_record: bool,
     },
     /// Print the destination (x-only public key) of an existing exchange key
     /// file, in hex and as a checksummed address.
@@ -1253,6 +1324,9 @@ fn run_command() -> Result<(), Box<dyn std::error::Error>> {
     }
     let cli = parse_cli()?;
     validate_exchange_withdrawal_cli(&cli)?;
+    if let Some(rules) = trial_block_locks(&cli, COMPILED_NETWORK_PROFILE.kind)? {
+        cmfd_node::set_trial_block_locks(rules);
+    }
     if matches!(
         &cli.command,
         Command::PoolPayoutStatus { .. } | Command::PoolPayoutReconcile { .. }
@@ -1319,6 +1393,41 @@ fn run_command() -> Result<(), Box<dyn std::error::Error>> {
             &conf,
             COMPILED_NETWORK_PROFILE.network_id,
             COMPILED_NETWORK_PROFILE.short_name(),
+        )?;
+        return Ok(());
+    }
+    if let Command::LockSignerNew { signer_dir } = &cli.command {
+        let public_key = cmfd_node::lock_signer::create_signer(signer_dir)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "status": "created",
+                "signer_dir": signer_dir,
+                "public_key": hex::encode(public_key),
+            }))?
+        );
+        return Ok(());
+    }
+    if let Command::LockSignerRun {
+        signer_dir,
+        rpc,
+        signer_nodes,
+        wait_secs,
+        lost_record,
+    } = &cli.command
+    {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        ctrlc::set_handler(move || stopped.store(true, Ordering::Release))?;
+        cmfd_node::lock_signer::run_signer(
+            cmfd_node::lock_signer::SignerConfig {
+                directory: signer_dir.clone(),
+                rpc: *rpc,
+                signer_nodes: signer_nodes.clone(),
+                wait_secs: *wait_secs,
+                lost_record: *lost_record,
+            },
+            &stop,
         )?;
         return Ok(());
     }
@@ -1952,6 +2061,9 @@ fn run_command() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::ExchangeWithdrawalKeygen { .. } => {
             unreachable!("withdrawal journal key generation exits before node initialization")
+        }
+        Command::LockSignerNew { .. } | Command::LockSignerRun { .. } => {
+            unreachable!("the lock signer exits before node initialization")
         }
         Command::ExchangeKeyNew { .. }
         | Command::ExchangeKeyShow { .. }
@@ -3418,6 +3530,8 @@ enum ValidatedTipWait {
 enum ValidatedTipProgress {
     /// The validated height, the tip height and the engine state.
     Lagging(u64, u64, &'static str),
+    /// The node is switching to a locked block and hands out no work.
+    LockTarget,
     Validated,
     Halted,
 }
@@ -3426,8 +3540,9 @@ enum ValidatedTipProgress {
 /// had its work checked here: a pool must not mine on a block it has not
 /// checked. Its P2P services are already open, so the node keeps following
 /// its peers meanwhile. Blocks admitted later are checked before they are
-/// stored. A halt, or a service that `services_exited` names, ends the wait
-/// and the pool does not start. Reports its progress every
+/// stored. A node switching to a locked block is waited for as well: it hands
+/// out no work until it has. A halt, or a service that `services_exited`
+/// names, ends the wait and the pool does not start. Reports its progress every
 /// [`VALIDATED_TIP_REPORT_INTERVAL`].
 fn wait_for_validated_tip(
     shared: &Mutex<Node>,
@@ -3440,6 +3555,9 @@ fn wait_for_validated_tip(
             .map_err(|_| cmfd_node::NodeError::SharedNodePoisoned)?;
         if node.work_rule_halted() {
             return Ok(ValidatedTipProgress::Halted);
+        }
+        if node.lock_target_pending() {
+            return Ok(ValidatedTipProgress::LockTarget);
         }
         let tip = node.peer_hello().height;
         Ok(match node.work_validated_height() {
@@ -3497,6 +3615,16 @@ fn wait_for_validated_tip_with(
                     if reported.is_none_or(|at| at.elapsed() >= report_interval) {
                         reported = Some(Instant::now());
                         report(validated, tip, engine_state);
+                    }
+                    return false;
+                }
+                Ok(ValidatedTipProgress::LockTarget) => {
+                    if reported.is_none_or(|at| at.elapsed() >= report_interval) {
+                        reported = Some(Instant::now());
+                        eprintln!(
+                            "{}",
+                            json!({ "block_locks": { "waiting_for_locked_block": true } })
+                        );
                     }
                     return false;
                 }
@@ -5091,6 +5219,67 @@ mod tests {
     }
 
     #[test]
+    fn trial_lock_options_come_all_together_and_never_on_mainnet() {
+        // Valid x-only keys: the secp256k1 generator and its double.
+        let first = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let second = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+        let all = [
+            "--trial-lock-signer",
+            first,
+            "--trial-lock-signer",
+            second,
+            "--trial-lock-threshold",
+            "2",
+            "--trial-lock-start-height",
+            "10",
+            "--trial-lock-end-height",
+            "500",
+        ];
+        let rules = |arguments: Vec<&str>, kind| {
+            trial_block_locks(&Cli::try_parse_from(arguments).unwrap(), kind)
+        };
+        let devnet = NetworkProfileKind::Devnet;
+
+        assert_eq!(rules(vec!["cmfd-node", "run"], devnet), Ok(None));
+        assert_eq!(
+            rules(vec!["cmfd-node", "run"], NetworkProfileKind::Mainnet),
+            Ok(None)
+        );
+
+        // Before the command or after it.
+        let before = [&["cmfd-node"][..], &all, &["run"]].concat();
+        let after = [&["cmfd-node", "run"][..], &all].concat();
+        for arguments in [before.clone(), after] {
+            let rules = rules(arguments, devnet).unwrap().unwrap();
+            assert_eq!(rules.signers().len(), 2);
+            assert_eq!(rules.threshold(), 2);
+            assert_eq!(rules.start_height(), 10);
+            assert_eq!(rules.end_height(), 500);
+            assert_eq!(rules.window_secs(), LOCK_WINDOW_SECS);
+        }
+
+        // Any one of the four left out.
+        for missing in ["signer", "threshold", "start-height", "end-height"] {
+            let option = format!("--trial-lock-{missing}");
+            let mut arguments = vec!["cmfd-node", "run"];
+            let rest = all.chunks(2).filter(|pair| pair[0] != option);
+            arguments.extend(rest.flatten().copied());
+            assert!(rules(arguments, devnet).is_err(), "{missing}");
+        }
+        // Any one of the four alone.
+        for pair in all.chunks(2) {
+            let arguments = [&["cmfd-node", "run"][..], pair].concat();
+            assert!(rules(arguments, devnet).is_err(), "{}", pair[0]);
+        }
+
+        assert!(rules(before.clone(), NetworkProfileKind::Mainnet).is_err());
+        // One of two signers cannot lock a block.
+        let mut one_of_two = before;
+        one_of_two[6] = "1";
+        assert!(rules(one_of_two, devnet).is_err());
+    }
+
+    #[test]
     fn resident_pool_replay_requires_serial_mode_at_the_cli_boundary() {
         let arguments = [
             "cmfd-node",
@@ -6455,6 +6644,18 @@ mod tests {
             wait(&after_first(ValidatedTipProgress::Halted), &|| None),
             ValidatedTipWait::Stopped(WORK_HALT_SERVICE)
         );
+        // A node switching to a locked block is waited for as well.
+        let polls = std::cell::Cell::new(0);
+        let switching = || {
+            polls.set(polls.get() + 1);
+            if polls.get() > 2 {
+                ValidatedTipProgress::Validated
+            } else {
+                ValidatedTipProgress::LockTarget
+            }
+        };
+        assert_eq!(wait(&switching, &|| None), ValidatedTipWait::Validated);
+        assert_eq!(polls.get(), 3);
         let exits = std::cell::Cell::new(0);
         let exited = || {
             exits.set(exits.get() + 1);

@@ -569,7 +569,10 @@ impl SoloHold {
                 .work_rule
                 .as_ref()
                 .and_then(|rule| rule.wallet_catch_up.as_ref()),
-        )
+        ) || node_status
+            .block_locks
+            .as_ref()
+            .is_some_and(|locks| locks.target.is_some())
     }
 
     /// Returns the node status once Solo may request a template, reading it
@@ -635,6 +638,9 @@ fn mining_loop(
             .and_then(|node| node.build_mining_job(payout, unix_time_seconds()))
         {
             Ok(job) => job,
+            // The node began switching to a locked block after the hold let
+            // go; the hold waits for it.
+            Err(NodeError::LockTargetPending) => continue 'jobs,
             Err(error) => {
                 fail_worker(&status, solo_error_message(&error));
                 return;
@@ -1758,6 +1764,71 @@ mod tests {
         assert_eq!(height(&node), held_height);
         assert_eq!(manager.status().unwrap().blocks_found, held_found);
         assert_eq!(manager.status().unwrap().session_attempts, attempts);
+
+        let stopped = manager.stop().unwrap();
+        assert_eq!(stopped.lifecycle, MiningLifecycle::Stopped);
+        drop((manager, node));
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    /// While the node is switching to a locked block it hands out no work.
+    /// The Solo loop waits for it, without an error, and adds nothing.
+    #[cfg(not(any(feature = "production-v3-testnet", feature = "production-v4")))]
+    #[test]
+    fn solo_waits_while_the_node_switches_to_a_locked_block() {
+        use cmfd_node::block_lock::{LOCK_WINDOW_SECS, LockRules, LockVote};
+        use k256::schnorr::SigningKey;
+
+        let path = test_dir("solo-lock-target");
+        let mut node = Node::open(&path).unwrap();
+        assert!(!SoloHold::default().waits_in(&node.status().unwrap()));
+        // Two of three signers lock a block this node does not hold.
+        let keys: Vec<SigningKey> = (1..=3_u8)
+            .map(|seed| SigningKey::from_slice(&[seed; 32]).unwrap())
+            .collect();
+        let signers = keys
+            .iter()
+            .map(|key| key.verifying_key().to_bytes().into())
+            .collect();
+        let rules = LockRules::new(signers, 2, 1, 1_000, LOCK_WINDOW_SECS).unwrap();
+        node.enable_block_locks(rules.clone()).unwrap();
+        assert!(!SoloHold::default().waits_in(&node.status().unwrap()));
+        let votes: Vec<LockVote> = keys[..2]
+            .iter()
+            .map(|key| {
+                LockVote::sign(
+                    key,
+                    &cmfd_node::DEVNET_NETWORK_ID,
+                    rules.id(),
+                    1,
+                    [0x77; 32],
+                    1_800_000_000,
+                )
+            })
+            .collect();
+        node.submit_lock_votes(&votes).unwrap();
+        assert!(SoloHold::default().waits_in(&node.status().unwrap()));
+        let node = Arc::new(Mutex::new(node));
+
+        // A hold that lets go, as when the node starts waiting just after
+        // the hold read its status: the refused template is not an error.
+        let mut manager = MiningManager::new(Arc::clone(&node));
+        manager.solo_hold.forced = Some(Arc::new(Mutex::new(None)));
+        let reads = Arc::clone(&manager.solo_hold.reads);
+        manager.start(request(MiningMode::Solo)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reads.load(Ordering::Acquire) < 10 {
+            assert!(
+                Instant::now() < deadline,
+                "the waiting miner stopped asking"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let waiting = manager.status().unwrap();
+        assert_ne!(waiting.lifecycle, MiningLifecycle::Error);
+        assert_eq!(waiting.last_error, None);
+        assert_eq!(waiting.blocks_found, 0);
+        assert_eq!(node.lock().unwrap().status().unwrap().accepted_height, 0);
 
         let stopped = manager.stop().unwrap();
         assert_eq!(stopped.lifecycle, MiningLifecycle::Stopped);

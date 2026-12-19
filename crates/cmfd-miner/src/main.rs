@@ -4728,6 +4728,31 @@ fn submit_local_found_block(
     Ok(false)
 }
 
+/// The next job from the local node, or `None` once shut down. A node that is
+/// switching to a locked block hands out no work until it has; that is
+/// waited for.
+fn next_local_job(
+    node: &Mutex<Node>,
+    payout: [u8; 32],
+    shutdown: &AtomicBool,
+) -> Result<Option<cmfd_node::MiningJob>> {
+    loop {
+        let job = node
+            .lock()
+            .map_err(|_| anyhow!("node mutex is poisoned"))?
+            .build_mining_job(payout, unix_time_seconds()?);
+        match job {
+            Ok(job) => return Ok(Some(job)),
+            Err(NodeError::LockTargetPending) => {
+                if !interruptible_wait(Duration::from_secs(1), shutdown) {
+                    return Ok(None);
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 fn continuous_mining(
     node: Arc<Mutex<Node>>,
     cuda: CudaLibrary,
@@ -4738,9 +4763,8 @@ fn continuous_mining(
     let mut statistics = SessionStatistics::new(&devices);
     let mut worker_pool = None;
     while !shutdown.load(Ordering::Acquire) {
-        let job = {
-            let node = node.lock().map_err(|_| anyhow!("node mutex is poisoned"))?;
-            node.build_mining_job(config.payout, unix_time_seconds()?)?
+        let Some(job) = next_local_job(&node, config.payout, &shutdown)? else {
+            break;
         };
         println!(
             "Mining height {} on {} GPU(s)...",
@@ -4874,9 +4898,8 @@ fn continuous_production_mining(
     let mut statistics = SessionStatistics::new(&devices);
     let mut worker_pool = None;
     while !shutdown.load(Ordering::Acquire) {
-        let job = {
-            let node = node.lock().map_err(|_| anyhow!("node mutex is poisoned"))?;
-            node.build_mining_job(config.payout, unix_time_seconds()?)?
+        let Some(job) = next_local_job(&node, config.payout, &shutdown)? else {
+            break;
         };
         println!(
             "Mining Production V3 height {} on {} GPU(s)...",
@@ -6150,6 +6173,55 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     use super::*;
+
+    #[cfg(not(any(feature = "production-v3", feature = "production-v4")))]
+    #[test]
+    fn a_local_node_switching_to_a_locked_block_is_waited_for() {
+        use cmfd_node::block_lock::{LOCK_WINDOW_SECS, LockRules, LockVote};
+        use k256::schnorr::SigningKey;
+
+        let path =
+            std::env::temp_dir().join(format!("cmfd-miner-lock-target-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let payout = cmfd_node::default_miner_destination();
+        let shutdown = AtomicBool::new(true);
+        let node = Mutex::new(Node::open(&path).unwrap());
+        assert!(next_local_job(&node, payout, &shutdown).unwrap().is_some());
+
+        // Two of three signers lock a block this node does not hold.
+        let keys: Vec<SigningKey> = (1..=3_u8)
+            .map(|seed| SigningKey::from_slice(&[seed; 32]).unwrap())
+            .collect();
+        let signers = keys
+            .iter()
+            .map(|key| key.verifying_key().to_bytes().into())
+            .collect();
+        let rules = LockRules::new(signers, 2, 1, 1_000, LOCK_WINDOW_SECS).unwrap();
+        {
+            let mut node = node.lock().unwrap();
+            node.enable_block_locks(rules.clone()).unwrap();
+            let votes: Vec<LockVote> = keys[..2]
+                .iter()
+                .map(|key| {
+                    LockVote::sign(
+                        key,
+                        &COMPILED_NETWORK_PROFILE.network_id,
+                        rules.id(),
+                        1,
+                        [0x77; 32],
+                        1_800_000_000,
+                    )
+                })
+                .collect();
+            node.submit_lock_votes(&votes).unwrap();
+            assert!(node.lock_target_pending());
+        }
+        // No work and no error: it waits, here until the shutdown already
+        // asked for.
+        assert!(next_local_job(&node, payout, &shutdown).unwrap().is_none());
+        drop(node);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
 
     #[test]
     fn network_info_command_is_canonical_and_matches_the_compiled_profile() {

@@ -114,6 +114,11 @@ pub(super) fn decide_branch(
         .checked_sub(1)
         .ok_or_else(|| corrupt("a branch block has no parent height"))?;
     let fork = fork_height(index, candidate.parent, parent_height)?;
+    // A locked block and every block below it stay: no branch that leaves
+    // the chain below it becomes active, whatever its work.
+    if index.lock_floor.is_some_and(|(height, _)| fork < height) {
+        return Ok(stays);
+    }
     let Some(active_child) = active_at(index, fork.saturating_add(1)) else {
         // The branch grows from the active tip itself: nothing competes.
         return Ok(BranchDecision {

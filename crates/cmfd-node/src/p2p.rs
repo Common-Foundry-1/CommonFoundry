@@ -18,6 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 #[path = "p2p_catch_up_tests.rs"]
 mod catch_up_tests;
+#[cfg(test)]
+#[path = "p2p_lock_tests.rs"]
+mod lock_tests;
 #[cfg(all(test, feature = "production-v4", any(windows, target_os = "linux")))]
 #[path = "real_peer_catchup_tests.rs"]
 mod real_peer_catchup_tests;
@@ -33,11 +36,12 @@ use thiserror::Error;
 
 #[cfg(feature = "production-v3")]
 use crate::ProductionV3MiningPeerIdentity;
+use crate::block_lock::{LockPlace, LockVote};
 use crate::peer::{
     BlockSubmissionResult, BlockSubmissionStatus, MAX_GOSSIP_PEERS, PeerAddressPolicy,
     PeerConnection, PeerError, PeerHello, PeerLimits, PeerMessage, PeerSession,
     SUBMIT_BLOCK_RESPONSE_BUDGET, StaticPeerConfig, corroboration_locator, header_inventory_marker,
-    validate_peer_address,
+    nonce_marks_lock_votes, validate_peer_address,
 };
 use crate::work_gate::{
     BlockSender, CatchUpFollow, FetchedFrom, PROBE_BUDGET, PROBE_CONNECT, PROBE_MIN_ATTEMPT,
@@ -226,6 +230,8 @@ pub enum P2pError {
     NonContiguousInventory { block_id: [u8; 32] },
     #[error("peer offered block {}, which this node knows is invalid", hex::encode(.0))]
     KnownInvalidInventory([u8; 32]),
+    #[error("peer offered block {}, on a branch below this node's locked block", hex::encode(.0))]
+    BelowLockFloorInventory([u8; 32]),
     #[error("peer requested an unknown or body-less block {0:?}")]
     UnknownRequestedBlock([u8; 32]),
     #[error("peer requested block {} whose proof this pruned node no longer stores", hex::encode(.0))]
@@ -1740,6 +1746,7 @@ fn submit_fetched_window(
     from: FetchedFrom,
     active_sockets: Option<&Arc<ActiveSocketRegistry>>,
     observation_address: &str,
+    remote_tip: [u8; 32],
     sync_cursor: &mut Option<[u8; 32]>,
     accepted_blocks: &mut usize,
     already_known: &mut usize,
@@ -1747,16 +1754,42 @@ fn submit_fetched_window(
     if pending.is_empty() {
         return Ok(());
     }
-    // A peer with no one-engine refusals left has its blocks deferred before
-    // their proofs are checked; checking them all here first would waste it.
-    if !lock_node(shared)?.lone_refusals_exhausted(from) {
-        crate::prewarm_fetched_proofs(preverifier, pending);
+    // A window that leaves the chain below the locked block is refused
+    // before any of its proofs or work is checked.
+    let below_lock_floor = {
+        let node = lock_node(shared)?;
+        pending
+            .iter()
+            .any(|block| node.lock_floor_preflight(block).is_err())
+    };
+    if !below_lock_floor {
+        // A peer with no one-engine refusals left has its blocks deferred
+        // before their proofs are checked; checking them all here first
+        // would waste it.
+        if !lock_node(shared)?.lone_refusals_exhausted(from) {
+            crate::prewarm_fetched_proofs(preverifier, pending);
+        }
+        prewarm_window_work(shared, preverifier, pending, from, active_sockets)?;
     }
-    prewarm_window_work(shared, preverifier, pending, from, active_sockets)?;
     for block in pending.drain(..) {
         let block_id = block.block_id();
         prewarm_fetched_work(shared, preverifier, &block, from, active_sockets)?;
-        let accepted = submit_fetched_block(shared, block, proof_peer, from, active_sockets)?;
+        let accepted = match submit_fetched_block(shared, block, proof_peer, from, active_sockets) {
+            Err(P2pError::Node(NodeError::BelowLockFloor(refused))) => {
+                // Not downloaded again, and the peer's height is no sign
+                // that this node is behind.
+                let mut node = lock_node(shared)?;
+                node.note_block_below_lock_floor(refused);
+                node.record_peer_below_lock_floor(
+                    PeerDirection::Outbound,
+                    observation_address.to_owned(),
+                    remote_tip,
+                    observation_time(),
+                );
+                return Err(NodeError::BelowLockFloor(refused).into());
+            }
+            accepted => accepted?,
+        };
         if lock_node(shared)?.advance_peer_sync_cursor(observation_address, *sync_cursor, block_id)
         {
             *sync_cursor = Some(block_id);
@@ -2102,6 +2135,12 @@ fn perform_sync_from_peer_once_inner_with_policy(
     };
     connection.send_hello()?;
     let remote_hello = expect_hello(connection.receive()?)?;
+    record_peer_hello_work(
+        &shared,
+        PeerDirection::Outbound,
+        observation_address.clone(),
+        &remote_hello,
+    );
     let proof_peer = next_remote_proof_peer_id()?;
     let (catch_up_follow, source_session, skip_blocks) = match &catch_up {
         Some(session) => follow_catch_up_session(
@@ -2116,10 +2155,17 @@ fn perform_sync_from_peer_once_inner_with_policy(
         )?,
         None => (None, None, false),
     };
+    // Lock votes first: they can change which chain the blocks are for.
+    if nonce_marks_lock_votes(&remote_hello.node_nonce) {
+        exchange_lock_votes(&shared, &mut connection)?;
+    }
     let from = FetchedFrom {
         sender: PeerReputationKey::from_ip(address.ip()).address(),
         trusted,
-        heavier: remote_hello.cumulative_work > local_work,
+        // A locked block still to be reached may lie on a branch with less
+        // work, however deep it leaves this node's chain.
+        heavier: remote_hello.cumulative_work > local_work
+            || lock_node(&shared)?.lock_target_pending(),
         catch_up: catch_up_follow,
     };
 
@@ -2181,6 +2227,7 @@ fn perform_sync_from_peer_once_inner_with_policy(
                     from,
                     active_sockets,
                     &observation_address,
+                    remote_hello.tip,
                     &mut sync_cursor,
                     &mut accepted_blocks,
                     &mut already_known,
@@ -2196,6 +2243,32 @@ fn perform_sync_from_peer_once_inner_with_policy(
                     );
                 }
                 return Err(P2pError::KnownInvalidInventory(*requested));
+            }
+            if lock_node(&shared)?.refused_below_lock_floor(requested) {
+                // The peer's chain leaves this node's below its locked
+                // block: the block is not downloaded again. Keep what was
+                // already delivered.
+                submit_fetched_window(
+                    &shared,
+                    &preverifier,
+                    &mut pending,
+                    &mut slots,
+                    proof_peer,
+                    from,
+                    active_sockets,
+                    &observation_address,
+                    remote_hello.tip,
+                    &mut sync_cursor,
+                    &mut accepted_blocks,
+                    &mut already_known,
+                )?;
+                lock_node(&shared)?.record_peer_below_lock_floor(
+                    PeerDirection::Outbound,
+                    observation_address.clone(),
+                    remote_hello.tip,
+                    observation_time(),
+                );
+                return Err(P2pError::BelowLockFloorInventory(*requested));
             }
             if requested_blocks >= block_batch_limit
                 || (requested_blocks > 0 && fetch_started.elapsed() >= fetch_budget)
@@ -2225,6 +2298,7 @@ fn perform_sync_from_peer_once_inner_with_policy(
                     from,
                     active_sockets,
                     &observation_address,
+                    remote_hello.tip,
                     &mut sync_cursor,
                     &mut accepted_blocks,
                     &mut already_known,
@@ -2246,6 +2320,7 @@ fn perform_sync_from_peer_once_inner_with_policy(
                     from,
                     active_sockets,
                     &observation_address,
+                    remote_hello.tip,
                     &mut sync_cursor,
                     &mut accepted_blocks,
                     &mut already_known,
@@ -2273,6 +2348,7 @@ fn perform_sync_from_peer_once_inner_with_policy(
                         from,
                         active_sockets,
                         &observation_address,
+                        remote_hello.tip,
                         &mut sync_cursor,
                         &mut accepted_blocks,
                         &mut already_known,
@@ -2301,6 +2377,7 @@ fn perform_sync_from_peer_once_inner_with_policy(
                     from,
                     active_sockets,
                     &observation_address,
+                    remote_hello.tip,
                     &mut sync_cursor,
                     &mut accepted_blocks,
                     &mut already_known,
@@ -2328,6 +2405,7 @@ fn perform_sync_from_peer_once_inner_with_policy(
             from,
             active_sockets,
             &observation_address,
+            remote_hello.tip,
             &mut sync_cursor,
             &mut accepted_blocks,
             &mut already_known,
@@ -2503,6 +2581,17 @@ fn perform_relay_blocks_to_peer_once_inner_with_policy(
     let remote_hello = expect_hello(connection.receive()?)?;
 
     let observation_address = observed_address(PeerDirection::Outbound, address);
+    record_peer_hello_work(
+        &shared,
+        PeerDirection::Outbound,
+        observation_address.clone(),
+        &remote_hello,
+    );
+    // Lock votes first, as in a sync session. A relay session is also how a
+    // vote this node has just kept reaches its configured peers at once.
+    if nonce_marks_lock_votes(&remote_hello.node_nonce) {
+        exchange_lock_votes(&shared, &mut connection)?;
+    }
     let (block_ids, mut relay_cursor) = {
         let node = lock_node(&shared)?;
         node.peer_relay_inventory(&observation_address, remote_hello.tip, block_batch_limit)
@@ -2734,6 +2823,12 @@ fn perform_respond_to_peer_inner_with_policy(
     let proof_peer = next_remote_proof_peer_id()?;
     let proof_cooldowns = uses_remote_proof_cooldowns(&*lock_node(&shared)?);
     let trusted_peer = options.security.is_trusted_peer(remote_address.ip())?;
+    record_peer_hello_work(
+        &shared,
+        PeerDirection::Inbound,
+        observation_address.clone(),
+        &remote_hello,
+    );
     record_peer_succeeded(
         &shared,
         PeerDirection::Inbound,
@@ -2743,6 +2838,7 @@ fn perform_respond_to_peer_inner_with_policy(
 
     let mut block_was_served = false;
     let mut template_requests = MiningTemplateRequests::default();
+    let mut lock_vote_messages = 0_u32;
     loop {
         // Refresh sessions when the active chain crosses H in either direction.
         // An old binary then rejects the new greeting; an upgraded peer can
@@ -2938,6 +3034,24 @@ fn perform_respond_to_peer_inner_with_policy(
                 let status = match result {
                     Ok(_) => BlockSubmissionStatus::Accepted,
                     Err(NodeError::DuplicateBlock(_)) => BlockSubmissionStatus::AlreadyKnown,
+                    Err(error @ NodeError::BelowLockFloor(_)) => {
+                        // A peer that has not upgraded may follow this
+                        // branch honestly: it is not charged, and its height
+                        // is no sign that this node is behind.
+                        tracing::info!(
+                            block_id = %hex::encode(block_id),
+                            height = block_height,
+                            %error,
+                            "ignored submitted block below the locked block"
+                        );
+                        lock_node(&shared)?.record_peer_below_lock_floor(
+                            PeerDirection::Inbound,
+                            observation_address.clone(),
+                            remote_hello.tip,
+                            observation_time(),
+                        );
+                        BlockSubmissionStatus::Rejected
+                    }
                     Err(error @ NodeError::BelowPrunePoint(_)) => {
                         // A valid block on a fork deeper than this pruned
                         // node can follow; the sender did nothing wrong.
@@ -3010,6 +3124,19 @@ fn perform_respond_to_peer_inner_with_policy(
                 discovery.add_candidate(advertised)?;
                 let addresses = discovery.gossip_addresses(advertised)?;
                 connection.send(PeerMessage::Peers { addresses })?;
+            }
+            PeerMessage::GetLockVotes { best: peer_best } => {
+                lock_vote_message_allowed(&mut lock_vote_messages, "GetLockVotes")?;
+                // A node with locks off answers with nothing.
+                let (best, votes) = {
+                    let node = lock_node(&shared)?;
+                    (node.best_lock(), node.lock_votes_for_peer(peer_best))
+                };
+                connection.send(PeerMessage::LockVotes { best, votes })?;
+            }
+            PeerMessage::LockVotes { votes, .. } => {
+                lock_vote_message_allowed(&mut lock_vote_messages, "LockVotes")?;
+                take_lock_votes(&shared, &votes)?;
             }
             other => {
                 return Err(P2pError::UnexpectedMessage {
@@ -3187,6 +3314,9 @@ fn outbound_reputation_penalty(error: &P2pError) -> (u16, &'static str) {
         // A peer that has not upgraded may still follow a branch this node
         // rejects; it is not at fault for offering it.
         P2pError::KnownInvalidInventory(_) => (0, "peer follows a known-invalid branch"),
+        P2pError::BelowLockFloorInventory(_) | P2pError::Node(NodeError::BelowLockFloor(_)) => {
+            (0, "peer follows a branch below the locked block")
+        }
         P2pError::Peer(_)
         | P2pError::UnexpectedMessage { .. }
         | P2pError::WrongBlock { .. }
@@ -3199,6 +3329,62 @@ fn outbound_reputation_penalty(error: &P2pError) -> (u16, &'static str) {
         }
         _ => (0, "no remote peer fault"),
     }
+}
+
+/// Lock-vote messages taken on one connection; a sync session sends two.
+/// Votes that fail their check cost a peer nothing, so their number is
+/// bounded instead.
+const MAX_LOCK_VOTE_MESSAGES_PER_CONNECTION: u32 = 4;
+
+/// Counts a lock-vote message on a connection; an error once it is over
+/// the limit.
+fn lock_vote_message_allowed(taken: &mut u32, actual: &'static str) -> Result<(), P2pError> {
+    *taken += 1;
+    if *taken > MAX_LOCK_VOTE_MESSAGES_PER_CONNECTION {
+        return Err(P2pError::UnexpectedMessage {
+            expected: "no more lock-vote messages on this connection",
+            actual,
+        });
+    }
+    Ok(())
+}
+
+/// Hands a peer's lock votes to the node. Votes that fail their check are
+/// not held against the peer: a node under another signer list sends them
+/// honestly. Nor is this node's own trouble following a lock.
+fn take_lock_votes(shared: &Arc<Mutex<Node>>, votes: &[LockVote]) -> Result<(), P2pError> {
+    match lock_node(shared)?.submit_lock_votes(votes) {
+        Ok(_) | Err(NodeError::BlockLocksOff) => {}
+        Err(error) => tracing::warn!(%error, "a lock from a peer could not be followed yet"),
+    }
+    Ok(())
+}
+
+/// Trades lock votes with a peer that exchanges them: takes those this
+/// node can still use, then sends those the peer can. Nothing is sent while
+/// this node's locks are off.
+fn exchange_lock_votes(
+    shared: &Arc<Mutex<Node>>,
+    connection: &mut PeerConnection,
+) -> Result<(), P2pError> {
+    let best = {
+        let node = lock_node(shared)?;
+        if !node.block_locks_on() {
+            return Ok(());
+        }
+        node.best_lock()
+    };
+    connection.send(PeerMessage::GetLockVotes { best })?;
+    let (peer_best, votes) = expect_lock_votes(connection.receive()?)?;
+    take_lock_votes(shared, &votes)?;
+    let (best, votes) = {
+        let node = lock_node(shared)?;
+        (node.best_lock(), node.lock_votes_for_peer(peer_best))
+    };
+    if !votes.is_empty() {
+        connection.send(PeerMessage::LockVotes { best, votes })?;
+    }
+    Ok(())
 }
 
 /// Mining-template requests answered on one connection within one second.
@@ -3400,6 +3586,25 @@ fn record_peer_succeeded(
             direction,
             address,
             remote_hello.height,
+            remote_hello.tip,
+            observation_time(),
+        );
+    }
+}
+
+/// Notes the work a peer's hello stated for its tip, as soon as it is heard:
+/// what the peer said then is no longer news when the session ends.
+fn record_peer_hello_work(
+    shared: &Arc<Mutex<Node>>,
+    direction: PeerDirection,
+    address: String,
+    remote_hello: &PeerHello,
+) {
+    if let Ok(mut node) = shared.lock() {
+        node.record_peer_work(
+            direction,
+            address,
+            remote_hello.cumulative_work,
             remote_hello.tip,
             observation_time(),
         );
@@ -3978,14 +4183,15 @@ struct TipAnnouncer {
 }
 
 impl TipAnnouncer {
-    /// The active tip and whether it is recent enough to be news worth
-    /// pushing; `None` when the node lock is busy.
-    fn observe_tip(&self) -> Option<([u8; 32], bool)> {
+    /// The active tip, whether it is recent enough to be news worth pushing,
+    /// and the count of lock votes newly kept; `None` when the node lock is
+    /// busy.
+    fn observe_tip(&self) -> Option<([u8; 32], bool, u64)> {
         let node = self.shared.try_lock().ok()?;
         let fresh = unix_time_seconds().is_ok_and(|now| {
             now.saturating_sub(node.state.median_time_past()) <= TIP_ANNOUNCE_MAX_MEDIAN_AGE_SECONDS
         });
-        Some((node.state.tip(), fresh))
+        Some((node.state.tip(), fresh, node.lock_votes_kept()))
     }
 
     fn targets(&self) -> Vec<SocketAddr> {
@@ -4019,8 +4225,8 @@ impl TipAnnouncer {
     }
 
     /// Relays through the ordinary bounded relay path, so every limit, cursor
-    /// and validation rule is unchanged. Repeats only if the tip moved while
-    /// the previous relay was in flight.
+    /// and validation rule is unchanged. Repeats only if the tip moved, or a
+    /// lock vote was newly kept, while the previous relay was in flight.
     fn announce(&self, peer: SocketAddr) {
         for _ in 0..MAX_TIP_ANNOUNCE_REPEATS {
             if poll_stopped(&self.stop) || !matches!(self.security.is_banned(peer.ip()), Ok(false))
@@ -4030,7 +4236,8 @@ impl TipAnnouncer {
             if !self.relay_backoff.allows(peer, Instant::now()) {
                 break;
             }
-            let Ok(started_tip) = lock_node(&self.shared).map(|node| node.state.tip()) else {
+            let news = |node: &Node| (node.state.tip(), node.lock_votes_kept());
+            let Ok(started) = lock_node(&self.shared).map(|node| news(&node)) else {
                 break;
             };
             let limits = compressed_limits(&self.security, peer, self.config.limits);
@@ -4053,7 +4260,7 @@ impl TipAnnouncer {
                 }
                 break;
             }
-            if lock_node(&self.shared).map_or(true, |node| node.state.tip() == started_tip) {
+            if lock_node(&self.shared).map_or(true, |node| news(&node) == started) {
                 break;
             }
         }
@@ -4063,6 +4270,7 @@ impl TipAnnouncer {
 
 fn tip_announce_loop(announcer: TipAnnouncer) {
     let mut announced: Option<[u8; 32]> = None;
+    let mut announced_votes: Option<u64> = None;
     let mut workers = Vec::new();
     loop {
         {
@@ -4076,16 +4284,29 @@ fn tip_announce_loop(announcer: TipAnnouncer) {
             }
         }
         reap_workers(&mut workers);
-        let Some((tip, fresh)) = announcer.observe_tip() else {
+        let Some((tip, fresh, votes_kept)) = announcer.observe_tip() else {
             continue;
         };
         // The tip present at startup is not news; ordinary polling covers it.
-        let previous = announced.replace(tip);
-        if previous.is_none_or(|previous| previous == tip) || !fresh {
+        let new_tip = announced
+            .replace(tip)
+            .is_some_and(|previous| previous != tip)
+            && fresh;
+        // A lock vote this node newly kept goes to its configured peers at
+        // once: for a signer's node the other signers' nodes are among them.
+        // Other peers get it at their next ordinary exchange.
+        let new_votes = announced_votes
+            .replace(votes_kept)
+            .is_some_and(|previous| previous != votes_kept);
+        if !(new_tip || new_votes) {
             continue;
         }
         for peer in announcer.targets() {
             let static_peer = announcer.config.peers.contains(&peer);
+            if !(new_tip || static_peer) {
+                // Targets are ordered static peers first.
+                break;
+            }
             if !tip_announce_slot_available(static_peer, workers.len()) {
                 // Targets are ordered static peers first, so nothing behind
                 // this dynamic peer is entitled to a slot either.
@@ -4364,7 +4585,11 @@ fn hold_off_outbound_peer_after(
         error,
         NodeError::WorkMismatchUnconfirmed(_) | NodeError::WorkCheckDeferred
     );
-    if !(starts_proof_cooldown(error) || refused_on_one_engine) || trusted_sync_peer(security, peer)
+    // A downloaded block refused below the locked block was not checked at
+    // all, so a peer could serve any number of them.
+    let refused_below_lock = matches!(error, NodeError::BelowLockFloor(_));
+    if !(starts_proof_cooldown(error) || refused_on_one_engine || refused_below_lock)
+        || trusted_sync_peer(security, peer)
     {
         return;
     }
@@ -4401,8 +4626,11 @@ fn record_poll_sync_result(
             // peer that way.
             Err(
                 P2pError::KnownInvalidInventory(_)
+                | P2pError::BelowLockFloorInventory(_)
                 | P2pError::Node(
-                    NodeError::WorkMismatchUnconfirmed(_) | NodeError::WorkCheckDeferred,
+                    NodeError::WorkMismatchUnconfirmed(_)
+                    | NodeError::WorkCheckDeferred
+                    | NodeError::BelowLockFloor(_),
                 ),
             ) => Ok(()),
             Err(_) => discovery.mark_failed(peer),
@@ -4681,6 +4909,16 @@ fn expect_hello(message: PeerMessage) -> Result<PeerHello, P2pError> {
     }
 }
 
+fn expect_lock_votes(message: PeerMessage) -> Result<(Option<LockPlace>, Vec<LockVote>), P2pError> {
+    match message {
+        PeerMessage::LockVotes { best, votes } => Ok((best, votes)),
+        other => Err(P2pError::UnexpectedMessage {
+            expected: "LockVotes",
+            actual: message_name(&other),
+        }),
+    }
+}
+
 fn expect_inventory(message: PeerMessage) -> Result<Vec<[u8; 32]>, P2pError> {
     match message {
         PeerMessage::Inventory { block_ids } => Ok(block_ids),
@@ -4768,6 +5006,8 @@ fn message_name(message: &PeerMessage) -> &'static str {
         PeerMessage::MiningTemplate(_) => "MiningTemplate",
         PeerMessage::GetPeers { .. } => "GetPeers",
         PeerMessage::Peers { .. } => "Peers",
+        PeerMessage::GetLockVotes { .. } => "GetLockVotes",
+        PeerMessage::LockVotes { .. } => "LockVotes",
     }
 }
 

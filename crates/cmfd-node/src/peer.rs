@@ -21,6 +21,8 @@ use cmfd_consensus::{
 };
 use thiserror::Error;
 
+use crate::block_lock::{LOCK_VOTE_BYTES, LockPlace, LockVote};
+
 pub const PEER_MAGIC: [u8; 4] = *b"CMFP";
 pub const PEER_PROTOCOL_VERSION: u16 = 4;
 /// Version 4 plus DEFLATE-compressed block frames. Every node accepts frames
@@ -120,6 +122,14 @@ pub const MINING_TEMPLATE_KIND: u8 = 13;
 // ordinary synchronization remains compatible during a rolling upgrade.
 pub const GET_PEERS_KIND: u8 = 14;
 pub const PEERS_KIND: u8 = 15;
+/// Block-lock votes. A node sends these kinds only to a peer whose hello
+/// nonce carries the lock-votes mark (see [`nonce_marks_lock_votes`]), so a
+/// release without them never receives one.
+pub const GET_LOCK_VOTES_KIND: u8 = 16;
+pub const LOCK_VOTES_KIND: u8 = 17;
+/// Votes one `LockVotes` frame may carry.
+pub const MAX_LOCK_VOTES_PER_MESSAGE: usize = 1_024;
+const LOCK_PLACE_BYTES: usize = 1 + 8 + 32;
 /// Version 5 only: `Block` and `SubmitBlock` carrying a DEFLATE-compressed
 /// canonical block encoding (about 30% smaller for ProductionV4 proofs).
 pub const COMPRESSED_BLOCK_KIND: u8 = 20;
@@ -285,6 +295,16 @@ pub enum PeerMessage {
     Peers {
         addresses: Vec<SocketAddr>,
     },
+    /// Asks for the block-lock votes the sender can still use, given the
+    /// best lock it knows.
+    GetLockVotes {
+        best: Option<LockPlace>,
+    },
+    /// Block-lock votes for the receiver, and the best lock the sender knows.
+    LockVotes {
+        best: Option<LockPlace>,
+        votes: Vec<LockVote>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -412,6 +432,8 @@ pub enum PeerError {
     NonZeroFlags,
     #[error("unknown peer message kind {0}")]
     UnknownKind(u8),
+    #[error("peer lock votes are malformed")]
+    MalformedLockVotes,
     #[error("compressed block payload is corrupt or not canonical")]
     CorruptCompressedBlock,
     #[error("peer address family or canonical encoding is invalid")]
@@ -501,6 +523,29 @@ pub enum PeerError {
     ConsensusWire(#[from] WireError),
 }
 
+const LOCK_VOTES_NONCE_DOMAIN: &str = "CommonFoundry/P2P/LockVotes/NodeNonce/v1";
+
+fn lock_votes_nonce_mark(nonce: &[u8; 32]) -> [u8; 8] {
+    let mark = blake3::derive_key(LOCK_VOTES_NONCE_DOMAIN, &nonce[..24]);
+    mark[..8].try_into().expect("eight bytes of a digest")
+}
+
+/// Marks a hello nonce as coming from a node that exchanges block-lock
+/// votes: its last eight bytes are derived from its first twenty-four. To a
+/// release without lock votes the nonce is the random value it always was,
+/// so the mark needs no new protocol version, and a random nonce carries it
+/// by chance once in 2^64.
+pub(crate) fn mark_nonce_for_lock_votes(mut nonce: [u8; 32]) -> [u8; 32] {
+    let mark = lock_votes_nonce_mark(&nonce);
+    nonce[24..].copy_from_slice(&mark);
+    nonce
+}
+
+/// Whether a peer's hello nonce says it exchanges block-lock votes.
+pub(crate) fn nonce_marks_lock_votes(nonce: &[u8; 32]) -> bool {
+    nonce[24..] == lock_votes_nonce_mark(nonce)
+}
+
 pub fn process_node_nonce() -> [u8; 32] {
     static NONCE: OnceLock<[u8; 32]> = OnceLock::new();
     *NONCE.get_or_init(|| {
@@ -509,7 +554,7 @@ pub fn process_node_nonce() -> [u8; 32] {
         if nonce == [0; 32] {
             nonce[31] = 1;
         }
-        nonce
+        mark_nonce_for_lock_votes(nonce)
     })
 }
 
@@ -729,6 +774,9 @@ pub fn decode_peer_frame_with_version(
 fn peer_payload_limit(kind: u8, network_id: [u8; 32]) -> usize {
     match kind {
         TRANSACTION_KIND => MAX_TRANSACTION_BYTES,
+        GET_LOCK_VOTES_KIND | LOCK_VOTES_KIND => {
+            LOCK_PLACE_BYTES + 2 + MAX_LOCK_VOTES_PER_MESSAGE * LOCK_VOTE_BYTES
+        }
         BLOCK_KIND | SUBMIT_BLOCK_KIND | COMPRESSED_BLOCK_KIND | COMPRESSED_SUBMIT_BLOCK_KIND => {
             max_block_bytes_for_network(network_id)
         }
@@ -858,6 +906,46 @@ fn encode_message(message: &PeerMessage, version: u16) -> Result<(u8, Vec<u8>), 
             }
             Ok((PEERS_KIND, payload))
         }
+        PeerMessage::GetLockVotes { best } => {
+            let mut payload = Vec::with_capacity(LOCK_PLACE_BYTES);
+            encode_lock_place(*best, &mut payload);
+            Ok((GET_LOCK_VOTES_KIND, payload))
+        }
+        PeerMessage::LockVotes { best, votes } => {
+            if votes.len() > MAX_LOCK_VOTES_PER_MESSAGE {
+                return Err(PeerError::CountLimit {
+                    field: "lock votes",
+                    actual: votes.len(),
+                    max: MAX_LOCK_VOTES_PER_MESSAGE,
+                });
+            }
+            let mut payload =
+                Vec::with_capacity(LOCK_PLACE_BYTES + 2 + votes.len() * LOCK_VOTE_BYTES);
+            encode_lock_place(*best, &mut payload);
+            payload.extend_from_slice(&(votes.len() as u16).to_le_bytes());
+            for vote in votes {
+                payload.extend_from_slice(&vote.encode());
+            }
+            Ok((LOCK_VOTES_KIND, payload))
+        }
+    }
+}
+
+/// A lock's height and block, or 41 zero bytes for none.
+fn encode_lock_place(place: Option<LockPlace>, payload: &mut Vec<u8>) {
+    let (height, block_id) = place.unwrap_or_default();
+    payload.push(u8::from(place.is_some()));
+    payload.extend_from_slice(&height.to_le_bytes());
+    payload.extend_from_slice(&block_id);
+}
+
+fn decode_lock_place(reader: &mut PayloadReader<'_>) -> Result<Option<LockPlace>, PeerError> {
+    let present = reader.u8()?;
+    let place = (reader.u64()?, reader.array()?);
+    match present {
+        0 if place == LockPlace::default() => Ok(None),
+        1 => Ok(Some(place)),
+        _ => Err(PeerError::MalformedLockVotes),
     }
 }
 
@@ -1050,6 +1138,32 @@ fn decode_message(
             reader.finish()?;
             validate_peer_addresses(&addresses)?;
             Ok(PeerMessage::Peers { addresses })
+        }
+        GET_LOCK_VOTES_KIND => {
+            let mut reader = PayloadReader::new(payload);
+            let best = decode_lock_place(&mut reader)?;
+            reader.finish()?;
+            Ok(PeerMessage::GetLockVotes { best })
+        }
+        LOCK_VOTES_KIND => {
+            let mut reader = PayloadReader::new(payload);
+            let best = decode_lock_place(&mut reader)?;
+            let count = reader.u16()? as usize;
+            if count > MAX_LOCK_VOTES_PER_MESSAGE {
+                return Err(PeerError::CountLimit {
+                    field: "lock votes",
+                    actual: count,
+                    max: MAX_LOCK_VOTES_PER_MESSAGE,
+                });
+            }
+            let mut votes = Vec::with_capacity(count);
+            for _ in 0..count {
+                let vote = LockVote::decode(reader.take(LOCK_VOTE_BYTES)?)
+                    .map_err(|_| PeerError::MalformedLockVotes)?;
+                votes.push(vote);
+            }
+            reader.finish()?;
+            Ok(PeerMessage::LockVotes { best, votes })
         }
         other => Err(PeerError::UnknownKind(other)),
     }
@@ -2182,6 +2296,8 @@ fn validate_frame_header(header: &[u8]) -> Result<(), PeerError> {
                 | MINING_TEMPLATE_KIND
                 | GET_PEERS_KIND
                 | PEERS_KIND
+                | GET_LOCK_VOTES_KIND
+                | LOCK_VOTES_KIND
         )
     {
         return Err(PeerError::UnknownKind(header[6]));
@@ -2339,7 +2455,103 @@ mod tests {
                     "[fd00::1]:22444".parse().unwrap(),
                 ],
             },
+            PeerMessage::GetLockVotes { best: None },
+            PeerMessage::GetLockVotes {
+                best: Some((7, [10; 32])),
+            },
+            PeerMessage::LockVotes {
+                best: None,
+                votes: Vec::new(),
+            },
+            PeerMessage::LockVotes {
+                best: Some((8, [11; 32])),
+                votes: vec![sample_lock_vote(1), sample_lock_vote(2)],
+            },
         ]
+    }
+
+    fn sample_lock_vote(seed: u8) -> LockVote {
+        LockVote {
+            height: u64::from(seed),
+            block_id: [seed; 32],
+            time: 1_800_000_000 + u64::from(seed),
+            signer: [seed.wrapping_add(1); 32],
+            signature: [seed.wrapping_add(2); 64],
+        }
+    }
+
+    #[test]
+    fn a_full_lock_votes_frame_fits_and_one_more_vote_is_refused() {
+        let votes = vec![sample_lock_vote(3); MAX_LOCK_VOTES_PER_MESSAGE];
+        let frame = PeerFrame {
+            sequence: 1,
+            message: PeerMessage::LockVotes {
+                best: Some((9, [12; 32])),
+                votes: votes.clone(),
+            },
+        };
+        for version in [PEER_PROTOCOL_VERSION, PEER_PROTOCOL_VERSION_COMPRESSED] {
+            let encoded = encode_peer_frame_for_network_version(&frame, NETWORK_ID, version);
+            assert_eq!(
+                decode_peer_frame(&encoded.unwrap(), NETWORK_ID).unwrap(),
+                frame
+            );
+        }
+
+        let mut one_more = votes;
+        one_more.push(sample_lock_vote(4));
+        let too_many = PeerFrame {
+            sequence: 1,
+            message: PeerMessage::LockVotes {
+                best: None,
+                votes: one_more,
+            },
+        };
+        assert!(matches!(
+            encode_peer_frame(&too_many),
+            Err(PeerError::CountLimit {
+                field: "lock votes",
+                ..
+            })
+        ));
+        // The same count from a peer is refused before any vote is read.
+        let mut payload = vec![0_u8; LOCK_PLACE_BYTES];
+        payload.extend_from_slice(&((MAX_LOCK_VOTES_PER_MESSAGE + 1) as u16).to_le_bytes());
+        assert!(matches!(
+            decode_peer_frame(&raw_frame(LOCK_VOTES_KIND, 1, &payload), NETWORK_ID),
+            Err(PeerError::CountLimit {
+                field: "lock votes",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_lock_place_has_one_encoding() {
+        let mut none_with_height = vec![0_u8; LOCK_PLACE_BYTES];
+        none_with_height[1] = 1;
+        let mut unknown_flag = vec![0_u8; LOCK_PLACE_BYTES];
+        unknown_flag[0] = 2;
+        for payload in [none_with_height, unknown_flag] {
+            assert!(matches!(
+                decode_peer_frame(&raw_frame(GET_LOCK_VOTES_KIND, 1, &payload), NETWORK_ID),
+                Err(PeerError::MalformedLockVotes)
+            ));
+        }
+    }
+
+    #[test]
+    fn the_lock_votes_mark_is_on_this_nodes_nonce_and_not_on_a_plain_one() {
+        assert!(nonce_marks_lock_votes(&process_node_nonce()));
+        let plain = [0x5a; 32];
+        assert!(!nonce_marks_lock_votes(&plain));
+        let marked = mark_nonce_for_lock_votes(plain);
+        assert!(nonce_marks_lock_votes(&marked));
+        assert_eq!(marked[..24], plain[..24]);
+        // The mark follows the nonce: it cannot be copied onto another one.
+        let mut other = [0x5b; 32];
+        other[24..].copy_from_slice(&marked[24..]);
+        assert!(!nonce_marks_lock_votes(&other));
     }
 
     #[test]

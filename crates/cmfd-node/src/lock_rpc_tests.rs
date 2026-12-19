@@ -323,3 +323,94 @@ fn a_node_waiting_for_a_locked_block_serves_no_template_until_it_has_it() {
     drop(shared);
     clean_test_dir(&path);
 }
+
+fn post(endpoint: SocketAddr, target: &str, body: &[u8]) -> Reply {
+    let head = format!(
+        "POST {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    exchange(endpoint, &head, body)
+}
+
+/// A pool's node holds the pool wallet. The interface it opens for a signer
+/// answers what a signer asks and no other route.
+#[test]
+fn the_signer_interface_takes_votes_and_answers_no_other_route() {
+    let path = test_dir("lock-rpc-signer-interface");
+    clean_test_dir(&path);
+    let mut node = open(&path);
+    let genesis = node.params.genesis_hash;
+    let a1 = add(&mut node, genesis, 0x11);
+    let a2 = add(&mut node, a1, 0x12);
+    let cast = votes(&node, [1, 2], 2, a2);
+    let wallet_before = node.wallet_snapshot().unwrap();
+    let miner = hex::encode(default_miner_destination());
+    let shared = Arc::new(Mutex::new(node));
+    let loopback = "127.0.0.1:0".parse().unwrap();
+    let server = spawn_signer_rpc_server(Arc::clone(&shared), loopback).unwrap();
+    let endpoint = server.local_addr();
+
+    // What a signer asks.
+    assert_eq!(get(endpoint, "/health").status, 200);
+    let status = get(endpoint, "/v1/status");
+    assert_eq!(status.status, 200, "{}", status.body);
+    assert_eq!(status.body["tip"], hex::encode(a2));
+    assert_eq!(status.body["block_locks"]["floor"], Value::Null);
+    let handed = hand_in(endpoint, &cast);
+    assert_eq!(handed.status, 200, "{}", handed.body);
+    assert_eq!(handed.body["kept"], 2);
+    assert_eq!(handed.body["block_locks"]["floor"], place(2, a2));
+    // The vote route is as local-only here as on a node's own interface.
+    let body: Vec<u8> = cast.iter().flat_map(LockVote::encode).collect();
+    assert_eq!(
+        post_votes(endpoint, "example.com", OCTETS, &body).status,
+        403
+    );
+
+    // Every other route of a node's local interface.
+    let closed = "this interface answers only /health, /v1/status and /v1/lock-votes";
+    let template = format!("/v1/template?miner={miner}");
+    for target in [
+        "/v1/wallet",
+        "/v1/mempool",
+        "/v1/explorer",
+        "/v1/explorer/block/1",
+        "/v1/status?",
+        "/",
+        template.as_str(),
+    ] {
+        let reply = get(endpoint, target);
+        assert_eq!(reply.status, 404, "{target}");
+        assert_eq!(reply.body["error"], closed, "{target}");
+    }
+    let send = json!({ "recipient": miner, "amount": "1", "fee": "0.00000001" }).to_string();
+    let mine = format!("/v1/mine?miner={miner}&attempts=1");
+    for (target, body) in [
+        ("/v1/wallet/send", send.as_bytes()),
+        ("/v1/wallet/consolidate", b"{}".as_slice()),
+        ("/v1/transaction", b"00".as_slice()),
+        ("/v1/block", b"00".as_slice()),
+        (mine.as_str(), b"".as_slice()),
+    ] {
+        let reply = post(endpoint, target, body);
+        assert_eq!(reply.status, 404, "{target}");
+        assert_eq!(reply.body["error"], closed, "{target}");
+    }
+    {
+        let mut node = shared.lock().unwrap();
+        assert_eq!(node.state.tip(), a2);
+        assert_eq!(
+            serde_json::to_value(node.wallet_snapshot().unwrap()).unwrap(),
+            serde_json::to_value(wallet_before).unwrap()
+        );
+    }
+
+    server.stop().unwrap();
+    // Like a node's own interface, it binds loopback only.
+    assert!(matches!(
+        spawn_signer_rpc_server(Arc::clone(&shared), "0.0.0.0:0".parse().unwrap()),
+        Err(NodeError::NonLoopbackRpc(_))
+    ));
+    drop(shared);
+    clean_test_dir(&path);
+}

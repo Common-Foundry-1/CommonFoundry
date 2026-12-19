@@ -11233,9 +11233,45 @@ pub fn spawn_rpc_server(
     spawn_rpc_server_with_listener(shared, listener)
 }
 
+/// Starts an RPC service for a block-lock signer beside a node whose wallet
+/// must stay closed to local programs, such as a pool's. It answers
+/// `/health`, `/v1/status` and `/v1/lock-votes`, which is all a signer asks
+/// of its node, and no other route. The bind is loopback-only.
+pub fn spawn_signer_rpc_server(
+    shared: Arc<Mutex<Node>>,
+    bind: SocketAddr,
+) -> Result<RpcServerHandle, NodeError> {
+    if !bind.ip().is_loopback() {
+        return Err(NodeError::NonLoopbackRpc(bind));
+    }
+    let listener = TcpListener::bind(bind)
+        .map_err(|source| io_error("bind RPC listener", PathBuf::from(bind.to_string()), source))?;
+    spawn_rpc_listener(shared, listener, RpcRoutes::Signer)
+}
+
+/// The routes an RPC listener answers.
+#[derive(Clone, Copy)]
+enum RpcRoutes {
+    All,
+    /// Only what a block-lock signer asks of its node.
+    Signer,
+}
+
+fn is_signer_rpc_target(target: &str) -> bool {
+    matches!(target, "/health" | "/v1/status" | "/v1/lock-votes")
+}
+
 fn spawn_rpc_server_with_listener(
     shared: Arc<Mutex<Node>>,
     listener: TcpListener,
+) -> Result<RpcServerHandle, NodeError> {
+    spawn_rpc_listener(shared, listener, RpcRoutes::All)
+}
+
+fn spawn_rpc_listener(
+    shared: Arc<Mutex<Node>>,
+    listener: TcpListener,
+    routes: RpcRoutes,
 ) -> Result<RpcServerHandle, NodeError> {
     let local_address = listener.local_addr().map_err(NodeError::RpcIo)?;
     if !local_address.ip().is_loopback() {
@@ -11249,7 +11285,7 @@ fn spawn_rpc_server_with_listener(
     let thread_stop = Arc::clone(&stop);
     let thread = thread::Builder::new()
         .name("cmfd-rpc-listener".to_owned())
-        .spawn(move || rpc_listener_loop(shared, listener, thread_stop, active_request))
+        .spawn(move || rpc_listener_loop(shared, listener, thread_stop, active_request, routes))
         .map_err(NodeError::RpcIo)?;
     Ok(RpcServerHandle {
         local_address,
@@ -11265,6 +11301,7 @@ fn rpc_listener_loop(
     listener: TcpListener,
     stop: Arc<(Mutex<bool>, Condvar)>,
     active_request: Arc<AtomicBool>,
+    routes: RpcRoutes,
 ) -> Result<(), NodeError> {
     loop {
         if rpc_stopped(&stop)? {
@@ -11277,7 +11314,7 @@ fn rpc_listener_loop(
                 // blocking read and write deadlines.
                 stream.set_nonblocking(false).map_err(NodeError::RpcIo)?;
                 let _active_request = ActiveRpcRequest::new(Arc::clone(&active_request));
-                if let Err(error) = handle_rpc_connection_shared(&mut stream, &shared) {
+                if let Err(error) = handle_rpc_connection_shared(&mut stream, &shared, routes) {
                     let response = RpcResponse::node_error(error);
                     let _ = write_rpc_response(&mut stream, response);
                 }
@@ -11353,6 +11390,7 @@ fn rpc_lifecycle_error(message: &'static str) -> NodeError {
 fn handle_rpc_connection_shared(
     stream: &mut TcpStream,
     shared: &Arc<Mutex<Node>>,
+    routes: RpcRoutes,
 ) -> Result<(), NodeError> {
     stream
         .set_read_timeout(Some(RPC_READ_TIMEOUT))
@@ -11373,6 +11411,15 @@ fn handle_rpc_connection_shared(
             return write_rpc_response(stream, RpcResponse::node_error(error));
         }
     };
+    // A route this listener does not answer is refused on its head too.
+    if matches!(routes, RpcRoutes::Signer) && !is_signer_rpc_target(&head.target) {
+        let refusal = RpcResponse::json_error(
+            404,
+            "Not Found",
+            "this interface answers only /health, /v1/status and /v1/lock-votes",
+        );
+        return write_rpc_response(stream, refusal);
+    }
     // A local-only route is refused on its head: its body, up to the block
     // size, is never read.
     if let Some(refusal) = local_only_rpc_refusal(&head.target, &head.browser) {

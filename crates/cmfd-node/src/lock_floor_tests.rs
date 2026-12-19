@@ -822,18 +822,34 @@ fn what_this_release_states_for_mainnet_can_be_taken_up() {
 }
 
 #[test]
-fn this_release_states_no_lock_rules_for_mainnet() {
-    // The release that starts locks on mainnet states them, and this test
-    // then holds them to what was agreed.
-    assert!(lock_floor::MAINNET_LOCKS.is_none());
+fn this_release_states_the_agreed_lock_rules_for_mainnet() {
+    // Each signer's public key, as that signer sent it.
+    const SIGNERS: [&str; 3] = [
+        "707a2c304d4f20d6e21d3feeffa975f660943a27ac339d79aa24f5700ac0a7bd",
+        "7bd5f18fd7f5d7afc89571cb4f464f60ebee8648141223d9d104f67a6bebbc63",
+        "60ea44308ed857e1528cf3f28391f14ce5ae98ad21ac1a9ab70ec6566fb98e16",
+    ];
+    let stated = lock_floor::MAINNET_LOCKS
+        .as_ref()
+        .expect("this release states mainnet's lock rules");
+    assert_eq!(stated.signers.map(hex::encode), SIGNERS);
+    assert_eq!(stated.threshold, 2);
+    assert_eq!(stated.start_height, 120_734);
+    assert_eq!(stated.end_height, 383_534);
+    // A node on mainnet takes up exactly these, whatever trial rules are set.
+    let taken = lock_floor::rules_for(NetworkProfileKind::Mainnet, Some(stated), Some(&rules()))
+        .unwrap()
+        .expect("mainnet has lock rules");
+    let mut signers = SIGNERS.map(String::from);
+    signers.sort_unstable();
     assert_eq!(
-        lock_floor::rules_for(
-            NetworkProfileKind::Mainnet,
-            lock_floor::MAINNET_LOCKS.as_ref(),
-            Some(&rules())
-        ),
-        Ok(None)
+        taken.signers().iter().map(hex::encode).collect::<Vec<_>>(),
+        signers
     );
+    assert_eq!(taken.threshold(), 2);
+    assert_eq!(taken.start_height(), 120_734);
+    assert_eq!(taken.end_height(), 383_534);
+    assert_eq!(taken.window_secs(), 120);
 }
 
 #[test]

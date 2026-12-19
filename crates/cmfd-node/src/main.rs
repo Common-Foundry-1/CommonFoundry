@@ -80,7 +80,7 @@ use cmfd_node::{
     ProofProfile, canonical_network_info_json_with_record,
     canonical_network_info_json_with_v4_artifacts, compiled_production_v3_worker_sha256,
     parse_miner_destination, production_v3_package_layout, production_v4_package_artifacts,
-    spawn_rpc_server, unix_time_seconds,
+    spawn_rpc_server, spawn_signer_rpc_server, unix_time_seconds,
 };
 use cmfd_proof_worker::{ProductionV3VerifierRecord, VerifierWorkerConfig};
 use serde_json::json;
@@ -1158,6 +1158,12 @@ enum Command {
         /// enabled). Requires dashboard assets and the public pool URL.
         #[arg(long, requires_all = ["pool_dashboard_assets", "pool_public_url"])]
         pool_dashboard_bind: Option<SocketAddr>,
+        /// Loopback-only address for a block-lock signer run beside this pool
+        /// (`lock-signer-run --rpc`). It answers the node's status and takes
+        /// the signer's votes; the wallet and every other route of `run`'s
+        /// local interface stay closed. Off unless given.
+        #[arg(long)]
+        signer_rpc_bind: Option<SocketAddr>,
         /// Absolute create-new request file used by local operator controls for graceful shutdown.
         #[arg(long)]
         shutdown_request_file: Option<PathBuf>,
@@ -2715,6 +2721,7 @@ fn run_command() -> Result<(), Box<dyn std::error::Error>> {
             pool_dashboard_assets,
             pool_public_url,
             pool_dashboard_bind,
+            signer_rpc_bind,
             shutdown_request_file,
             prune_keep_blocks,
             work_threads,
@@ -2945,6 +2952,9 @@ fn run_command() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return Ok(());
             }
+            let signer_rpc = signer_rpc_bind
+                .map(|bind| spawn_signer_rpc_server(Arc::clone(&node), bind))
+                .transpose()?;
             let pool = spawn_pool_server(Arc::clone(&node), config)?;
             let dashboard = match dashboard_request {
                 Some((assets_directory, public_pool_url)) => Some(spawn_pool_dashboard(
@@ -2997,6 +3007,7 @@ fn run_command() -> Result<(), Box<dyn std::error::Error>> {
                     "work_checks_use_replay_workers": work_checks_use_replay_workers,
                     "ledger_max_bytes": pool_ledger_max_bytes,
                     "dashboard": dashboard.as_ref().map(|dashboard| format!("http://{}", dashboard.local_addr())),
+                    "signer_rpc": signer_rpc.as_ref().map(|rpc| rpc.local_addr().to_string()),
                     "used_insecure_default_miner": used_insecure_default_miner,
                     "public_peer_mode": allow_public_peers,
                     "p2p_warning": peer_warning(allow_public_peers),
@@ -3021,6 +3032,8 @@ fn run_command() -> Result<(), Box<dyn std::error::Error>> {
                     .is_some_and(|dashboard| dashboard.is_finished())
                 {
                     Some("pool dashboard")
+                } else if signer_rpc.as_ref().is_some_and(|rpc| rpc.is_finished()) {
+                    Some("signer RPC")
                 } else if inbound.is_finished() {
                     Some("inbound P2P")
                 } else if poller.as_ref().is_some_and(|poller| poller.is_finished()) {
@@ -3038,6 +3051,10 @@ fn run_command() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(work_backlog) = work_backlog {
                 work_backlog.stop();
             }
+            let signer_rpc_result = match signer_rpc {
+                Some(signer_rpc) => signer_rpc.stop(),
+                None => Ok(()),
+            };
             let dashboard_result = match dashboard {
                 Some(dashboard) => dashboard.stop().map(Some),
                 None => Ok(None),
@@ -3059,6 +3076,7 @@ fn run_command() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(pruner) = pruner {
                 pruner.stop();
             }
+            signer_rpc_result?;
             dashboard_result?;
             pool_result?;
             poll_result?;
@@ -5517,6 +5535,35 @@ mod tests {
         assert!(
             matches!(cli.command, Command::PoolServe { pool_dashboard_bind: Some(bind), .. }
             if bind == "127.0.0.1:23446".parse::<SocketAddr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn pool_serve_opens_a_signer_interface_only_when_asked() {
+        let base = [
+            "cmfd-node",
+            "pool-serve",
+            "--certificate",
+            "cert.der",
+            "--private-key",
+            "key.der",
+        ];
+        let cli = Cli::try_parse_from(base).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::PoolServe {
+                signer_rpc_bind: None,
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from(
+            base.into_iter()
+                .chain(["--signer-rpc-bind", "127.0.0.1:23447"]),
+        )
+        .unwrap();
+        assert!(
+            matches!(cli.command, Command::PoolServe { signer_rpc_bind: Some(bind), .. }
+            if bind == "127.0.0.1:23447".parse::<SocketAddr>().unwrap())
         );
     }
 

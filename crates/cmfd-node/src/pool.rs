@@ -5752,6 +5752,11 @@ fn reconcile_pool_payouts(shared: &SharedServer, create_new: bool) -> Result<(),
                 | NodeError::Chain(cmfd_consensus::ChainError::ImmatureInput(_)),
             ) => (),
             Err(NodeError::MempoolUnconfirmedInput(_)) => {
+                // The input may be an output of another signed payment of
+                // this ledger: this one is sent once that one has confirmed.
+                if payout_protection::waits_for_funding(&shared.ledger, &node, txid)? {
+                    continue;
+                }
                 // A previously signed transaction can become valid again on a
                 // later reorg. Keep its reservation; never create a replacement.
                 payout_protection::missing_funding(&shared.ledger, &node, txid)?;

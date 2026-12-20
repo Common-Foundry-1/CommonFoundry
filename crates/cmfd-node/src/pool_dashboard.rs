@@ -178,7 +178,7 @@ fn dashboard_loop(
                 thread::sleep(DASHBOARD_ACCEPT_POLL);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => thread::sleep(crate::accept_retry_pause(&error)),
         }
     }
     Ok(())

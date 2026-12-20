@@ -3753,7 +3753,7 @@ fn spawn_inbound_listener_inner_with_policy(
         .spawn(move || {
             listener_loop(
                 shared,
-                listener,
+                || listener.accept(),
                 limits,
                 thread_stop,
                 thread_active_sockets,
@@ -3772,7 +3772,7 @@ fn spawn_inbound_listener_inner_with_policy(
 
 fn listener_loop(
     shared: Arc<Mutex<Node>>,
-    listener: TcpListener,
+    mut accept: impl FnMut() -> io::Result<(TcpStream, SocketAddr)>,
     limits: PeerLimits,
     stop: Arc<AtomicBool>,
     active_sockets: Arc<ActiveSocketRegistry>,
@@ -3782,7 +3782,7 @@ fn listener_loop(
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
 
     while !stop.load(Ordering::Acquire) {
-        match listener.accept() {
+        match accept() {
             Ok((stream, remote_address)) => {
                 // Accepted sockets can inherit the listener's nonblocking mode
                 // on some platforms. PeerConnection supplies its own bounded
@@ -3855,7 +3855,7 @@ fn listener_loop(
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(LISTENER_POLL_INTERVAL);
             }
-            Err(error) => return Err(P2pError::ListenerIo(error)),
+            Err(error) => thread::sleep(crate::accept_retry_pause(&error)),
         }
     }
 
@@ -7155,6 +7155,81 @@ mod tests {
         assert!(tips_match(&source, &target));
 
         listener.stop().unwrap();
+        drop(source);
+        drop(target);
+        clean_test_dir(&source_path);
+        clean_test_dir(&target_path);
+    }
+
+    #[test]
+    fn listener_keeps_serving_after_accept_fails() {
+        let source_path = test_dir("accept-failure-source");
+        let target_path = test_dir("accept-failure-target");
+        let source = open_shared(&source_path);
+        let target = open_shared(&target_path);
+        source
+            .lock()
+            .unwrap()
+            .mine_once(
+                default_miner_destination(),
+                unix_time_seconds().unwrap(),
+                DEFAULT_MINING_ATTEMPTS,
+            )
+            .unwrap();
+
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let security = Arc::new(PeerSecurity::default());
+        register_peer_security(&target, &security).unwrap();
+        let options = InboundPeerOptions {
+            address_policy: PeerAddressPolicy::PrivateOnly,
+            nonce_override: Some(TARGET_NONCE),
+            cancellation: Some(Arc::clone(&stop)),
+            discovery: None,
+            security,
+        };
+        // The first accepts fail: once the way a connection dropped before it
+        // is taken does, once with a failure of another kind.
+        let mut failures = [
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::PermissionDenied,
+        ]
+        .into_iter();
+        let accept = move || match failures.next() {
+            Some(kind) => Err(io::Error::from(kind)),
+            None => socket.accept(),
+        };
+        let listener = {
+            let target = Arc::clone(&target);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                listener_loop(
+                    target,
+                    accept,
+                    test_limits(),
+                    stop,
+                    Arc::new(ActiveSocketRegistry::default()),
+                    options,
+                )
+            })
+        };
+
+        let relayed = relay_blocks_to_peer_once_inner_with_policy(
+            Arc::clone(&source),
+            address,
+            test_limits(),
+            PeerAddressPolicy::PrivateOnly,
+            Some(SOURCE_NONCE),
+            None,
+        )
+        .expect("the listener must still take the next connection");
+        assert_eq!(relayed.accepted_blocks, 1);
+        assert_eq!(target.lock().unwrap().peer_hello().height, 1);
+
+        stop.store(true, Ordering::Release);
+        listener.join().unwrap().unwrap();
         drop(source);
         drop(target);
         clean_test_dir(&source_path);

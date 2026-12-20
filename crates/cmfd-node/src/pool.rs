@@ -4287,7 +4287,7 @@ fn pool_listener(listener: TcpListener, shared: Arc<SharedServer>) -> Result<(),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(POOL_ACCEPT_POLL);
             }
-            Err(error) => return Err(PoolError::Io(error)),
+            Err(error) => thread::sleep(crate::accept_retry_pause(&error)),
         }
     }
     for connection in connections {

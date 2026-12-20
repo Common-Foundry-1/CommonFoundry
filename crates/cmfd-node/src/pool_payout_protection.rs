@@ -465,7 +465,17 @@ pub(super) fn auto_resolve(
                             PoolPayoutTransactionState::Prepared | PoolPayoutTransactionState::Broadcast
                         ) && !blocked.contains(&txid)
                         {
-                            "automatic: unchanged signed payout validates again without input conflicts".into()
+                            if node
+                                .state
+                                .validate_transactions_for_next_block(std::slice::from_ref(
+                                    &record.transaction,
+                                ))
+                                .is_ok()
+                            {
+                                "automatic: unchanged signed payout validates again without input conflicts".into()
+                            } else {
+                                "automatic: unchanged signed payout waits only for unconfirmed payouts of this ledger".into()
+                            }
                         } else {
                             return None;
                         }
@@ -661,6 +671,8 @@ pub(super) fn refresh_payment_states(
             .state
             .lock()
             .map_err(|_| PoolError::SharedStatePoisoned)?;
+        let input_counts = reserved_input_counts(&state);
+        let mut waiting = HashSet::new();
         state
             .payout_transactions
             .iter()
@@ -689,6 +701,11 @@ pub(super) fn refresh_payment_states(
                     ) else {
                         return None;
                     };
+                    // An input another signed payment of this ledger creates
+                    // is not missing while that payment can still confirm.
+                    if waits_for_funding_payments(node, &state, &input_counts, *id, &mut waiting) {
+                        return None;
+                    }
                     // Validation also rejects immature inputs and malformed
                     // transactions. That does not prove funding disappeared.
                     // Retain the exact signature and credit reservation and
@@ -746,7 +763,8 @@ pub(super) fn refresh_payment_states(
     Ok(())
 }
 
-fn blocking_signed_transactions(node: &Node, ledger: &Ledger) -> Vec<[u8; 32]> {
+/// How many signatures of this ledger reserve each input.
+fn reserved_input_counts(ledger: &Ledger) -> HashMap<OutPoint, usize> {
     let mut input_counts = HashMap::new();
     // Legacy abandoned records still carry live signatures and reserve inputs
     // in the wallet planner. They must also block a conflicting retry.
@@ -759,6 +777,142 @@ fn blocking_signed_transactions(node: &Node, ledger: &Ledger) -> Vec<[u8; 32]> {
             *input_counts.entry(input.previous).or_insert(0usize) += 1;
         }
     }
+    input_counts
+}
+
+/// Whether another signature of this ledger, an exchange withdrawal or a
+/// mempool transaction competes for one of the payment's inputs.
+fn input_conflict(
+    node: &Node,
+    input_counts: &HashMap<OutPoint, usize>,
+    id: &[u8; 32],
+    record: &PayoutTransactionRecord,
+) -> bool {
+    record.transaction.inputs.iter().any(|input| {
+        input_counts
+            .get(&input.previous)
+            .is_some_and(|count| *count > 1)
+            || node
+                .exchange_withdrawal_reservations
+                .contains_key(&input.previous)
+    }) || node.mempool.iter().any(|(other_id, entry)| {
+        other_id != id
+            && entry.transaction.inputs.iter().any(|input| {
+                record
+                    .transaction
+                    .inputs
+                    .iter()
+                    .any(|pending| pending.previous == input.previous)
+            })
+    })
+}
+
+/// The payments of this ledger that create the inputs of `txid` that are
+/// absent from the chain, and theirs, each after the payments it spends.
+/// `None` when an absent input is not an output of a payment this ledger
+/// still expects to confirm.
+fn funding_payments(node: &Node, ledger: &Ledger, txid: [u8; 32]) -> Option<Vec<[u8; 32]>> {
+    let mut funding = Vec::new();
+    let mut listed = HashSet::new();
+    // Depth first without recursion: a payment and its next input to look at.
+    let mut pending = vec![(txid, 0)];
+    while let Some((id, next)) = pending.pop() {
+        let inputs = &ledger.payout_transactions.get(&id)?.transaction.inputs;
+        let absent = inputs.iter().enumerate().skip(next).find(|(_, input)| {
+            node.state.utxos().get(&input.previous).is_none()
+                && !listed.contains(&input.previous.txid)
+        });
+        let Some((index, input)) = absent else {
+            if id != txid {
+                listed.insert(id);
+                funding.push(id);
+            }
+            continue;
+        };
+        let parent = input.previous.txid;
+        // The recorded state can be one refresh behind the chain, so a
+        // payment recorded as confirmed may have left it. One that is still
+        // confirmed has spent its own inputs and fails the validation below.
+        if !ledger
+            .payout_transactions
+            .get(&parent)
+            .is_some_and(|source| source.state.reserves_credit())
+        {
+            return None;
+        }
+        pending.push((id, index + 1));
+        pending.push((parent, 0));
+    }
+    Some(funding)
+}
+
+/// Whether a signed payment that does not validate alone validates in a block
+/// behind the unconfirmed payments of this ledger that create its absent
+/// inputs, none of which has a contested input. Its funding is not missing:
+/// those payments can still confirm, and it is sent once they have.
+/// `waiting` carries the payments already found to wait from one call to the
+/// next within one pass over the ledger.
+fn waits_for_funding_payments(
+    node: &Node,
+    ledger: &Ledger,
+    input_counts: &HashMap<OutPoint, usize>,
+    txid: [u8; 32],
+    waiting: &mut HashSet<[u8; 32]>,
+) -> bool {
+    if waiting.contains(&txid) {
+        return true;
+    }
+    let Some(mut funding) = funding_payments(node, ledger, txid) else {
+        return false;
+    };
+    if funding.is_empty()
+        || funding
+            .iter()
+            .any(|id| input_conflict(node, input_counts, id, &ledger.payout_transactions[id]))
+    {
+        return false;
+    }
+    funding.push(txid);
+    let package: Vec<_> = funding
+        .iter()
+        .map(|id| ledger.payout_transactions[id].transaction.clone())
+        .collect();
+    if node
+        .state
+        .validate_transactions_for_next_block(&package)
+        .is_err()
+    {
+        return false;
+    }
+    // Every payment of a block that validates also validates behind the
+    // payments before it.
+    waiting.extend(funding);
+    true
+}
+
+/// [`waits_for_funding_payments`] for a payment the mempool refused because
+/// an input is not on the chain yet.
+pub(super) fn waits_for_funding(
+    ledger: &DurableLedger,
+    node: &Node,
+    txid: [u8; 32],
+) -> Result<bool, PoolError> {
+    let state = ledger
+        .state
+        .lock()
+        .map_err(|_| PoolError::SharedStatePoisoned)?;
+    Ok(waits_for_funding_payments(
+        node,
+        &state,
+        &reserved_input_counts(&state),
+        txid,
+        &mut HashSet::new(),
+    ))
+}
+
+fn blocking_signed_transactions(node: &Node, ledger: &Ledger) -> Vec<[u8; 32]> {
+    let input_counts = reserved_input_counts(ledger);
+    let mut waiting = HashSet::new();
     ledger
         .payout_transactions
         .iter()
@@ -772,23 +926,9 @@ fn blocking_signed_transactions(node: &Node, ledger: &Ledger) -> Vec<[u8; 32]> {
             let invalid = node
                 .state
                 .validate_transactions_for_next_block(std::slice::from_ref(&record.transaction))
-                .is_err();
-            let conflicts = record.transaction.inputs.iter().any(|input| {
-                input_counts[&input.previous] > 1
-                    || node
-                        .exchange_withdrawal_reservations
-                        .contains_key(&input.previous)
-            }) || node.mempool.iter().any(|(other_id, entry)| {
-                other_id != id
-                    && entry.transaction.inputs.iter().any(|input| {
-                        record
-                            .transaction
-                            .inputs
-                            .iter()
-                            .any(|pending| pending.previous == input.previous)
-                    })
-            });
-            (invalid || conflicts).then_some(*id)
+                .is_err()
+                && !waits_for_funding_payments(node, ledger, &input_counts, *id, &mut waiting);
+            (invalid || input_conflict(node, &input_counts, id, record)).then_some(*id)
         })
         .collect()
 }

@@ -1731,3 +1731,372 @@ fn release_refuses_unproven_blockers_and_leaves_the_ledger_unchanged() {
                 && record.spent_input.is_none())
     );
 }
+
+/// A node whose pool ledger holds a run of prepared payments to `recipient`:
+/// the first validates, and each of the `children` after it spends the change
+/// of the one before. None is in the mempool, as after the blocks that held
+/// them were replaced, and the recipient is held for each child's absent
+/// input.
+fn chained_prepared_payments(
+    root: &TestRoot,
+    recipient: [u8; 32],
+    children: usize,
+) -> (PathBuf, Node, Vec<Transaction>) {
+    let data = root.path().join("node");
+    let mut node = Node::open_with_profile(&data, crate::DEVNET_PROFILE).unwrap();
+    let owner = node.wallet_destination();
+    for _ in 0..COINBASE_MATURITY + 2 {
+        let timestamp = crate::DEVNET_GENESIS_TIMESTAMP + node.state.next_height() * 60;
+        node.mine_once(owner, timestamp, 10_000).unwrap();
+    }
+    let (first, mut change) = node.prepare_dev_wallet_payment(recipient, 120, 1).unwrap();
+    assert_eq!(first.outputs[1].lock, OutputLock::Key(owner));
+    let mut payments = vec![first];
+    for _ in 0..children {
+        change -= 121;
+        let mut child = Transaction {
+            network_id: node.params.network_id,
+            version: TRANSACTION_VERSION,
+            inputs: vec![TxInput {
+                previous: OutPoint {
+                    txid: payments.last().unwrap().txid(),
+                    index: 1,
+                },
+                witness: InputWitness::Key {
+                    public_key: owner,
+                    signature: Vec::new(),
+                },
+            }],
+            outputs: vec![
+                TxOutput {
+                    value: 120,
+                    lock: OutputLock::Key(recipient),
+                    spendable_height: 0,
+                },
+                TxOutput {
+                    value: change,
+                    lock: OutputLock::Key(owner),
+                    spendable_height: 0,
+                },
+            ],
+        };
+        child.sign_all(&[&node.wallet_signing_key]).unwrap();
+        payments.push(child);
+    }
+    let ledger = protection_ledger(&node);
+    for (index, transaction) in payments.iter().enumerate() {
+        let session = index as u64 + 1;
+        register_session(&ledger, session, format!("worker{session}"), recipient).unwrap();
+        credit_accepted_share(&ledger, session, 120).unwrap();
+        ledger
+            .transaction(|state| {
+                state.payout_transactions.insert(
+                    transaction.txid(),
+                    PayoutTransactionRecord {
+                        payout: recipient,
+                        amount_atoms: 120,
+                        fee_atoms: 1,
+                        transaction: transaction.clone(),
+                        state: PoolPayoutTransactionState::Prepared,
+                        confirmations: 0,
+                        created_at: Some(PayoutTransactionLocation {
+                            height: node.state.next_height() - 1,
+                            block_id: node.state.tip(),
+                        }),
+                        confirmed_at: None,
+                        absent_through: None,
+                        spent_input: None,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+    for child in &payments[1..] {
+        payout_protection::missing_funding(&ledger, &node, child.txid()).unwrap();
+    }
+    drop(ledger);
+    (data, node, payments)
+}
+
+fn chained_payments_pool(
+    root: &TestRoot,
+    data: &Path,
+    node: Node,
+) -> (Arc<Mutex<Node>>, PoolServerHandle) {
+    let owner = node.wallet_destination();
+    let node = Arc::new(Mutex::new(node));
+    let (cert, key, _) = certificate(root);
+    let mut config = PoolServerConfig::devnet(
+        "127.0.0.1:0".parse().unwrap(),
+        fs::read(cert).unwrap(),
+        fs::read(key).unwrap(),
+        owner,
+    );
+    config.ledger_directory = Some(data.join("pool-ledger"));
+    config.payout_policy = Some(PoolPayoutPolicy {
+        minimum_payout_atoms: 100,
+        fee_atoms: 1,
+    });
+    let server = spawn_pool_server(Arc::clone(&node), config).unwrap();
+    (node, server)
+}
+
+fn mine_one(node: &mut Node) {
+    let owner = node.wallet_destination();
+    let timestamp = crate::DEVNET_GENESIS_TIMESTAMP + node.state.next_height() * 60;
+    node.mine_once(owner, timestamp, 10_000).unwrap();
+}
+
+#[test]
+fn signed_payout_waiting_for_an_unsent_payout_to_the_same_address_is_sent_after_it() {
+    let root = TestRoot::new("payout-chained-recovery");
+    let recipient = test_payout_signer().payout();
+    let (data, mut node, payments) = chained_prepared_payments(&root, recipient, 1);
+    let (parent, child) = (&payments[0], &payments[1]);
+    let owner = node.wallet_destination();
+
+    // The child's input is not on the chain, but nothing is lost: the parent
+    // validates. The old hold on the recipient is still recorded.
+    let report = inspect_pool_payout_protection(&mut node, 1).unwrap();
+    assert!(report.blocking_signed_transactions.is_empty());
+    assert!(report.spent_payout_inputs.is_empty());
+    assert_eq!(report.protection.unresolved_incidents.len(), 1);
+    assert_eq!(
+        report.protection.affected_payouts,
+        vec![hex::encode(recipient)]
+    );
+    assert_eq!(report.reserved_payout_inputs.len(), 2);
+
+    // While every payout is paused nothing is sent, the parent included.
+    let unavailable = node
+        .state
+        .utxos()
+        .iter()
+        .filter(|(_, output)| output.lock == OutputLock::Key(owner))
+        .map(|(outpoint, _)| (*outpoint, [0x55; 32]))
+        .collect();
+    node.set_exchange_withdrawal_reservations(unavailable);
+    let (node, server) = chained_payments_pool(&root, &data, node);
+    reconcile_pool_payouts(&server.shared, true).unwrap();
+    let paused = server.ledger_snapshot().unwrap();
+    assert!(paused.payout_protection.all_payouts_paused);
+    assert!(node.lock().unwrap().mempool.is_empty());
+    node.lock()
+        .unwrap()
+        .set_exchange_withdrawal_reservations(HashMap::new());
+
+    // The hold lifts by itself and the parent is sent with its exact bytes.
+    // The child waits for it: no new hold, however many times the pool looks.
+    for _ in 0..4 {
+        reconcile_pool_payouts(&server.shared, true).unwrap();
+        let waiting = server.ledger_snapshot().unwrap();
+        assert!(!waiting.payout_protection.requires_reconciliation);
+        assert_eq!(waiting.payout_protection.resolved_incidents, 2);
+        assert_eq!(waiting.payout_transactions.len(), 2);
+        let node = node.lock().unwrap();
+        assert_eq!(node.mempool.len(), 1);
+        assert_eq!(&node.mempool[&parent.txid()].transaction, parent);
+    }
+
+    // Once the parent is in a block the child is sent, also unchanged.
+    mine_one(&mut node.lock().unwrap());
+    reconcile_pool_payouts(&server.shared, true).unwrap();
+    {
+        let node = node.lock().unwrap();
+        assert_eq!(node.mempool.len(), 1);
+        assert_eq!(&node.mempool[&child.txid()].transaction, child);
+    }
+    mine_one(&mut node.lock().unwrap());
+    reconcile_pool_payouts(&server.shared, true).unwrap();
+    let paid = server.ledger_snapshot().unwrap();
+    assert_eq!(paid.payout_transactions.len(), 2);
+    assert!(
+        paid.payout_transactions
+            .iter()
+            .all(|p| p.state == "confirmed")
+    );
+    assert_eq!(paid.payouts.len(), 1);
+    assert_eq!(paid.payouts[0].confirmed_payout_atoms, 240);
+    assert_eq!(paid.payouts[0].credited_devnet_atoms, 240);
+    assert!(!paid.payouts[0].payout_on_hold);
+    assert_eq!(paid.payout_protection.resolved_incidents, 2);
+    assert!(node.lock().unwrap().mempool.is_empty());
+    server.stop().unwrap();
+
+    let node = node.lock().unwrap();
+    let ledger = protection_ledger(&node);
+    let state = ledger.state.lock().unwrap();
+    validate_ledger(&state).unwrap();
+    let protection = serde_json::to_value(&state.payout_protection).unwrap();
+    assert!(
+        protection["incidents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|incident| {
+                incident["resolution"]["operator_note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("waits only for unconfirmed payouts of this ledger")
+            })
+    );
+}
+
+#[test]
+fn a_run_of_signed_payouts_each_waiting_for_the_one_before_is_sent_one_block_apart() {
+    let root = TestRoot::new("payout-chained-run");
+    let recipient = test_payout_signer().payout();
+    let (data, mut node, payments) = chained_prepared_payments(&root, recipient, 5);
+    let report = inspect_pool_payout_protection(&mut node, 1).unwrap();
+    assert!(report.blocking_signed_transactions.is_empty());
+    assert_eq!(report.protection.unresolved_incidents.len(), 5);
+
+    let (node, server) = chained_payments_pool(&root, &data, node);
+    for payment in &payments {
+        // Twice per block: looking again sends nothing more and holds nothing.
+        for _ in 0..2 {
+            reconcile_pool_payouts(&server.shared, true).unwrap();
+            let snapshot = server.ledger_snapshot().unwrap();
+            assert!(!snapshot.payout_protection.requires_reconciliation);
+            assert_eq!(snapshot.payout_protection.resolved_incidents, 5);
+            assert_eq!(snapshot.payout_transactions.len(), 6);
+            let node = node.lock().unwrap();
+            assert_eq!(node.mempool.len(), 1);
+            assert_eq!(&node.mempool[&payment.txid()].transaction, payment);
+        }
+        mine_one(&mut node.lock().unwrap());
+    }
+    reconcile_pool_payouts(&server.shared, true).unwrap();
+    let paid = server.ledger_snapshot().unwrap();
+    assert_eq!(paid.payout_transactions.len(), 6);
+    assert!(
+        paid.payout_transactions
+            .iter()
+            .all(|p| p.state == "confirmed")
+    );
+    assert_eq!(paid.payouts.len(), 1);
+    assert_eq!(paid.payouts[0].confirmed_payout_atoms, 720);
+    assert_eq!(paid.payouts[0].credited_devnet_atoms, 720);
+    assert_eq!(paid.payout_protection.resolved_incidents, 5);
+    assert!(node.lock().unwrap().mempool.is_empty());
+    server.stop().unwrap();
+}
+
+#[test]
+fn signed_payout_stays_held_while_the_payout_it_waits_for_cannot_confirm() {
+    let root = TestRoot::new("payout-chained-dead-parent");
+    let recipient = test_payout_signer().payout();
+    let (data, mut node, payments) = chained_prepared_payments(&root, recipient, 2);
+    let owner = node.wallet_destination();
+    let mut all: Vec<_> = payments.iter().map(|p| hex::encode(p.txid())).collect();
+    all.sort();
+
+    // Another transaction in the mempool wants the first payment's input: it
+    // may never confirm, so the inputs of the payments behind it are missing
+    // after all.
+    let (other, _) = node.prepare_dev_wallet_payment(owner, 131, 1).unwrap();
+    assert_eq!(other.inputs[0].previous, payments[0].inputs[0].previous);
+    node.submit_transaction(other).unwrap();
+    let contested = inspect_pool_payout_protection(&mut node, 1).unwrap();
+    assert_eq!(contested.blocking_signed_transactions, all);
+    assert!(contested.spent_payout_inputs.is_empty());
+
+    // That transaction confirms: the first payment's input is spent on the
+    // chain.
+    mine_one(&mut node);
+    let spent = inspect_pool_payout_protection(&mut node, 1).unwrap();
+    assert_eq!(spent.blocking_signed_transactions, all);
+    assert_eq!(spent.spent_payout_inputs.len(), 1);
+    assert_eq!(
+        spent.spent_payout_inputs[0].payout_txid,
+        hex::encode(payments[0].txid())
+    );
+    assert_eq!(spent.protection.unresolved_incidents.len(), 3);
+
+    // No signature is sent or replaced, and the holds stay as they are.
+    let (node, server) = chained_payments_pool(&root, &data, node);
+    for _ in 0..4 {
+        reconcile_pool_payouts(&server.shared, true).unwrap();
+        let held = server.ledger_snapshot().unwrap();
+        assert_eq!(held.payout_protection.unresolved_incidents.len(), 3);
+        assert_eq!(held.payout_protection.resolved_incidents, 0);
+        assert_eq!(held.payout_transactions.len(), 3);
+        assert!(
+            held.payout_transactions
+                .iter()
+                .all(|p| p.state == "prepared")
+        );
+        assert!(held.payouts[0].payout_on_hold);
+        assert_eq!(held.payouts[0].reserved_payout_atoms, 360);
+        assert!(node.lock().unwrap().mempool.is_empty());
+        mine_one(&mut node.lock().unwrap());
+    }
+    server.stop().unwrap();
+}
+
+#[test]
+fn signed_payout_funded_by_a_confirmed_payout_whose_change_was_spent_is_still_released() {
+    let root = TestRoot::new("payout-chained-spent-change");
+    let recipient = test_payout_signer().payout();
+    let (_, mut node, payments) = chained_prepared_payments(&root, recipient, 1);
+    let owner = node.wallet_destination();
+    let (parent, child) = (&payments[0], &payments[1]);
+
+    // The parent confirms, and another transaction then spends its change:
+    // the child can no longer confirm on this chain.
+    node.submit_transaction(parent.clone()).unwrap();
+    mine_one(&mut node);
+    let mut spender = Transaction {
+        network_id: node.params.network_id,
+        version: TRANSACTION_VERSION,
+        inputs: child.inputs.clone(),
+        outputs: vec![TxOutput {
+            value: parent.outputs[1].value - 1,
+            lock: OutputLock::Key(owner),
+            spendable_height: 0,
+        }],
+    };
+    spender.sign_all(&[&node.wallet_signing_key]).unwrap();
+    node.submit_transaction(spender.clone()).unwrap();
+    mine_one(&mut node);
+
+    let shallow = inspect_pool_payout_protection(&mut node, 1).unwrap();
+    assert_eq!(
+        shallow.blocking_signed_transactions,
+        vec![hex::encode(child.txid())]
+    );
+    assert_eq!(shallow.protection.unresolved_incidents.len(), 1);
+    assert_eq!(shallow.spent_payout_inputs.len(), 1);
+    let spent = &shallow.spent_payout_inputs[0];
+    assert_eq!(spent.payout_txid, hex::encode(child.txid()));
+    assert_eq!(spent.input_txid, hex::encode(parent.txid()));
+    assert_eq!(spent.input_index, 1);
+    assert_eq!(spent.spender_txid, hex::encode(spender.txid()));
+    assert_eq!(spent.confirmations, 1);
+    assert!(!spent.releasable);
+
+    for _ in 0..POOL_LEDGER_RETIRE_CONFIRMATIONS - 1 {
+        mine_one(&mut node);
+    }
+    let deep = inspect_pool_payout_protection(&mut node, 1).unwrap();
+    assert!(deep.spent_payout_inputs[0].releasable);
+    let mut release = protection_request(&deep);
+    release.release_spent_payments = vec![child.txid()];
+    let released = reconcile_pool_payout_protection(&mut node, release).unwrap();
+    assert!(!released.protection.requires_reconciliation);
+    assert!(released.blocking_signed_transactions.is_empty());
+    assert!(released.spent_payout_inputs.is_empty());
+    assert!(node.mempool.is_empty());
+    let ledger = protection_ledger(&node);
+    let state = ledger.state.lock().unwrap();
+    validate_ledger(&state).unwrap();
+    assert_eq!(
+        state.payout_transactions[&child.txid()].state,
+        PoolPayoutTransactionState::InputsSpent
+    );
+    assert_eq!(
+        state.payout_transactions[&parent.txid()].state,
+        PoolPayoutTransactionState::Confirmed
+    );
+}

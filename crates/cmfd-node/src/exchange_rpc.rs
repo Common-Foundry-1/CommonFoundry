@@ -472,7 +472,7 @@ fn exchange_rpc_listener_loop(
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => break Err(NodeError::RpcIo(error)),
+            Err(error) => thread::sleep(crate::accept_retry_pause(&error)),
         }
     };
     let cleanup_result = join_exchange_workers(workers);

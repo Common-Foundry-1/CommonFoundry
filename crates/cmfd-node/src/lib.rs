@@ -11296,6 +11296,27 @@ fn spawn_rpc_listener(
     })
 }
 
+/// How long a listener waits before it tries `accept` again after a failure
+/// that may not have passed yet.
+const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(200);
+
+/// What a listener does when `accept` fails with anything but "no connection
+/// is waiting": it carries on, after the pause returned here. A connection
+/// that was dropped before it was taken has already left the queue, so the
+/// next one can be taken at once. Any other failure is logged and tried again
+/// after a short pause. The listener's own stop signal still ends its loop.
+pub(crate) fn accept_retry_pause(error: &io::Error) -> Duration {
+    match error.kind() {
+        io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::Interrupted => Duration::ZERO,
+        _ => {
+            tracing::warn!(error = %error, "accepting a connection failed; trying again");
+            ACCEPT_ERROR_PAUSE
+        }
+    }
+}
+
 fn rpc_listener_loop(
     shared: Arc<Mutex<Node>>,
     listener: TcpListener,
@@ -11325,7 +11346,7 @@ fn rpc_listener_loop(
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(NodeError::RpcIo(error)),
+            Err(error) => thread::sleep(accept_retry_pause(&error)),
         }
     }
 }

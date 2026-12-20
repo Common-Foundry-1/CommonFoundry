@@ -1,14 +1,14 @@
 # Common Foundry for HiveOS
 
-This is the NVIDIA mainnet custom-miner package. Version 1.0.27 has the miner
-of 1.0.26, which searches faster: the GPU keeps searching while shares are with the pool, and the search
+This is the NVIDIA mainnet custom-miner package. Version 1.0.28 keeps the search
+of 1.0.26, which is faster: the GPU keeps searching while shares are with the pool, and the search
 kernel is newer. The speed-up was measured on an RTX 4070 Ti SUPER, an
 RTX 4090 and an RTX 5070 Ti; other cards were not measured. Pools, shares and proofs are
 unchanged. Leave the GPU memory clock at stock: a low memory clock lock, such
 as 810 MHz, halves the rate.
 
 In your flight sheet, choose **Custom** and use the installation URL for
-`commonfoundry-mainnet-hiveos-1.0.27.tar.gz` from the official release.
+`commonfoundry-mainnet-hiveos-1.0.28.tar.gz` from the official release.
 
 - **Wallet template:** `%WAL%` (your CMFD receive address: a checksummed `cmfd1...` address or the 64-character destination public key)
 - **Pool URL:** the complete `cmfd+tls://IP:PORT?pin=...` URL supplied by the pool
@@ -49,7 +49,7 @@ wallet address and the correct pool certificate pin are required.
 For manual installation, run HiveOS's own installer with the official asset URL:
 
 ```sh
-/hive/miners/custom/custom-get 'https://github.com/Common-Foundry-1/CommonFoundry-Binaries/releases/download/v1.0.27/commonfoundry-mainnet-hiveos-1.0.27.tar.gz'
+/hive/miners/custom/custom-get 'https://github.com/Common-Foundry-1/CommonFoundry-Binaries/releases/download/v1.0.28/commonfoundry-mainnet-hiveos-1.0.28.tar.gz'
 ```
 
 Verify the archive against the release's signed checksum manifest. Allow the

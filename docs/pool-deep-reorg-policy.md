@@ -48,6 +48,18 @@ wallet. It does not approve an actual ledger adjustment or money movement.
   transaction ID, chain tip, next height and any absent outpoints on each new
   chain observation. Missing inputs can return after a reorganization; their
   absence never authorizes discarding or replacing a signature.
+- A signed payment whose absent input is an output of another unconfirmed
+  signed payment of the same ledger is waiting, not missing its funding, as
+  long as the whole run back to the chain validates as one block and no other
+  signature, mempool transaction or exchange withdrawal reservation wants an
+  input of the payments it waits for. A waiting payment does not block, raises
+  no `missing_payout_funding` incident and is not logged as a validation
+  failure; an incident already recorded for it resolves by itself. The pool
+  sends the first payment of the run unchanged, and each later one unchanged
+  once the one before it is in a block. This is the state a replaced block
+  leaves behind when a payout had spent the change of an earlier payout in
+  that block. If a payment of the run can no longer confirm, the payments
+  behind it block and are held as before.
 - Reconciliation, incidents and automatic payouts wait while the node is below
   the chain height the ledger last reconciled against, as after a restart on a
   node that is still catching up. Fewer confirmations from a node that is
@@ -188,7 +200,8 @@ that bound fails closed instead of dropping audit history.
 Tests cover credited reward loss, funded/unfunded holds, actual paid-reward
 reorgs, restart persistence, restored backing requiring explicit resume, repeated
 reorgs without duplicate credit/payment, exact transaction retry, stale operator
-requests, held input exclusion, legacy abandoned signatures, exclusive ledger
+requests, held input exclusion, legacy abandoned signatures, signed payments
+waiting for earlier unconfirmed payouts of the ledger, exclusive ledger
 locking and corrupt/missing/torn persistence. Dashboard tests cover both scoped
 and global holds, old API compatibility, and a fresh snapshot clearing the banner.
 

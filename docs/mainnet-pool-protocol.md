@@ -184,6 +184,12 @@ Server checks, in order, and the error each one sends before closing:
 | `job.challenge.target` | [u8; 32] | Chain target |
 | `job.share_target` | [u8; 32] | Share target, always easier than or equal to the chain target |
 
+The reference pool can publish a replacement job while a share is waiting for
+verification or being verified. On a tip change it removes queued checks for
+the retired job. Running checks still finish and go through the usual parent
+and credit checks. A client can therefore receive a new `job` before the
+`share_result` for an earlier submission.
+
 The miner evaluates the ForgeMatrix work relation for `challenge` and a
 candidate nonce, exactly as for solo mining, and obtains a 32-byte work
 digest. The work relation is defined by the consensus specification and the
@@ -198,9 +204,11 @@ origin = u64_le(BLAKE3-derive-key("CMFD/DEVNET-POOL/NONCE-ORIGIN/V1",
                   job_id || u64_le(session_id))[0..8])
 ```
 
-The reference miner starts there and continues its search from that point
-until a new job arrives, then recomputes the origin for the new `job_id`. The
-server does not enforce this; it only avoids collisions.
+The reference miner uses this origin on the first search for a challenge.
+It keeps the next nonce for the eight most recent challenges in memory.
+If the same challenge returns after a disconnect or under another job ID,
+the miner resumes there to avoid repeating completed work. A partial GPU
+batch advances no nonces. The server does not enforce the choice of origin.
 
 ### `submit_share` (client to server)
 
@@ -221,8 +229,8 @@ pool proves and submits through ordinary node validation.
 | `completed_work` | u64 | Cumulative nonces evaluated in this session |
 | `search_micros` | u64 | Cumulative search time in microseconds |
 
-Used only for the reported hashrate on the pool dashboard. It is not used for
-crediting and gets no reply.
+The pool uses progress only for the dashboard hashrate. It sends no
+acknowledgment. It may push a replacement job when it receives progress.
 
 ### `share_result` (server to client)
 
@@ -250,6 +258,14 @@ in atoms (1 CMFD = 100,000,000 atoms).
 | `share_rate_limited` | false | yes | Per-session rate limit hit |
 | `share_verifier_busy` | false | yes | Share-check queue full or wait exceeded |
 | `verifier_busy` | false | yes | Node block verifier busy |
+
+On a retryable reply the reference miner waits at least 250 ms and retries
+only while the job is current. It checks for replacement jobs while waiting.
+A rate limit applies to the whole connection. A busy verifier gets one
+ordinary retry at a time. Another busy reply restarts the wait for all
+ordinary retries on that job. The miner matches receipts by job ID and
+nonce even after a job change and tracks outstanding submissions separately
+from unsent hits.
 
 ### `error` (server to client)
 

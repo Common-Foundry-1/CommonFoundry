@@ -12,6 +12,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -110,7 +111,7 @@ __host__ __device__ int8_t synthetic_weight(uint32_t layer, uint32_t common,
                                8);
 }
 
-constexpr int8_t decode_model_byte(uint8_t value) {
+__host__ __device__ constexpr int8_t decode_model_byte(uint8_t value) {
     return static_cast<int8_t>(static_cast<int16_t>(value) - 125);
 }
 
@@ -175,7 +176,7 @@ __global__ void initialize_weights(int8_t* weights, size_t count, uint32_t width
     }
 }
 
-__global__ void transpose_square_layer(const int8_t* input, int8_t* output,
+__global__ void transpose_square_layer(const uint8_t* input, int8_t* output,
                                        uint32_t width) {
     __shared__ int8_t tile[32][33];
     const uint32_t source_column = blockIdx.x * 32 + threadIdx.x;
@@ -183,7 +184,7 @@ __global__ void transpose_square_layer(const int8_t* input, int8_t* output,
     for (uint32_t offset = 0; offset < 32; offset += 8) {
         if (source_column < width && source_row + offset < width) {
             tile[threadIdx.y + offset][threadIdx.x] =
-                input[size_t(source_row + offset) * width + source_column];
+                decode_model_byte(input[size_t(source_row + offset) * width + source_column]);
         }
     }
     __syncthreads();
@@ -197,21 +198,20 @@ __global__ void transpose_square_layer(const int8_t* input, int8_t* output,
     }
 }
 
+// One warp per transposed row, used by the centered-limb replay paths.
 __global__ void calculate_weight_row_sums(const int8_t* transposed_weights,
-                                          int32_t* sums, uint32_t layers,
-                                          uint32_t width) {
-    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t count = size_t(layers) * width;
-    if (index >= count) return;
-    const uint32_t layer = static_cast<uint32_t>(index / width);
-    const uint32_t column = static_cast<uint32_t>(index % width);
-    const int8_t* weights = transposed_weights +
-                            size_t(layer) * width * width + size_t(column) * width;
-    int32_t sum = 0;
-    for (uint32_t common = 0; common < width; ++common) {
-        sum += weights[common];
-    }
-    sums[index] = sum;
+                                          int32_t* sums) {
+    constexpr unsigned kWords = PRODUCTION_WIDTH / sizeof(int);
+    static_assert(PRODUCTION_WIDTH % (32 * sizeof(int)) == 0);
+    const int lane = threadIdx.x % 32;
+    const size_t row = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
+    const int* words = reinterpret_cast<const int*>(transposed_weights) + row * kWords;
+    int sum = 0;
+    for (unsigned i = lane; i < kWords; i += 32)
+        sum = __dp4a(words[i], 0x01010101, sum);
+    for (int d = 16; d; d >>= 1)
+        sum += __shfl_down_sync(0xffffffffU, sum, d);
+    if (lane == 0) sums[row] = sum;
 }
 
 __global__ void initialize_activation(const int8_t* base_input, int8_t* limbs,
@@ -455,6 +455,7 @@ void launch_stacked_limb_gemm(const int8_t* limbs, const int8_t* weights,
 
 #include "fused_limb_layer.cuh"
 #include "wide_limb_layer.cuh"
+#include "turing_limb_layer.cuh"
 
 // fork: -1 = classic CUTLASS GEMM + reduce kernel, otherwise fused configuration id.
 int fused_config = -1;
@@ -894,8 +895,12 @@ class ProductionModel {
 
     ~ProductionModel() { evict(); }
 
-    void ensure_loaded() {
+    void ensure_loaded(bool use_turing_layout = false) {
         if (weights_ == nullptr) load();
+        if (use_turing_layout != turing_layout_) {
+            turing::swap_weight_panels(weights_);
+            turing_layout_ = use_turing_layout;
+        }
     }
 
     void evict() {
@@ -907,6 +912,7 @@ class ProductionModel {
         device_weight_row_sums_ = nullptr;
         device_base_ = nullptr;
         weights_ = nullptr;
+        turing_layout_ = false;
     }
 
     bool real_model() const { return !model_path_.empty(); }
@@ -949,42 +955,58 @@ class ProductionModel {
                               cudaMemcpyHostToDevice),
                    "copy production base input");
 
-        int8_t* device_canonical_layer = nullptr;
-        cuda_check(cudaMalloc(&device_canonical_layer, layer_cells),
-                   "allocate canonical weight layer");
+        // Read the next encoded layer while the previous one is copied and
+        // transposed. Both GPU operations use the same stream and scratch layer.
+        uint8_t* pinned = nullptr;
+        const auto status = cudaMallocHost(&pinned, 2 * layer_cells);
+        if (status == cudaErrorMemoryAllocation || status == cudaErrorNotSupported) {
+            cudaGetLastError();  // use a pageable buffer and synchronous copies
+            pinned = nullptr;
+        } else {
+            cuda_check(status, "allocate pinned production weight buffers");
+        }
+        std::unique_ptr<uint8_t, decltype(&cudaFreeHost)> staging(pinned, cudaFreeHost);
+        std::vector<uint8_t> pageable(pinned ? 0 : layer_cells);
+        uint8_t* encoded = nullptr;
+        cuda_check(cudaMalloc(&encoded, layer_cells), "allocate encoded weight layer");
+        std::unique_ptr<uint8_t, decltype(&cudaFree)> scratch(encoded, cudaFree);
         cuda_check(cudaMalloc(&device_weight_row_sums_,
-                              size_t(PRODUCTION_LAYERS) * PRODUCTION_WIDTH *
-                                  sizeof(int32_t)),
+                              size_t(PRODUCTION_LAYERS) * PRODUCTION_WIDTH * sizeof(int32_t)),
                    "allocate weight row sums");
-        std::vector<uint8_t> encoded_layer(layer_cells);
-        std::vector<int8_t> canonical_layer(layer_cells);
         first_canonical_layer_.resize(layer_cells);
         const dim3 transpose_threads(32, 8);
-        const dim3 transpose_blocks(PRODUCTION_WIDTH / 32,
-                                    PRODUCTION_WIDTH / 32);
+        const dim3 transpose_blocks(PRODUCTION_WIDTH / 32, PRODUCTION_WIDTH / 32);
         for (uint32_t layer = 0; layer < PRODUCTION_LAYERS; ++layer) {
-            model.read(reinterpret_cast<char*>(encoded_layer.data()), encoded_layer.size());
+            uint8_t* bytes = pinned ? pinned + (layer % 2) * layer_cells : pageable.data();
+            model.read(reinterpret_cast<char*>(bytes), layer_cells);
             if (!model) throw std::runtime_error("read production weight layer");
-            std::transform(encoded_layer.begin(), encoded_layer.end(), canonical_layer.begin(),
-                           decode_model_byte);
-            if (layer == 0) first_canonical_layer_ = canonical_layer;
-            cuda_check(cudaMemcpy(device_canonical_layer, canonical_layer.data(),
-                                  canonical_layer.size(), cudaMemcpyHostToDevice),
-                       "copy canonical production weight layer");
+            if (layer == 0) {
+                std::transform(bytes, bytes + layer_cells, first_canonical_layer_.begin(),
+                               decode_model_byte);
+            }
+            if (pinned) {
+                // By the time we read into the other slot again, the device
+                // has finished with it. No second device copy is needed.
+                cuda_check(cudaStreamSynchronize(nullptr), "finish previous weight upload");
+                cuda_check(cudaMemcpyAsync(encoded, bytes, layer_cells, cudaMemcpyHostToDevice),
+                           "upload encoded production weight layer");
+            } else {
+                cuda_check(cudaMemcpy(encoded, bytes, layer_cells, cudaMemcpyHostToDevice),
+                           "copy encoded production weight layer");
+            }
             transpose_square_layer<<<transpose_blocks, transpose_threads>>>(
-                device_canonical_layer, weights_ + size_t(layer) * layer_cells,
-                PRODUCTION_WIDTH);
+                encoded, weights_ + size_t(layer) * layer_cells, PRODUCTION_WIDTH);
             cuda_check(cudaGetLastError(), "transpose production weight layer");
         }
-        const size_t row_sum_count = size_t(PRODUCTION_LAYERS) * PRODUCTION_WIDTH;
-        calculate_weight_row_sums<<<
-            static_cast<uint32_t>((row_sum_count + THREADS - 1) / THREADS), THREADS>>>(
-            weights_, device_weight_row_sums_, PRODUCTION_LAYERS, PRODUCTION_WIDTH);
+        constexpr unsigned rows = PRODUCTION_LAYERS * PRODUCTION_WIDTH;
+        static_assert(THREADS % 32 == 0 && rows % (THREADS / 32) == 0);
+        calculate_weight_row_sums<<<rows / (THREADS / 32), THREADS>>>(
+            weights_, device_weight_row_sums_);
         cuda_check(cudaDeviceSynchronize(), "prepare real production weights");
-        cudaFree(device_canonical_layer);
     }
 
     std::string model_path_;
+    bool turing_layout_ = false;
     int8_t* weights_ = nullptr;
     int8_t* device_base_ = nullptr;
     int32_t* device_weight_row_sums_ = nullptr;
@@ -1135,42 +1157,53 @@ void run_production_replay(ProductionModel& model, const char* coefficient_path,
     cudaFree(limbs);
 }
 
-void run_production_search_batch(ProductionModel& model, uint32_t batch_size,
+bool run_production_search_batch(ProductionModel& model, uint32_t batch_size,
                                  const char* coefficient_path,
                                  const char* output_prefix,
-                                 const char* challenge_path = nullptr) {
+                                 const char* challenge_path = nullptr,
+                                 bool interruptible = false) {
     if (output_prefix == nullptr || coefficient_path == nullptr || batch_size == 0 ||
         batch_size > 64) {
         throw std::runtime_error("invalid ProductionV4 search batch");
     }
-    model.ensure_loaded();
+    const bool use_turing = fused_config == turing::CONFIG;
+    model.ensure_loaded(use_turing);
     const size_t cells = size_t(PRODUCTION_ROWS) * PRODUCTION_WIDTH;
     const size_t batch_cells = size_t(batch_size) * cells;
     const size_t layer_cells = size_t(PRODUCTION_WIDTH) * PRODUCTION_WIDTH;
     const auto coefficients =
         load_coefficient_batch(coefficient_path, PRODUCTION_LAYERS, batch_size);
 
-    // fork: buffers persist across batches (allocated for the largest batch seen),
-    // instead of ~200-900 MB cudaMalloc/cudaFree per batch.
+    // Reuse buffers across batches. After a startup scan, give back the
+    // excess allocation when search settles on a smaller size. A single
+    // short tail or variable-size pool verification must not cause churn.
     static uint32_t capacity = 0;
+    static uint32_t previous_size = 0, consecutive = 0;
+    consecutive = previous_size == batch_size ? std::min(3U, consecutive + 1) : 1;
+    previous_size = batch_size;
+    const bool trim = challenge_path && consecutive == 3 && batch_size < capacity;
     static int8_t* limbs = nullptr;
     static int8_t* limbs_next = nullptr;  // fused: double-buffered limbs
     static int32_t* limb_accumulators = nullptr;
     static uint32_t* activations = nullptr;
     static uint32_t* device_coefficients = nullptr;
-    // The two paths need different buffers, so a path change (the fused
-    // self-check falling back to the classic path) reallocates them.
-    static bool allocated_for_fused = false;
-    const bool wants_fused = fused_config >= 0;
-    if (batch_size > capacity || wants_fused != allocated_for_fused) {
+    // The startup check can switch between kernels or fall back to classic.
+    enum class Buffers { Classic, Fused, Turing };
+    static Buffers allocated = Buffers::Classic;
+    const auto wanted = use_turing ? Buffers::Turing :
+                        fused_config >= 0 ? Buffers::Fused : Buffers::Classic;
+    if (batch_size > capacity || wanted != allocated || trim) {
         cudaFree(limbs); cudaFree(limbs_next); cudaFree(limb_accumulators);
         cudaFree(activations); cudaFree(device_coefficients);
-        limbs_next = nullptr; limb_accumulators = nullptr;
-        const uint32_t allocation = std::max(batch_size, capacity);
-        allocated_for_fused = wants_fused;
+        limbs = nullptr; limbs_next = nullptr; limb_accumulators = nullptr;
+        activations = nullptr; device_coefficients = nullptr;
+        const uint32_t allocation = batch_size;
+        capacity = 0;
         const size_t max_cells = size_t(allocation) * cells;
-        cuda_check(cudaMalloc(&limbs, 4 * max_cells),
-                   "allocate production search-batch activation limbs");
+        if (!use_turing) {
+            cuda_check(cudaMalloc(&limbs, 4 * max_cells),
+                       "allocate production search-batch activation limbs");
+        }
         if (fused_config >= 0) {
             // the fused kernel keeps accumulators in registers: 4x less memory
             cuda_check(cudaMalloc(&limbs_next, 4 * max_cells),
@@ -1185,6 +1218,7 @@ void run_production_search_batch(ProductionModel& model, uint32_t batch_size,
                               size_t(allocation) * (PRODUCTION_LAYERS + 1) * MASK_COEFFICIENTS * sizeof(uint32_t)),
                    "allocate production search-batch coefficients");
         capacity = allocation;
+        allocated = wanted;
     }
     cuda_check(cudaMemcpy(device_coefficients, coefficients.data(),
                           coefficients.size() * sizeof(uint32_t), cudaMemcpyHostToDevice),
@@ -1210,16 +1244,52 @@ void run_production_search_batch(ProductionModel& model, uint32_t batch_size,
     }
     const uint32_t group_lanes =
         fused_sub_batch == 0 ? batch_size : std::min(fused_sub_batch, batch_size);
+    // Only the interruptible pool-search command uses this exchange. Keep
+    // the GPU one group of layers ahead of the host. Re-recording the event
+    // after waiting for the previous group overlaps the round trip with GPU
+    // work and bounds the amount already queued when the pool job changes.
+    const uint32_t work = batch_size * PRODUCTION_LAYERS;
+    const uint32_t interval = work / (batch_size <= 16 ? 24 : 48);
+    uint32_t next_poll = interval;
+    auto poll_search = [&](uint32_t done) {
+        if (done < next_poll || done == work) return true;
+        if (next_poll > interval)
+            cuda_check(cudaEventSynchronize(stop), "wait for search checkpoint");
+        cuda_check(cudaEventRecord(stop), "record search checkpoint");
+        next_poll = (done / interval + 1) * interval;
+        std::puts("CMFD_V4_SEARCH_POLL");
+        std::fflush(stdout);
+        std::string reply;
+        if (!std::getline(std::cin, reply)) throw std::runtime_error("missing search poll response");
+        if (!reply.empty() && reply.back() == '\r') reply.pop_back();
+        if (reply == "CONTINUE") return true;
+        if (reply != "CANCEL") throw std::runtime_error("invalid search poll response");
+        cuda_check(cudaEventSynchronize(stop), "finish cancelled search");
+        cudaEventDestroy(stop);
+        cudaEventDestroy(start);
+        return false;
+    };
     for (uint32_t first = 0; first < batch_size && fused_config >= 0; first += group_lanes) {
-        // Lanes [first, first + lanes) run every layer before the next group
-        // starts; every group reuses the first lanes' limb buffers.
+        // Each group finishes all layers before the next group starts.
         const uint32_t lanes = std::min(group_lanes, batch_size - first);
         const uint32_t* group_coefficients =
             device_coefficients + size_t(first) * (PRODUCTION_LAYERS + 1) * MASK_COEFFICIENTS;
-        initialize_activation_batch<<<
-            static_cast<uint32_t>((size_t(lanes) * cells + THREADS - 1) / THREADS), THREADS>>>(
-            model.base(), limbs, nullptr, group_coefficients, PRODUCTION_ROWS,
-            PRODUCTION_WIDTH, lanes);
+        const uint32_t group_blocks =
+            static_cast<uint32_t>((size_t(lanes) * cells + THREADS - 1) / THREADS);
+        int8_t* group_limbs = limbs;
+        if (use_turing) {
+            // The final layer reads limbs_next and writes this group's
+            // canonical values over its now-unused first set of limbs.
+            // Use disjoint slices so earlier groups keep their results.
+            static_assert(PRODUCTION_LAYERS % 2 == 0);
+            group_limbs = reinterpret_cast<int8_t*>(activations + size_t(first) * cells);
+            turing::initialize<<<group_blocks, THREADS>>>(
+                model.base(), group_limbs, group_coefficients);
+        } else {
+            initialize_activation_batch<<<group_blocks, THREADS>>>(
+                model.base(), limbs, nullptr, group_coefficients, PRODUCTION_ROWS,
+                PRODUCTION_WIDTH, lanes);
+        }
         bool all_layers_done = false;
         if (fused_config == wide::CHAIN_CONFIG) {
             fused::LayerArgs args;
@@ -1232,11 +1302,13 @@ void run_production_search_batch(ProductionModel& model, uint32_t batch_size,
             args.layer = 0;
             args.m_rows = lanes * PRODUCTION_ROWS * 4;
             all_layers_done = wide::launch_all_layers(args);
+            if (interruptible && all_layers_done && !poll_search((first + lanes) * PRODUCTION_LAYERS))
+                return false;
         }
         for (uint32_t layer = 0; layer < PRODUCTION_LAYERS && !all_layers_done; ++layer) {
             fused::LayerArgs args;
-            args.limbs_in = (layer & 1) ? limbs_next : limbs;
-            args.limbs_out = (layer & 1) ? limbs : limbs_next;
+            args.limbs_in = (layer & 1) ? limbs_next : group_limbs;
+            args.limbs_out = (layer & 1) ? group_limbs : limbs_next;
             args.weights = model.weights() + size_t(layer) * layer_cells;
             args.activations_out =
                 layer + 1 == PRODUCTION_LAYERS ? activations + size_t(first) * cells : nullptr;
@@ -1244,8 +1316,11 @@ void run_production_search_batch(ProductionModel& model, uint32_t batch_size,
             args.coefficients = group_coefficients;
             args.layer = layer;
             args.m_rows = lanes * PRODUCTION_ROWS * 4;
-            if (wide::config_exists(fused_config)) wide::launch_layer(args);
+            if (use_turing) turing::launch_layer(args);
+            else if (wide::config_exists(fused_config)) wide::launch_layer(args);
             else fused::launch_fused_layer(fused_config, args);
+            if (interruptible && !poll_search(first * PRODUCTION_LAYERS + (layer + 1) * lanes))
+                return false;
         }
     }
     for (uint32_t layer = 0; layer < PRODUCTION_LAYERS && fused_config < 0; ++layer) {
@@ -1258,6 +1333,7 @@ void run_production_search_batch(ProductionModel& model, uint32_t batch_size,
             device_coefficients,
             model.row_sums() + size_t(layer) * PRODUCTION_WIDTH, layer,
             PRODUCTION_ROWS, PRODUCTION_WIDTH, batch_size);
+        if (interruptible && !poll_search((layer + 1) * batch_size)) return false;
     }
     cuda_check(cudaEventRecord(stop), "record search-batch stop");
     cuda_check(cudaEventSynchronize(stop), "finish production search batch");
@@ -1287,14 +1363,16 @@ void run_production_search_batch(ProductionModel& model, uint32_t batch_size,
         const uint32_t lane_cells = static_cast<uint32_t>(cells);
         const uint32_t chunks = (uint32_t((10 + uint64_t(lane_cells)) * 4) + 1023) / 1024;
         if (chunks != 2049) throw std::runtime_error("unexpected BLAKE3 chunk count");
-        uint32_t* device_challenges = nullptr;
-        uint32_t* device_cvs = nullptr;
-        uint32_t* device_digests = nullptr;
-        unsigned int* device_flag = nullptr;
-        cuda_check(cudaMalloc(&device_challenges, challenge_words.size() * 4), "allocate digest challenges");
-        cuda_check(cudaMalloc(&device_cvs, size_t(batch_size) * chunks * 32), "allocate digest chaining values");
-        cuda_check(cudaMalloc(&device_digests, size_t(batch_size) * 32), "allocate digests");
-        cuda_check(cudaMalloc(&device_flag, sizeof(unsigned int)), "allocate digest flag");
+        // The final layer has finished with the limb buffer. Its allocation
+        // is at least batch_cells words and is disjoint from activations on
+        // every backend. Reuse it for this batch's digest scratch space.
+        const size_t words = size_t(batch_size) * 8;
+        if (words * (chunks + 2) + 1 > batch_cells)
+            throw std::runtime_error("digest scratch exceeds limb buffer");
+        auto* device_challenges = reinterpret_cast<uint32_t*>(fused_config >= 0 ? limbs_next : limbs);
+        auto* device_cvs = device_challenges + words;
+        auto* device_digests = device_cvs + words * chunks;
+        auto* device_flag = device_digests + words;
         cuda_check(cudaMemset(device_flag, 0, sizeof(unsigned int)), "clear digest flag");
         cuda_check(cudaMemcpy(device_challenges, challenge_words.data(), challenge_words.size() * 4,
                               cudaMemcpyHostToDevice), "copy digest challenges");
@@ -1302,13 +1380,12 @@ void run_production_search_batch(ProductionModel& model, uint32_t batch_size,
             activations, device_challenges, lane_cells, chunks, key, device_cvs, device_flag);
         fork_b3::tree_root<<<batch_size, 1024>>>(device_cvs, chunks, key, device_digests);
         cuda_check(cudaGetLastError(), "launch BLAKE3 digest kernels");
-        std::vector<uint32_t> digest_words(size_t(batch_size) * 8);
-        unsigned int flag = 0;
+        std::vector<uint32_t> digest_words(words + 1);
         cuda_check(cudaMemcpy(digest_words.data(), device_digests, digest_words.size() * 4,
-                              cudaMemcpyDeviceToHost), "copy digests");
-        cuda_check(cudaMemcpy(&flag, device_flag, sizeof(flag), cudaMemcpyDeviceToHost), "copy digest flag");
-        cudaFree(device_flag); cudaFree(device_digests); cudaFree(device_cvs); cudaFree(device_challenges);
-        if (flag != 0) throw std::runtime_error("final activation contains a noncanonical field value");
+                              cudaMemcpyDeviceToHost), "copy digests and canonicality flag");
+        if (digest_words.back() != 0)
+            throw std::runtime_error("final activation contains a noncanonical field value");
+        digest_words.pop_back();
         std::vector<uint8_t> digest_bytes(digest_words.size() * 4);
         for (size_t i = 0; i < digest_words.size(); ++i)
             for (int b = 0; b < 4; ++b) digest_bytes[4 * i + b] = uint8_t(digest_words[i] >> (8 * b));
@@ -1330,6 +1407,7 @@ void run_production_search_batch(ProductionModel& model, uint32_t batch_size,
 
     cudaEventDestroy(stop);
     cudaEventDestroy(start);
+    return true;
 }
 
 void run_production_benchmark(const char* model_path, const char* coefficient_path,
@@ -1356,15 +1434,11 @@ std::vector<char> read_whole_file(const std::string& path) {
     return std::vector<char>(std::istreambuf_iterator<char>(input), {});
 }
 
-// The fused kernel serves only batched search. Before a server reports ready,
-// three fixed lanes are replayed through it and through the classic per-nonce
-// path on this very GPU; their final activations must be identical. Any
-// difference or failure disables the fused kernel for this process, and the
-// classic path then serves every request. With lane groups in use the check
-// batch runs as a group of two lanes and a group of one, so it covers both a
-// multi-lane group and a group that does not start at lane 0. Where the wide
-// kernel is in use, the configuration that serves its other batch sizes is
-// checked in the same way.
+// Compare fixed lanes against the classic per-nonce path before serving
+// batched searches. Any mismatch or error disables fusion for this process.
+// Turing checks a fourth lane to exercise a partial tile. Sub-batch tests
+// include a group starting past lane 0. Test the wide kernel's alternative
+// configuration too, since it serves some batch sizes.
 void run_fused_self_check(ProductionModel& model) {
     namespace fs = std::filesystem;
     const fs::path directory =
@@ -1372,7 +1446,7 @@ void run_fused_self_check(ProductionModel& model) {
         ("cmfd-v4-fused-check-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     const char* outcome = "EXACT";
-    constexpr uint32_t check_lanes = 3;
+    const uint32_t check_lanes = fused_config == turing::CONFIG ? 4 : 3;
     const uint32_t configured_sub_batch = fused_sub_batch;
     const int configured_config = fused_config;
     std::vector<int> configs{fused_config};
@@ -1402,8 +1476,9 @@ void run_fused_self_check(ProductionModel& model) {
         }
         for (const int config : configs) {
             fused_config = config;
-            // the wide kernel takes groups of 3 lanes
-            if (configured_sub_batch != 0) fused_sub_batch = wide::config_exists(config) ? 3 : 2;
+            if (configured_sub_batch != 0) {
+                fused_sub_batch = wide::config_exists(config) || config == turing::CONFIG ? 3 : 2;
+            }
             run_production_search_batch(model, check_lanes, (batch + ".bin").c_str(), batch.c_str());
             if (read_whole_file(batch + "-final-activation.bin") != classic) {
                 outcome = "MISMATCH";
@@ -1421,7 +1496,11 @@ void run_fused_self_check(ProductionModel& model) {
     fused_config = configured_config;
     std::error_code ignored;
     fs::remove_all(directory, ignored);
-    if (std::strcmp(outcome, "EXACT") != 0) fused_config = -1;
+    if (std::strcmp(outcome, "EXACT") != 0) {
+        // Recover a fresh, ordinary bank even if the layout change itself failed.
+        if (configured_config == turing::CONFIG) model.evict();
+        fused_config = -1;
+    }
     std::printf("fused_self_check=%s fused_config=%d\n", outcome, fused_config);
     std::fflush(stdout);
 }
@@ -1430,6 +1509,7 @@ void run_persistent_server(const char* model_path) {
     if (model_path == nullptr) throw std::runtime_error("server requires a model bank");
     ProductionModel model(model_path);
     if (fused_config >= 0) run_fused_self_check(model);
+    std::puts("CMFD_V4_SEARCH_POLL_V1");
     std::printf("CMFD_V4_REPLAY_READY\n");
     std::fflush(stdout);
     std::string line;
@@ -1443,16 +1523,18 @@ void run_persistent_server(const char* model_path) {
             std::fflush(stdout);
             continue;
         }
-        if (fields.size() == 5 && fields[0] == "RUNBATCHDIGEST" &&
+        const bool interruptible = !fields.empty() && fields[0] == "RUNBATCHDIGESTPOLL";
+        if (fields.size() == 5 && (fields[0] == "RUNBATCHDIGEST" || interruptible) &&
             !fields[1].empty() && !fields[2].empty() && !fields[3].empty() && !fields[4].empty()) {
             size_t consumed = 0;
             const unsigned long parsed = std::stoul(fields[1], &consumed);
             if (consumed != fields[1].size() || parsed == 0 || parsed > 64) {
                 throw std::runtime_error("invalid persistent replay batch size");
             }
-            run_production_search_batch(model, static_cast<uint32_t>(parsed),
-                                        fields[2].c_str(), fields[3].c_str(), fields[4].c_str());
-            std::printf("CMFD_V4_REPLAY_DONE\n");
+            const bool completed = run_production_search_batch(
+                model, static_cast<uint32_t>(parsed), fields[2].c_str(), fields[3].c_str(),
+                fields[4].c_str(), interruptible);
+            std::puts(completed ? "CMFD_V4_REPLAY_DONE" : "CMFD_V4_SEARCH_CANCELLED");
             std::fflush(stdout);
             continue;
         }
@@ -1541,17 +1623,23 @@ int main(int argc, char** argv) {
             if (fork_gemm_variant < 0 || fork_gemm_variant > 7 || (use_dp4a_gemm && fork_gemm_variant)) fork_gemm_variant = 0;
             std::printf("fork_gemm_variant=%d\n", fork_gemm_variant);
         }
-        // fork: fused GEMM+reduce on sm_80+ (Ampere, Ada, Hopper, Blackwell); CMFD_FUSED=-1
-        // restores the classic path, CMFD_FUSED=<n> picks a tile configuration and
-        // CMFD_SUBBATCH=<n> the lanes per group (0 = the whole batch).
+        // CMFD_FUSED=-1 restores the classic path, CMFD_FUSED=<n> picks a tile
+        // configuration and CMFD_SUBBATCH=<n> sets the lanes per group.
         if (!use_dp4a_gemm && fork_gemm_variant == 0 && fused::fused_available(properties)) {
             const fused::Tuning tuning = fused::default_tuning(properties);
             fused_config = wide::default_config(properties, tuning.config);
             fused_sub_batch = tuning.sub_batch;
         }
+        // The Turing pipeline uses m8n8k16, without Ampere's asynchronous copies.
+        // Only enable it automatically on the measured board. Forced compute_70 PTX
+        // must still use the original DP4A path on that board.
+        const bool has_turing = !use_dp4a_gemm && turing::available(properties);
+        if (has_turing && fork_gemm_variant == 0 && std::strcmp(properties.name, "Tesla T10") == 0)
+            fused_config = turing::CONFIG;
         if (const char* v = std::getenv("CMFD_FUSED")) {
             const int requested = std::atoi(v);
-            if (requested < 0 || !fused::fused_available(properties)) fused_config = -1;
+            if (requested == turing::CONFIG && has_turing) fused_config = requested;
+            else if (requested < 0 || !fused::fused_available(properties)) fused_config = -1;
             else if (fused::config_exists(requested) || wide::config_exists(requested))
                 fused_config = requested;
         }

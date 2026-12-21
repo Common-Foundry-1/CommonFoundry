@@ -69,7 +69,7 @@ use cmfd_node::peer::{
 };
 #[cfg(feature = "production-v4")]
 use cmfd_node::pool::{
-    PoolClient, PoolClientConfig, PoolClientEvent, PoolError, PoolShareResult, PoolWorkSearchResult,
+    PoolClient, PoolClientConfig, PoolError, PoolShareResult, PoolWorkSearchResult,
 };
 #[cfg(feature = "production-v4")]
 use cmfd_node::production_v4_pool::{
@@ -93,6 +93,14 @@ use fs2::FileExt;
 #[cfg(any(feature = "production-v3-testnet", feature = "production-v4"))]
 use same_file::Handle as SameFileHandle;
 
+#[cfg(feature = "production-v4")]
+mod batch_size;
+#[cfg(feature = "production-v4")]
+mod pool_search;
+#[cfg(feature = "production-v4")]
+mod pool_shares;
+#[cfg(feature = "production-v4")]
+use batch_size::BatchSize;
 mod telemetry;
 
 #[cfg(feature = "production-v4")]
@@ -127,10 +135,6 @@ const PEER_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// Covers the external verifier's bounded 900-second authenticated restart
 /// while still placing a hard ceiling on retaining one exact candidate.
 const FOUND_BLOCK_RETRY_BUDGET: Duration = Duration::from_secs(20 * 60);
-/// A multiple of 3: the replay worker's 192-row search kernel takes the
-/// nonces of a batch three at a time.
-#[cfg(feature = "production-v4")]
-const PRODUCTION_V4_POOL_SEARCH_BATCH_SIZE: u32 = 33;
 #[cfg(feature = "production-v4")]
 const POOL_RECONNECT_INITIAL: Duration = Duration::from_millis(250);
 #[cfg(feature = "production-v4")]
@@ -242,6 +246,9 @@ enum Command {
         /// An inherited single CUDA_VISIBLE_DEVICES selector is also honored.
         #[arg(long)]
         gpu: Option<String>,
+        /// Scan batch sizes on this GPU at startup, or use a fixed 1-64 nonces per batch.
+        #[arg(long, default_value = "auto")]
+        batch_size: BatchSize,
         /// Release this miner's GPU model before submitting each share, for
         /// pool replay/proving sharing this GPU. Reload before the next search.
         #[arg(long)]
@@ -682,6 +689,7 @@ fn main() -> Result<()> {
             miner,
             worker,
             gpu,
+            batch_size,
             yield_gpu_on_share,
             production_v4_bank,
             production_v4_replay_worker,
@@ -693,6 +701,7 @@ fn main() -> Result<()> {
             miner,
             worker,
             gpu,
+            batch_size,
             yield_gpu_on_share,
             model_bank: production_v4_bank,
             replay_worker: production_v4_replay_worker,
@@ -992,6 +1001,7 @@ struct ProductionV4PoolMinerOptions {
     miner: String,
     worker: String,
     gpu: Option<String>,
+    batch_size: BatchSize,
     yield_gpu_on_share: bool,
     model_bank: PathBuf,
     replay_worker: PathBuf,
@@ -1160,6 +1170,11 @@ struct PoolMinerStatistics {
     accepted: u64,
     rejected: u64,
     stale: u64,
+    obsolete_hits: u64,
+    unconfirmed: u64,
+    interrupted_batches: u64,
+    resubmitted: u64,
+    replies: pool_shares::ReplyTimes,
     blocks: u64,
     credited_atoms: u64,
     telemetry_warning_printed: Arc<AtomicBool>,
@@ -1178,6 +1193,11 @@ impl PoolMinerStatistics {
             accepted: 0,
             rejected: 0,
             stale: 0,
+            obsolete_hits: 0,
+            unconfirmed: 0,
+            interrupted_batches: 0,
+            resubmitted: 0,
+            replies: pool_shares::ReplyTimes::default(),
             blocks: 0,
             credited_atoms: 0,
             telemetry_warning_printed: Arc::new(AtomicBool::new(false)),
@@ -1193,6 +1213,8 @@ impl PoolMinerStatistics {
             self.rejected = self.rejected.saturating_add(1);
             if submitted.code == "stale_job" {
                 self.stale = self.stale.saturating_add(1);
+            } else {
+                eprintln!("Pool rejected share ({:?})", submitted.code);
             }
         }
         if submitted.block_accepted {
@@ -1202,7 +1224,10 @@ impl PoolMinerStatistics {
             .session
             .credited_devnet_atoms
             .saturating_sub(*remote_credited_atoms);
-        *remote_credited_atoms = submitted.session.credited_devnet_atoms;
+        // Replies can arrive out of order. Don't count previously reported
+        // session credit again after an older snapshot.
+        *remote_credited_atoms =
+            (*remote_credited_atoms).max(submitted.session.credited_devnet_atoms);
         self.credited_atoms = self.credited_atoms.saturating_add(newly_credited);
     }
 
@@ -1248,6 +1273,9 @@ impl PoolMinerStatistics {
             self.credited_atoms,
         );
         let uptime = self.started_at.elapsed();
+        let interrupted = self.interrupted_batches;
+        let unconfirmed = self.unconfirmed;
+        let (replies, obsolete, retries) = (self.replies, self.obsolete_hits, self.resubmitted);
         let gpu = gpu.clone();
         let warning_printed = Arc::clone(&self.telemetry_warning_printed);
         thread::spawn(move || {
@@ -1287,6 +1315,7 @@ impl PoolMinerStatistics {
                 format_metric(temperature, "C"),
                 format_duration(uptime),
             );
+            replies.report(obsolete, retries, interrupted, unconfirmed);
         });
         self.last_completed_work = self.completed_work;
         self.last_search_time = self.search_time;
@@ -1344,18 +1373,27 @@ fn run_production_v4_pool_miner(options: ProductionV4PoolMinerOptions) -> Result
     )?;
     #[cfg(feature = "production-mainnet")]
     let client_config = client_config.with_compact_mainnet_compatibility()?;
-    let searcher = ProductionV4PersistentPoolSearcher::start(production_v4_pool_searcher_config(
-        &options.replay_worker,
-        &options.model_bank,
-        &options.scratch_directory,
-        PRODUCTION_V4_POOL_SEARCH_BATCH_SIZE,
-        options.wsl_distribution.as_deref(),
-        Some(&gpu.uuid),
-    )?)?;
+    let mut searcher =
+        ProductionV4PersistentPoolSearcher::start(production_v4_pool_searcher_config(
+            &options.replay_worker,
+            &options.model_bank,
+            &options.scratch_directory,
+            options.batch_size.initial(),
+            options.wsl_distribution.as_deref(),
+            Some(&gpu.uuid),
+        )?)?;
     let stop = Arc::new(AtomicBool::new(false));
     let handler_stop = Arc::clone(&stop);
     ctrlc::set_handler(move || handler_stop.store(true, Ordering::Release))?;
+    let Some(batch_size) = options
+        .batch_size
+        .configure(&mut searcher, &stop, &gpu.uuid)?
+    else {
+        return Ok(());
+    };
     let mut statistics = PoolMinerStatistics::new();
+    let mut cursors = pool_search::Cursors::default();
+    let mut submissions = pool_shares::Submissions::default();
     let report_interval = Duration::from_secs(options.stats_seconds);
     let mut reconnect_delay = POOL_RECONNECT_INITIAL;
 
@@ -1363,6 +1401,7 @@ fn run_production_v4_pool_miner(options: ProductionV4PoolMinerOptions) -> Result
     println!("Payout: {}", options.miner);
     println!("Worker: {worker}");
     println!("GPU {}: {}", gpu.physical_index, gpu.uuid);
+    println!("Search batch size: {batch_size}");
     while !stop.load(Ordering::Acquire) {
         let mut client = match PoolClient::connect(client_config.clone()) {
             Ok(client) => client,
@@ -1391,15 +1430,23 @@ fn run_production_v4_pool_miner(options: ProductionV4PoolMinerOptions) -> Result
             "Pool consensus fingerprint: {}",
             hex::encode(client.consensus_fingerprint())
         );
-        match mine_production_v4_pool_session(
-            &mut client,
-            &searcher,
-            &stop,
-            &mut statistics,
-            report_interval,
-            &worker,
-            &gpu,
-            options.yield_gpu_on_share,
+        match pool_search::with_worker(
+            |job, nonce, cancel| searcher.search(job, nonce, cancel),
+            |runner| {
+                mine_production_v4_pool_session(
+                    &mut client,
+                    runner,
+                    &mut cursors,
+                    &mut submissions,
+                    &searcher,
+                    &stop,
+                    &mut statistics,
+                    report_interval,
+                    &worker,
+                    &gpu,
+                    options.yield_gpu_on_share,
+                )
+            },
         ) {
             Ok(()) => break,
             Err(error) if pool_error_is_reconnectable(&error) => {
@@ -1424,6 +1471,9 @@ fn run_production_v4_pool_miner(options: ProductionV4PoolMinerOptions) -> Result
 #[allow(clippy::too_many_arguments)]
 fn mine_production_v4_pool_session(
     client: &mut PoolClient,
+    runner: &pool_search::SearchThread<'_>,
+    cursors: &mut pool_search::Cursors,
+    submissions: &mut pool_shares::Submissions,
     searcher: &ProductionV4PersistentPoolSearcher,
     stop: &AtomicBool,
     statistics: &mut PoolMinerStatistics,
@@ -1434,8 +1484,14 @@ fn mine_production_v4_pool_session(
 ) -> Result<(), PoolError> {
     let mut job_id = None;
     let mut next_nonce = 0_u64;
-    let mut remote_credited_atoms = 0_u64;
-    let mut shares_in_flight: Vec<([u8; 32], u64)> = Vec::new();
+    submissions.begin_session(client.session_id(), statistics);
+    submissions.flush(
+        client,
+        stop,
+        statistics,
+        yield_gpu_on_share.then_some(searcher),
+    )?;
+    let mut next_progress = Instant::now();
     let mut job_started = Instant::now();
     let mut job_completed_work_base = statistics.completed_work;
     let mut job_search_time_base = statistics.search_time;
@@ -1460,22 +1516,25 @@ fn mine_production_v4_pool_session(
                 );
             }
             job_id = Some(job.job_id);
-            next_nonce = client.initial_nonce_for_job(&job);
+            next_nonce = cursors.next(&job, || client.initial_nonce_for_job(&job));
             job_started = Instant::now();
             job_completed_work_base = statistics.completed_work;
             job_search_time_base = statistics.search_time;
         }
-        let search_started = Instant::now();
-        let result = searcher.search(&job, next_nonce, stop)?;
-        statistics.record_search(&result, search_started.elapsed());
+        let (result, elapsed) = runner.search(&job, next_nonce, || {
+            submissions.poll(client, statistics, stop, yield_gpu_on_share)?;
+            Ok(!stop.load(Ordering::Acquire) && client.current_job() == &job)
+        })?;
+        statistics.record_search(&result, elapsed);
         let following_nonce = match &result {
             PoolWorkSearchResult::Found { next_nonce, .. }
             | PoolWorkSearchResult::Exhausted { next_nonce, .. }
             | PoolWorkSearchResult::Cancelled { next_nonce, .. } => *next_nonce,
         };
         next_nonce = following_nonce;
+        cursors.record(&job, next_nonce);
 
-        let nonce = match result {
+        match result {
             PoolWorkSearchResult::Found {
                 nonce,
                 meets_chain_target,
@@ -1500,148 +1559,45 @@ fn mine_production_v4_pool_session(
                         })
                     );
                 }
-                nonce
+                submissions.queue(job.job_id, nonce, meets_chain_target);
+                // The batch has already run. Collect the other hits from the
+                // cursor so a block in a later lane can go first.
+                if searcher.has_unread_lanes()? {
+                    continue;
+                }
             }
-            PoolWorkSearchResult::Cancelled { .. } => return Ok(()),
-            PoolWorkSearchResult::Exhausted { .. } => {
-                // A GPU batch ends here, so the counters cover whole batches.
-                let (completed_work, search_micros) = statistics.work_progress();
-                client.report_work_progress(completed_work, search_micros)?;
-                statistics.report_if_due(
-                    client.current_job().challenge.height.saturating_sub(1),
-                    report_interval,
-                    gpu,
-                );
-                // Take what arrived during the batch without waiting for it,
-                // because the GPU is idle until the next search starts: new
-                // jobs, and the pool's answers to the shares in flight. A
-                // share the pool was too busy to check goes out again once
-                // per batch.
-                let mut resend = Vec::new();
-                while let Some(event) = client.try_receive()? {
-                    let PoolClientEvent::ShareResult(submitted) = event else {
-                        continue;
-                    };
-                    let share = take_share_in_flight(&mut shares_in_flight, &submitted)?;
-                    if pool_asks_to_resend_share(&submitted, share.0, client) {
-                        resend.push(share);
-                    } else {
-                        statistics.record_share(&submitted, &mut remote_credited_atoms);
-                    }
-                }
-                for (share_job_id, share_nonce) in resend {
-                    client.send_share(share_job_id, share_nonce)?;
-                    shares_in_flight.push((share_job_id, share_nonce));
-                }
+            PoolWorkSearchResult::Cancelled { .. } if !stop.load(Ordering::Acquire) => {
+                statistics.interrupted_batches = statistics.interrupted_batches.saturating_add(1);
                 continue;
             }
-        };
-
-        if yield_gpu_on_share {
-            let started = Instant::now();
-            searcher.evict_model()?;
-            eprintln!(
-                "CMFD_MINER_GPU_YIELD seconds={:.6}",
-                started.elapsed().as_secs_f64()
-            );
+            PoolWorkSearchResult::Cancelled { .. } => return Ok(()),
+            PoolWorkSearchResult::Exhausted { .. } => {}
         }
 
-        // The search goes on while the pool checks shares. Only when
-        // POOL_SHARES_IN_FLIGHT_LIMIT of them are unanswered does this share
-        // wait for an answer first. With `yield_gpu_on_share` the pool checks
-        // shares on this GPU and has it until it has answered them all.
-        let unanswered_after_send = if yield_gpu_on_share {
-            0
-        } else {
-            POOL_SHARES_IN_FLIGHT_LIMIT
-        };
-        if !settle_pool_shares(
+        submissions.flush(
             client,
             stop,
             statistics,
-            &mut remote_credited_atoms,
-            &mut shares_in_flight,
-            POOL_SHARES_IN_FLIGHT_LIMIT - 1,
-        )? {
-            return Ok(());
+            yield_gpu_on_share.then_some(searcher),
+        )?;
+        if stop.load(Ordering::Acquire) {
+            break;
         }
-        client.send_share(job.job_id, nonce)?;
-        shares_in_flight.push((job.job_id, nonce));
-        if !settle_pool_shares(
-            client,
-            stop,
-            statistics,
-            &mut remote_credited_atoms,
-            &mut shares_in_flight,
-            unanswered_after_send,
-        )? {
-            return Ok(());
+        // Leave an idle read interval for older pools that push jobs on
+        // read timeout. Fast GPUs can finish batches in less than 200 ms.
+        let now = Instant::now();
+        if now >= next_progress {
+            let (completed_work, search_micros) = statistics.work_progress();
+            client.report_work_progress(completed_work, search_micros)?;
+            next_progress = now + Duration::from_secs(1);
         }
+        statistics.report_if_due(
+            client.current_job().challenge.height.saturating_sub(1),
+            report_interval,
+            gpu,
+        );
     }
     Ok(())
-}
-
-/// Shares that may await the pool's answer while the search goes on. The pool
-/// lets a session send this many at once before it limits the rate.
-#[cfg(feature = "production-v4")]
-const POOL_SHARES_IN_FLIGHT_LIMIT: usize = 8;
-
-/// Removes the share that `submitted` answers from the shares in flight.
-#[cfg(feature = "production-v4")]
-fn take_share_in_flight(
-    shares_in_flight: &mut Vec<([u8; 32], u64)>,
-    submitted: &PoolShareResult,
-) -> Result<([u8; 32], u64), PoolError> {
-    let position = shares_in_flight
-        .iter()
-        .position(|share| *share == (submitted.job_id, submitted.nonce))
-        .ok_or_else(|| {
-            PoolError::InvalidMessage("pool sent an unsolicited share result".to_owned())
-        })?;
-    Ok(shares_in_flight.remove(position))
-}
-
-/// Whether the pool was too busy to check a share of the job it still offers.
-#[cfg(feature = "production-v4")]
-fn pool_asks_to_resend_share(
-    submitted: &PoolShareResult,
-    share_job_id: [u8; 32],
-    client: &PoolClient,
-) -> bool {
-    matches!(
-        submitted.code.as_str(),
-        "verifier_busy" | "share_rate_limited"
-    ) && client.current_job().job_id == share_job_id
-}
-
-/// Waits for the pool's answers until at most `unanswered` shares are in
-/// flight and counts them, sending a share again while the pool is too busy to
-/// check it. Returns false when `stop` was set first.
-#[cfg(feature = "production-v4")]
-fn settle_pool_shares(
-    client: &mut PoolClient,
-    stop: &AtomicBool,
-    statistics: &mut PoolMinerStatistics,
-    remote_credited_atoms: &mut u64,
-    shares_in_flight: &mut Vec<([u8; 32], u64)>,
-    unanswered: usize,
-) -> Result<bool, PoolError> {
-    while shares_in_flight.len() > unanswered {
-        let Some(submitted) = client.wait_for_share_result(stop)? else {
-            return Ok(false);
-        };
-        let (share_job_id, share_nonce) = take_share_in_flight(shares_in_flight, &submitted)?;
-        if !pool_asks_to_resend_share(&submitted, share_job_id, client) {
-            statistics.record_share(&submitted, remote_credited_atoms);
-            continue;
-        }
-        if !pool_interruptible_sleep(stop, Duration::from_millis(250)) {
-            return Ok(false);
-        }
-        client.send_share(share_job_id, share_nonce)?;
-        shares_in_flight.push((share_job_id, share_nonce));
-    }
-    Ok(true)
 }
 
 #[cfg(feature = "production-v4")]
@@ -6384,6 +6340,51 @@ mod tests {
 
     #[cfg(feature = "production-v4")]
     #[test]
+    fn pool_search_batch_size_is_bounded() {
+        let args = [
+            "cmfd-miner",
+            "pool",
+            "--pool",
+            "offline",
+            "--miner",
+            "miner",
+            "--worker",
+            "rig",
+            "--production-v4-bank",
+            "/tmp/bank",
+            "--production-v4-replay-worker",
+            "/tmp/replay",
+            "--production-v4-scratch",
+            "/tmp/scratch",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Command::Pool {
+                batch_size: BatchSize::Auto,
+                ..
+            }
+        ));
+        let with_batch = |size| Cli::try_parse_from(args.into_iter().chain(["--batch-size", size]));
+        assert!(matches!(
+            with_batch("auto").unwrap().command,
+            Command::Pool {
+                batch_size: BatchSize::Auto,
+                ..
+            }
+        ));
+        for size in ["1", "9", "33", "64"] {
+            assert!(matches!(
+                with_batch(size).unwrap().command,
+                Command::Pool { batch_size: BatchSize::Fixed(n), .. } if n == size.parse::<u32>().unwrap()
+            ));
+        }
+        for size in ["0", "65", "invalid"] {
+            assert!(with_batch(size).is_err());
+        }
+    }
+
+    #[cfg(feature = "production-v4")]
+    #[test]
     fn pool_scratch_rejects_a_concurrent_miner() {
         let path =
             std::env::temp_dir().join(format!("cmfd-pool-scratch-lock-{}", std::process::id()));
@@ -6521,39 +6522,6 @@ mod tests {
             next_nonce: 12,
         };
         assert_eq!(pool_search_work_completed(&cancelled), 5);
-    }
-
-    #[cfg(feature = "production-v4")]
-    #[test]
-    fn pool_share_answers_are_matched_to_the_shares_in_flight() {
-        let answer = |job_id, nonce| PoolShareResult {
-            job_id,
-            nonce,
-            accepted: true,
-            block_accepted: false,
-            code: "share_accepted".to_owned(),
-            session: cmfd_node::pool::PoolSessionStats {
-                session_id: 1,
-                connected: true,
-                worker: "worker".to_owned(),
-                payout: "payout".to_owned(),
-                accepted_shares: 0,
-                rejected_shares: 0,
-                pool_blocks: 0,
-                credited_devnet_atoms: 0,
-            },
-        };
-        let mut shares_in_flight = vec![([1; 32], 7), ([1; 32], 9), ([2; 32], 7)];
-
-        // The answers may arrive in any order.
-        let taken = take_share_in_flight(&mut shares_in_flight, &answer([1; 32], 9)).unwrap();
-        assert_eq!(taken, ([1; 32], 9));
-        assert_eq!(shares_in_flight, vec![([1; 32], 7), ([2; 32], 7)]);
-
-        // An answer to a share that is not in flight ends the session.
-        assert!(take_share_in_flight(&mut shares_in_flight, &answer([1; 32], 9)).is_err());
-        assert!(take_share_in_flight(&mut shares_in_flight, &answer([2; 32], 9)).is_err());
-        assert_eq!(shares_in_flight.len(), 2);
     }
 
     #[cfg(feature = "production-v4")]

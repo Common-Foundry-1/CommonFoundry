@@ -47,3 +47,7 @@ k256.workspace = true
 [[bin]]
 name = "cmfd-miner"
 path = "src/main.rs"
+
+[[example]]
+name = "benchmark_v4_search"
+required-features = ["production-v4"]

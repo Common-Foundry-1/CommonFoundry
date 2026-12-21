@@ -17,6 +17,9 @@ import stat
 
 GIB = 1024 ** 3
 PROOF_BYTES = 12_025_320
+COMPACT_ACTIVATION_HEIGHT = 67_535
+COMPACT_MAX_FRAME_BYTES = 6_100_000
+MIN_PRUNE_KEEP_BLOCKS = 288
 MAX_BLOCK_BYTES = 16 * 1024 * 1024
 MAX_STATE_DELTA_BYTES = 1024 * 1024
 RECORD_OVERHEAD_BYTES = 56 + 32
@@ -29,7 +32,7 @@ def ceiling(value: Fraction) -> int:
 
 def forecast(*, total_bytes: int, available_bytes: int, block_log_bytes: int,
              horizon_days: int, reserve_gib: int, additional_artifact_bytes: int,
-             records_per_canonical_block: Fraction) -> dict:
+             records_per_canonical_block: Fraction, next_height: int | None = None) -> dict:
     integers = (total_bytes, available_bytes, block_log_bytes, horizon_days, reserve_gib, additional_artifact_bytes)
     if any(type(value) is not int or value < 0 for value in integers):
         raise ValueError("storage quantities must be nonnegative integers")
@@ -39,7 +42,16 @@ def forecast(*, total_bytes: int, available_bytes: int, block_log_bytes: int,
         raise ValueError("record multiplier must be between 1 and 16")
     blocks_per_day = Fraction(86400, TARGET_SPACING_SECONDS)
     maximum_record = MAX_BLOCK_BYTES + MAX_STATE_DELTA_BYTES + RECORD_OVERHEAD_BYTES
-    proof_only_rate = ceiling(PROOF_BYTES * blocks_per_day)
+    if next_height is not None and (type(next_height) is not int or next_height < 1):
+        raise ValueError("next height must be a positive integer")
+    # Preserve the legacy estimate for existing callers without a height.
+    # Report both profiles and label the compact frame as an upper bound.
+    def proof_budget(blocks: int) -> int:
+        legacy = blocks if next_height is None else min(blocks, max(0, COMPACT_ACTIVATION_HEIGHT - next_height))
+        return legacy * PROOF_BYTES + (blocks - legacy) * COMPACT_MAX_FRAME_BYTES
+
+    compact = next_height is not None and next_height >= COMPACT_ACTIVATION_HEIGHT
+    proof_only_rate = proof_budget(ceiling(blocks_per_day))
     scenario_rate = ceiling(maximum_record * blocks_per_day * records_per_canonical_block)
     reserve = reserve_gib * GIB
     usable = max(0, available_bytes - reserve - additional_artifact_bytes)
@@ -49,12 +61,19 @@ def forecast(*, total_bytes: int, available_bytes: int, block_log_bytes: int,
     reserve_requirement = reserve + additional_artifact_bytes + 2 * maximum_record
     return {
         "schema": "CMFD_STORAGE_PLANNING_V1",
-        "proof_profile": "ForgeMatrix V4 transparent BaseFold",
+        "proof_profile": ("ForgeMatrix V4 compact frame upper bound" if compact else
+                          "ForgeMatrix V4 transparent BaseFold" if next_height is not None else
+                          "Height unspecified, using legacy V4 sizing"),
+        "next_height": next_height,
+        "compact_activation_height": COMPACT_ACTIVATION_HEIGHT,
+        "compact_frame_limit_bytes": COMPACT_MAX_FRAME_BYTES,
+        "compact_proof_only_upper_bytes_per_day": ceiling(COMPACT_MAX_FRAME_BYTES * blocks_per_day),
+        "proof_only_bytes_over_horizon": proof_budget(ceiling(blocks_per_day * horizon_days)),
         "total_bytes": total_bytes, "available_bytes": available_bytes,
         "block_log_bytes": block_log_bytes, "reserve_bytes": reserve,
         "additional_artifact_bytes": additional_artifact_bytes,
         "target_spacing_seconds": TARGET_SPACING_SECONDS,
-        "proof_bytes_per_block": PROOF_BYTES,
+        "proof_bytes_per_block": COMPACT_MAX_FRAME_BYTES if compact else PROOF_BYTES,
         "maximum_v2_record_bytes": maximum_record,
         "assumed_records_per_canonical_block": str(records_per_canonical_block),
         "proof_only_bytes_per_day_at_target_spacing": proof_only_rate,
@@ -67,9 +86,14 @@ def forecast(*, total_bytes: int, available_bytes: int, block_log_bytes: int,
         "horizon_fits_scenario": available_bytes >= scenario_requirement,
         "days_until_reserve_in_scenario": round(usable / scenario_rate, 2),
         "reserve_satisfied": available_bytes >= reserve_requirement,
-        "pruning_available": False,
+        "pruning_available": True,
+        "pruning_minimum_keep_blocks": MIN_PRUNE_KEEP_BLOCKS,
+        "pruning_assumed": False,
+        "pruning_temporary_space": "Twice the retained bytes plus rewritten prefix bytes plus 2 GiB",
         "assumptions": [
             "target spacing is an average, not a guaranteed block arrival cap",
+            "compact proof sizes are upper bounds before log compression",
+            "pruning is opt-in and no pruning savings are deducted",
             "record scenario includes maximum block and undo sizes plus an explicit branch multiplier",
             "checkpoints, additional backups and unrelated future disk use are not included",
             "this report neither prunes history nor qualifies a mainnet deployment",
@@ -100,6 +124,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--horizon-days", type=int, default=30)
+    parser.add_argument("--next-height", type=int,
+                        help="first height to forecast, leave out for the conservative legacy proof estimate")
     parser.add_argument("--reserve-gib", type=int, default=20)
     parser.add_argument("--additional-artifact-bytes", type=int, default=0)
     parser.add_argument("--records-per-canonical-block", type=Fraction, default=Fraction(5, 4))
@@ -108,6 +134,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         report = inspect(args.data_dir, horizon_days=args.horizon_days, reserve_gib=args.reserve_gib,
+                         next_height=args.next_height,
                          additional_artifact_bytes=args.additional_artifact_bytes,
                          records_per_canonical_block=args.records_per_canonical_block)
         print(json.dumps(report, sort_keys=True, indent=2))

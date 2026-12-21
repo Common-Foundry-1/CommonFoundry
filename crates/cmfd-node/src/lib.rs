@@ -3667,6 +3667,9 @@ pub struct WalletSnapshot {
     pub available_height: Option<u64>,
     pub mempool: WalletMempoolStatus,
     pub history_limit: usize,
+    /// Background history progress for the desktop catch-up view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_scanning: Option<bool>,
     pub history: Vec<WalletHistoryEntry>,
 }
 
@@ -6940,6 +6943,9 @@ impl Node {
                 bytes: self.mempool_bytes,
             },
             history_limit: MAX_WALLET_HISTORY,
+            history_scanning: self
+                .wallet_catch_up()
+                .map(|_| self.wallet_history_scan.is_some()),
             history,
         })
     }

@@ -182,9 +182,9 @@ export function SendDialog({
       return;
     }
     setRecipient(link.address);
-    if (link.amount) setAmount(link.amount);
+    setAmount(link.amount ?? "");
     const payerText = [link.label, link.message].filter(Boolean).join(" · ");
-    if (payerText) setNote(payerText.slice(0, NOTE_MAX));
+    setNote(payerText.slice(0, NOTE_MAX));
     setFromLink(link.label ? `Filled in from a payment link from ${link.label}.` : "Filled in from a payment link.");
     setErrors({});
   };

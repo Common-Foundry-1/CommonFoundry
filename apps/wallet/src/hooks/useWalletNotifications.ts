@@ -97,7 +97,7 @@ export function useWalletNotifications(
   contactFor: (address: string | null) => Contact | undefined,
   deliver: (notice: WalletNotice) => void,
 ) {
-  const seen = useRef<{ destination: string; entries: Seen } | null>(null);
+  const seen = useRef<{ destination: string; entries: Seen; height: number; scanStart?: number; scanning?: boolean } | null>(null);
   const latest = useRef({ behind, settings, contactFor, deliver });
   latest.current = { behind, settings, contactFor, deliver };
 
@@ -105,10 +105,24 @@ export function useWalletNotifications(
     if (!wallet) return;
     const entries: Seen = new Map(wallet.history.map((entry) => [keyOf(entry), entry.status]));
     const previous = seen.current;
-    seen.current = { destination: wallet.destination, entries };
+    const activeScanStart = previous?.destination === wallet.destination ? previous.scanStart : undefined;
+    const scanStart = wallet.history_scanning ? activeScanStart ?? wallet.accepted_height : undefined;
+    seen.current = {
+      destination: wallet.destination, entries, height: wallet.accepted_height, scanStart, scanning: wallet.history_scanning,
+    };
     // The first look, another wallet, or blocks still coming in: remember what is there and say nothing.
     if (!previous || previous.destination !== wallet.destination || latest.current.behind) return;
     const { settings: current, contactFor: lookup, deliver: show } = latest.current;
-    for (const notice of walletNotices(previous.entries, wallet.history, current, lookup)) show(notice);
+    // The node can remain synced while the wallet fills in its history.
+    // Keep the start height through the finishing poll so payments that
+    // arrived while a long scan was running can still be announced.
+    const baseline = activeScanStart ?? scanStart;
+    const history = wallet.history.filter((entry) => {
+      if (entry.kind !== "received" || entry.height === null) return true;
+      if (baseline !== undefined) return entry.height > baseline;
+      // A node without the optional scan field only reports its height.
+      return previous.scanning !== undefined || entry.height >= previous.height;
+    });
+    for (const notice of walletNotices(previous.entries, history, current, lookup)) show(notice);
   }, [wallet]);
 }

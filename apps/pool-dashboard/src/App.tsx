@@ -20,7 +20,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { fetchPoolDashboard } from "./api";
 import { addressErrorSentence, decode, hrpForNetwork } from "./lib/addressCodec";
-import mark from "./assets/common-foundry-mark.png";
+import mark from "./assets/common-foundry-mark-display.png";
 import type { DashboardDocument, PoolWorker } from "./types";
 
 type WorkerSort =

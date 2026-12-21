@@ -134,6 +134,7 @@ export interface PoolSnapshot {
   bonus_funded_atoms?: number;
   bonus_credited_atoms?: number;
   workers: PoolWorker[];
+  confirmed_payout_atoms?: number | null;
   ledger: PoolLedger;
 }
 

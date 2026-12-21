@@ -17,7 +17,7 @@ import {
   Users,
   WalletCards,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchPoolDashboard } from "./api";
 import { addressErrorSentence, decode, hrpForNetwork } from "./lib/addressCodec";
 import mark from "./assets/common-foundry-mark-display.png";
@@ -161,17 +161,21 @@ export function App() {
   const [payoutAddress, setPayoutAddress] = useState("");
   const { copied, copy } = useClipboard();
 
+  const latestRequest = useRef(0);
   const load = useCallback(async (signal?: AbortSignal) => {
+    const request = ++latestRequest.current;
     setRefreshing(true);
     try {
       const next = await fetchPoolDashboard(signal);
+      if (signal?.aborted || request !== latestRequest.current) return;
       setDocument(next);
       setError("");
     } catch (loadError) {
+      if (signal?.aborted || request !== latestRequest.current) return;
       if (loadError instanceof DOMException && loadError.name === "AbortError") return;
       setError(loadError instanceof Error ? loadError.message : "Pool status is unavailable");
     } finally {
-      if (!signal?.aborted) setRefreshing(false);
+      if (request === latestRequest.current) setRefreshing(false);
     }
   }, []);
 
@@ -254,10 +258,11 @@ export function App() {
   const settlementStatus = payoutsHeld
     ? protection?.all_payouts_paused ? "all automatic payouts held" : "affected automatic payouts held"
     : pool.automatic_testnet_payouts ? "automatic settlement on" : "settlement paused";
-  const confirmedPayouts = ledger.payout_transactions.reduce(
-    (sum, payout) => sum + (payout.confirmations > 0 ? payout.amount_atoms : 0),
-    0,
-  );
+  // The backend computes totals before it caps the public lists. Older
+  // snapshots with every account still include per-account settled amounts.
+  const confirmedPayouts = pool.confirmed_payout_atoms ?? (ledger.payouts.length < 256
+    ? ledger.payouts.reduce((sum, payout) => sum + payout.confirmed_payout_atoms, 0)
+    : null);
   const bonusRateBps = typeof pool.bonus_rate_bps === "number" && pool.bonus_rate_bps > 0 ? pool.bonus_rate_bps : null;
   const showBonus = bonusRateBps !== null || ledger.blocks.some((block) => (block.bonus_atoms ?? 0) > 0);
   const pin = document.certificate_sha256;
@@ -347,7 +352,7 @@ export function App() {
               detail={`${formatAtoms(pool.bonus_reserve_atoms ?? 0)} reserve of ${formatAtoms(pool.bonus_funded_atoms ?? 0)} funded · ${formatAtoms(pool.bonus_credited_atoms ?? 0)} credited · sponsor ${pool.bonus_sponsor ? shortHex(pool.bonus_sponsor, 8, 6) : "—"}`}
             />
           ) : null}
-          <Stat icon={<WalletCards />} label="Confirmed payouts" value={formatAtoms(confirmedPayouts)} detail={settlementStatus} tone={payoutsHeld ? "warn" : undefined} />
+          <Stat icon={<WalletCards />} label="Confirmed payouts" value={confirmedPayouts === null ? "Unavailable" : formatAtoms(confirmedPayouts)} detail={settlementStatus} tone={payoutsHeld ? "warn" : undefined} />
         </section>
 
         <div className="content-grid">

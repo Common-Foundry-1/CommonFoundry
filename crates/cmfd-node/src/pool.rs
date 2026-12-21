@@ -784,6 +784,9 @@ pub struct PoolDashboardWorkerStats {
 #[serde(deny_unknown_fields)]
 pub struct PoolDashboardSnapshot {
     pub generated_at_unix_seconds: u64,
+    /// All confirmed and settled payouts before the public row limits.
+    #[serde(default)]
+    pub confirmed_payout_atoms: Option<u64>,
     pub network_name: String,
     pub network_short_name: String,
     pub network_notice: String,
@@ -3693,6 +3696,13 @@ impl PoolDashboardSource {
                 .cmp(&left.credited_devnet_atoms)
                 .then_with(|| left.payout.cmp(&right.payout))
         });
+        let confirmed_payout_atoms = ledger.payouts.iter().try_fold(0_u64, |total, account| {
+            checked_ledger_add(
+                total,
+                account.confirmed_payout_atoms,
+                "dashboard confirmed payouts",
+            )
+        })?;
         ledger.payouts.truncate(256);
         ledger.blocks.sort_by(|left, right| {
             right
@@ -3736,6 +3746,7 @@ impl PoolDashboardSource {
             .transpose()?;
         Ok(PoolDashboardSnapshot {
             generated_at_unix_seconds,
+            confirmed_payout_atoms: Some(confirmed_payout_atoms),
             network_name: node_status.network.to_owned(),
             network_short_name: node_status.network_short_name.to_owned(),
             network_notice: node_status.network_notice.to_owned(),

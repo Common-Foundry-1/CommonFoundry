@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
@@ -330,4 +330,129 @@ describe("pool dashboard", () => {
     });
     expect(screen.getByRole("button", { name: /retry/i })).toBeEnabled();
   });
+});
+
+it("Confirmed payouts must not fall just because a payment was queued", async () => {
+  const account = "78".repeat(32);
+  const prev = structuredClone(fixture);
+  const ledger = prev.pool.ledger;
+  ledger.credited_devnet_atoms = 101_00000000;
+  ledger.payouts = [
+    {
+      payout: account,
+      accepted_shares: 10,
+      rejected_shares: 0,
+      stale_shares: 0,
+      pool_blocks: 1,
+      credited_devnet_atoms: 101_00000000,
+      reserved_payout_atoms: 100_00000000,
+      confirmed_payout_atoms: 100_00000000,
+      available_payout_atoms: 1_00000000,
+    },
+  ];
+  ledger.payout_transactions = Array.from({ length: 100 }, (_, i) => ({
+    txid: (i + 1).toString(16).padStart(64, "0"),
+    payout: account,
+    fee_atoms: 10000000,
+    amount_atoms: 100000000,
+    confirmations: i + 1,
+    state: "confirmed",
+  }));
+  const newer = structuredClone(prev);
+  newer.pool.generated_at_unix_seconds++;
+  newer.pool.ledger.payouts[0].reserved_payout_atoms = 101_00000000;
+  newer.pool.ledger.payouts[0].available_payout_atoms = 0;
+  // The node sends at most 100 payments, unconfirmed first.
+  newer.pool.ledger.payout_transactions.pop();
+  newer.pool.ledger.payout_transactions.unshift({
+    txid: "ff".repeat(32),
+    payout: account,
+    fee_atoms: 10000000,
+    amount_atoms: 100000000,
+    confirmations: 0,
+    state: "prepared",
+  });
+  const get = vi
+    .fn()
+    .mockResolvedValueOnce(new Response(JSON.stringify(prev)))
+    .mockResolvedValueOnce(new Response(JSON.stringify(newer)));
+  vi.stubGlobal("fetch", get);
+  render(<App />);
+  const field = () => screen.getByText("Confirmed payouts").parentElement!.querySelector("strong")!.textContent;
+  await screen.findByText("Confirmed payouts");
+  const before = field();
+  await userEvent.setup().click(screen.getByRole("button", { name: /refresh/i }));
+  await screen.findByText("Prepared");
+  const after = field();
+  expect(before).toBe("100.00 CMFD");
+  expect(after).toEqual(before);
+});
+
+it("a delayed poll must not overwrite the newer operator hold", async () => {
+  let poll: () => void = () => {
+    throw new Error("missing poll");
+  };
+  const original = window.setInterval.bind(window);
+  vi.spyOn(window, "setInterval").mockImplementation((handler, delay) => {
+    if (typeof handler === "function" && delay === 60000) {
+      poll = () => handler();
+      return -1;
+    }
+    return original(handler, delay);
+  });
+  const newer = structuredClone(fixture);
+  newer.pool.generated_at_unix_seconds += 60;
+  newer.pool.ledger.payout_protection = {
+    requires_reconciliation: true,
+    all_payouts_paused: true,
+    affected_payouts: [],
+    unresolved_incidents: [],
+    resolved_incidents: 0,
+  };
+  let resolve!: (r: Response) => void;
+  const slow = new Promise<Response>((r) => {
+    resolve = r;
+  });
+  const get = vi
+    .fn()
+    .mockResolvedValueOnce(new Response(JSON.stringify(fixture)))
+    .mockReturnValueOnce(slow)
+    .mockResolvedValueOnce(new Response(JSON.stringify(newer)));
+  vi.stubGlobal("fetch", get);
+  render(<App />);
+  await screen.findByText("Confirmed payouts");
+  await act(async () => {
+    poll();
+  });
+  await act(async () => {
+    poll();
+  });
+  expect(await screen.findByRole("alert", { name: "Payout protection" })).toBeVisible();
+  await act(async () => {
+    resolve(new Response(JSON.stringify(fixture)));
+  });
+  const held = !!screen.queryByRole("alert", { name: "Payout protection" });
+  expect(held).toEqual(true);
+});
+
+it("uses the global confirmed payout total when accounts and transactions are truncated", async () => {
+  const doc = structuredClone(fixture);
+  doc.pool.confirmed_payout_atoms = 300_00000000;
+  doc.pool.ledger.payouts = Array.from({ length: 256 }, (_, i) => ({
+    payout: (i + 1).toString(16).padStart(64, "0"),
+    accepted_shares: 10,
+    rejected_shares: 0,
+    stale_shares: 0,
+    pool_blocks: 1,
+    credited_devnet_atoms: 1_00000000,
+    reserved_payout_atoms: 1_00000000,
+    confirmed_payout_atoms: 1_00000000,
+    available_payout_atoms: 0,
+  }));
+  doc.pool.ledger.credited_devnet_atoms = 300_00000000;
+  doc.pool.ledger.payout_transactions = [];
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(doc))));
+  render(<App />);
+  const label = await screen.findByText("Confirmed payouts");
+  expect(label.parentElement!.querySelector("strong")!.textContent).toBe("300.00 CMFD");
 });

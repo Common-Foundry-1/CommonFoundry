@@ -25,7 +25,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   createOperatorSession,
   fetchOperatorLog,
@@ -135,12 +135,25 @@ export function App() {
   const [log, setLog] = useState<OperatorLog | null>(null);
   const [logOpen, setLogOpen] = useState(false);
 
+  const initialized = useRef(false);
+  const initializing = useRef<Promise<string> | null>(null);
+  const lastRefresh = useRef(0);
   const refresh = useCallback(async (signal?: AbortSignal) => {
+    const request = ++lastRefresh.current;
     try {
+      if (!initialized.current) {
+        initializing.current ??= createOperatorSession().finally(() => { initializing.current = null; });
+        const token = await initializing.current;
+        if (signal?.aborted || request !== lastRefresh.current) return;
+        setCsrfToken(token);
+        initialized.current = true;
+      }
       const next = await fetchOperatorStatus(signal);
+      if (signal?.aborted || request !== lastRefresh.current) return;
       setStatus(next);
       setError("");
     } catch (caught) {
+      if (signal?.aborted || request !== lastRefresh.current) return;
       if (!(caught instanceof DOMException && caught.name === "AbortError")) {
         setError(caught instanceof Error ? caught.message : "Operator status is unavailable");
       }
@@ -149,12 +162,7 @@ export function App() {
 
   useEffect(() => {
     const controller = new AbortController();
-    void createOperatorSession()
-      .then((token) => {
-        setCsrfToken(token);
-        return refresh(controller.signal);
-      })
-      .catch((caught) => setError(caught instanceof Error ? caught.message : "Operator console is unavailable"));
+    void refresh(controller.signal);
     const timer = window.setInterval(() => void refresh(controller.signal), 5_000);
     return () => {
       controller.abort();

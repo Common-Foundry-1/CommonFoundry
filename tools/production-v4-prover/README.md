@@ -75,8 +75,9 @@ physical-card qualification and release signing.
 Volta/SM70 uses tiled signed INT8 DP4A with INT32 accumulation, not SM75 Tensor
 Core instructions and not floating-point emulation. The same four-limb field
 reconstruction and layer relation remain unchanged. The maximum absolute
-production dot sum is `4096 * 128 * 128 = 2^26`, within INT32. Native Turing uses
-the existing SM75 Tensor Core path; Ada/Blackwell keep their optimized paths.
+production dot sum for centered signed limbs is `4096 * 128 * 128 = 2^26`,
+within INT32. Native Turing uses SM75 Tensor Cores. Ada and Blackwell keep
+their optimized paths.
 A compute_70 PTX image uses DP4A even when JIT-compiled for newer hardware.
 
 `cmfd-v4-replay --self-test` needs no model download and checks the selected
@@ -87,31 +88,53 @@ reference, and verify a complete resulting proof separately. These checks are
 not substitutes for physical older-card or accepted-share qualification.
 Broader replay support does not widen the full proof worker's supported targets.
 
-Batched search (`RUNBATCH`) uses a fused kernel on SM80 and newer: one int8
-Tensor Core GEMM per layer with the layer reduce done in registers, so the
-int32 accumulators never reach memory. Per-nonce `RUN search` and `RUN full`
-keep the classic path, so proving is unchanged. Before a `--server` worker
-reports ready, it replays three fixed lanes through both paths on its GPU and
-requires identical final activations (`fused_self_check=EXACT`); any
-difference or failure disables the fused kernel for that process.
+Batched search uses a fused kernel by default on SM80 and newer and on
+native SM75 Tesla T10. It performs one integer Tensor Core GEMM per layer
+and reduces in registers, avoiding a separate int32 output matrix.
+Per-nonce `RUN search` and `RUN full` keep the classic path. Before a
+`--server` worker enables fusion, it compares final activations from both
+paths on its GPU (`fused_self_check=EXACT`). It checks three fixed lanes
+on SM80+ and four on Turing. Any difference or failure disables the fused
+kernel for that process.
+
 `CMFD_FUSED=-1` forces the classic path and `CMFD_FUSED=<n>` picks a fused tile
-configuration; `CMFD_GEMM=<1..7>` overrides the classic GEMM tile for tuning.
-The default configuration follows the card's L2 cache size (13, or 0 for 8 MB
-or less; `CMFD_MODE=eco` picks 13 there too), and `CMFD_SUBBATCH=<n>` sets the
+configuration. `CMFD_GEMM=<1..7>` overrides the classic GEMM tile for tuning.
+The SM80+ default configuration follows the card's L2 cache size (13, or 0 for 8 MB
+or less). `CMFD_MODE=eco` picks 13 there too. `CMFD_SUBBATCH=<n>` sets the
 lanes per kernel launch (0 = the whole batch). On an RTX 4070 Ti SUPER the
-default is configuration 17, a 192 x 256 tile that takes the lanes of a batch
-three at a time; on an RTX 4090 it is configuration 18, the same tile with all
-layers of a lane group in one cooperative launch, in lane groups of 9 (a
-refused launch runs configuration 17 layer by layer). The miner searches 33
-lanes per batch, and a batch or lane group that is not a multiple of three runs
-configuration 13, which the self-check covers as well.
+default is configuration 17, a 192 x 256 tile that takes three lanes at a
+time. On an RTX 4090 the default is configuration 18, the same tile with all
+layers of a nine-lane group in one cooperative launch. A refused launch
+runs configuration 17 layer by layer. With either wide
+configuration a batch or lane group that is not a multiple of three runs
+configuration 13, which the self-check covers as well. The pool miner
+[calibrates batch size](../../docs/production-v4-pool-miner.md#automatic-batch-sizing-in-the-source-build)
+at startup unless a fixed size is specified.
+
+Native SM75 builds use configuration 19 by default on Tesla T10. Other
+SM75 boards can opt in with `CMFD_FUSED=19`. It packs the resident weights
+in 64-byte panels, multiplies unsigned activation bytes by signed weights
+with `m8n8k16`, and combines and cubes the four partial sums in registers.
+The absolute sum including the mask is at most `4096 * 255 * 128 + 20 * 255`,
+below `2^27`. The four-lane startup comparison includes a partial tile.
+Single-nonce replay restores the original weight layout. On a failed check
+the worker discards the packed bank and falls back to the classic path.
+
 `RUNBATCHDIGEST` returns 32-byte GPU final-activation digests per lane. The
 miner's pool search uses it once the running worker has returned, for one
 fixed batch, the same digests as the miner computes from that worker's final
-activations; a difference or failure keeps the search on `RUNBATCH` and CPU
-digests. Share verification does not use it. The
-fused kernel and these batch changes come from FreeForgeMiner (MIT, see
+activations. A difference or failure keeps the search on `RUNBATCH` and CPU
+digests. Share verification does not use it. The original SM80+ fused
+kernel and batch changes come from FreeForgeMiner (MIT, see
 `THIRD_PARTY_NOTICES.md`).
+
+A worker advertising `CMFD_V4_SEARCH_POLL_V1` before its ready marker
+also accepts `RUNBATCHDIGESTPOLL` with the same arguments. At each
+`CMFD_V4_SEARCH_POLL` the miner replies `CONTINUE` or `CANCEL`. On
+cancellation the worker drains queued GPU work and replies
+`CMFD_V4_SEARCH_CANCELLED` without writing a result. The ordinary digest
+command, verification and full trace replay require no checkpoint replies.
+The pool's TLS messages and version are unchanged.
 
 The online proving path is:
 

@@ -23,7 +23,7 @@ import time
 
 LANE_BYTES = 128 * 4096 * 4          # one final activation
 PER_LANE = (384 + 1) * 20            # one coefficient set
-# 33 = the miner's search batch; every multiple of 3 runs the 192 x 256 kernel where it is the default
+# Include the previous fixed batch of 33 and partial tiles across the miner's range.
 SIZES = (1, 2, 3, 4, 6, 8, 9, 12, 15, 16, 18, 21, 24, 27, 30, 32, 33, 36, 39, 42, 45, 48, 51, 54, 57, 60, 63, 64)
 
 

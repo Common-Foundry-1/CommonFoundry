@@ -1333,12 +1333,41 @@ impl Wallet {
     }
 
     fn pending_change(&self) -> u64 {
-        self.txs
+        // A reorg can return several successive payments to pending at once.
+        // Wallet-created spends can only follow their parents in creation order.
+        let mut pending: Vec<_> = self
+            .txs
             .values()
             .filter(|tx| tx.is_pending_send())
-            .flat_map(|tx| tx.credits.iter())
-            .map(|credit| credit.value)
-            .sum()
+            .collect();
+        pending.sort_unstable_by_key(|tx| tx.sequence);
+        let mut credits = HashMap::new();
+        let mut spent = HashSet::new();
+        for tx in pending {
+            let funded = !tx.spends.is_empty()
+                && tx.spends.len() == tx.input_count
+                && tx.spends.iter().all(|key| {
+                    !spent.contains(key)
+                        && (credits.contains_key(key)
+                            || self.coins.get(key).is_some_and(|coin| {
+                                coin.spent_by.is_none() && self.is_mature(coin.spendable_height)
+                            }))
+                });
+            if !funded {
+                // Keep the pending send for reconciliation if its funding returns.
+                continue;
+            }
+            for key in &tx.spends {
+                spent.insert(*key);
+                credits.remove(key);
+            }
+            for credit in &tx.credits {
+                if self.is_mature(credit.spendable_height) {
+                    credits.insert((tx.txid, credit.vout), credit.value);
+                }
+            }
+        }
+        credits.values().copied().sum()
     }
 
     pub fn balances(&self) -> Balances {
@@ -2594,5 +2623,172 @@ mod tests {
             .prepare_send(&[(outside, reward / 8)], &[], 1, None, None)
             .unwrap();
         assert_eq!(lock(&exchange).tx(second.txid).unwrap().spends, vec![new]);
+    }
+
+    #[test]
+    fn pending_change_requires_a_funded_input_even_after_restart() {
+        let node_dir = TestDirectory::new("deposit-node");
+        let wallet_dir = TestDirectory::new("deposit-wallet");
+        let mut node = Node::open_with_profile(&node_dir.0, DEVNET_PROFILE).unwrap();
+        let network = node.params.network_id;
+        let miner = node.wallet_destination();
+        for _ in 0..=COINBASE_MATURITY {
+            mine(&mut node, miner);
+        }
+        let wallet = Mutex::new(Wallet::create(&wallet_dir.0, network, &tip_of(&node)).unwrap());
+        let address = lock(&wallet)
+            .new_address(KeyChain::Receive, "test")
+            .unwrap();
+        let parent = node.state.tip();
+        let height = node.state.next_height();
+        let deposit = 3_000_000_000;
+        let send = 100_000_000;
+        let funded = node.send_from_dev_wallet(address, deposit, 10).unwrap();
+        let funding = mine(&mut node, miner);
+        assert_eq!(hex::encode(funding.transactions[0].txid()), funded.txid);
+        sync(&wallet, &mut node);
+        assert_eq!(lock(&wallet).balance(1), deposit);
+        let pending = lock(&wallet)
+            .prepare_send(&[(outside_address(), send)], &[], 1, None, None)
+            .unwrap();
+        let net = deposit - send - pending.fee;
+        assert_eq!(lock(&wallet).balance(0), net);
+        // The incoming deposit loses its block while our payment is pending.
+        let mut prev = parent;
+        for delta in 0..2 {
+            let now = DEVNET_GENESIS_TIMESTAMP + (height + delta) * 60 + 5;
+            let next = fork_block(&node, prev, now, outside_address());
+            prev = next.block_id();
+            node.submit_block(next, now).unwrap();
+        }
+        assert_eq!(node.state.tip(), prev);
+        sync(&wallet, &mut node);
+        assert_eq!(lock(&wallet).unspent_coins().len(), 0);
+        let trusted = lock(&wallet).balances().trusted;
+        lock(&wallet).save(true).unwrap();
+        drop(wallet);
+        let wallet = Mutex::new(Wallet::open(&wallet_dir.0, network).unwrap());
+        let reopened = lock(&wallet).balances().trusted;
+        assert_eq!(lock(&wallet).pending_sends().len(), 1);
+        // The very same deposit is valid again once included in a new block.
+        let original = &funding.transactions[0];
+        if !node.mempool_contains_transaction(original.txid()) {
+            node.submit_transaction(original.clone()).unwrap();
+        }
+        let new_funding = mine(&mut node, miner);
+        assert!(
+            new_funding
+                .transactions
+                .iter()
+                .any(|tx| tx.txid() == original.txid())
+        );
+        sync(&wallet, &mut node);
+        let restored = lock(&wallet).balances().trusted;
+        assert_eq!(restored, net);
+        assert_eq!(
+            (trusted, reopened),
+            (0, 0),
+            "our pending withdrawal is unfunded until the deposit returns"
+        );
+    }
+    #[test]
+    fn pending_change_excludes_spent_outputs_after_a_reorg() {
+        reorg_chained_payments(false);
+    }
+
+    #[test]
+    fn abandoning_a_parent_removes_the_childs_pending_change() {
+        reorg_chained_payments(true);
+    }
+
+    fn reorg_chained_payments(abandon_parent: bool) {
+        let node_dir = TestDirectory::new("devnet-node");
+        let dir = TestDirectory::new("devnet-wallet");
+        let mut node = Node::open_with_profile(&node_dir.0, DEVNET_PROFILE).unwrap();
+        let network = node.params.network_id;
+        let miner = node.wallet_destination();
+        let wallet = Mutex::new(Wallet::create(&dir.0, network, &tip_of(&node)).unwrap());
+        let address = lock(&wallet)
+            .new_address(KeyChain::Receive, "payments")
+            .unwrap();
+        let reward = mine(&mut node, address).coinbase.outputs[0].value;
+        for _ in 0..COINBASE_MATURITY {
+            mine(&mut node, miner);
+        }
+        sync(&wallet, &mut node);
+        assert_eq!(lock(&wallet).balance(0), reward);
+        let parent = node.state.tip();
+        let h = node.state.next_height();
+        let customer = outside_address();
+        let amount = 100_000_000u64;
+        let first = lock(&wallet)
+            .prepare_send(&[(customer, amount)], &[], 1, None, None)
+            .unwrap();
+        NodeSource(&mut node).broadcast(&first.transaction).unwrap();
+        let b1 = mine(&mut node, miner);
+        assert_eq!(b1.transactions[0].txid(), first.txid);
+        sync(&wallet, &mut node);
+        let second = lock(&wallet)
+            .prepare_send(&[(customer, amount)], &[], 1, None, None)
+            .unwrap();
+        {
+            let w = lock(&wallet);
+            let tx = w.tx(second.txid).unwrap();
+            assert!(tx.spends.iter().all(|x| x.0 == H32(first.txid)));
+        };
+        let expected = reward - 2 * amount - first.fee - second.fee;
+        assert_eq!(lock(&wallet).balance(0), expected);
+        NodeSource(&mut node)
+            .broadcast(&second.transaction)
+            .unwrap();
+        let b2 = mine(&mut node, miner);
+        assert_eq!(b2.transactions[0].txid(), second.txid);
+        sync(&wallet, &mut node);
+        assert_eq!(lock(&wallet).balance(1), expected);
+        let mut prev = parent;
+        for offset in 0..3 {
+            let time = DEVNET_GENESIS_TIMESTAMP + (h + offset) * 60 + 4;
+            let other = fork_block(&node, prev, time, outside_address());
+            prev = other.block_id();
+            node.submit_block(other, time).unwrap();
+        }
+        assert_eq!(node.state.tip(), prev);
+        sync(&wallet, &mut node);
+        let trusted = lock(&wallet).balances().trusted;
+        let available = lock(&wallet).balance(1);
+        let pending = lock(&wallet).pending_sends().len();
+        assert_eq!(pending, 2);
+        assert_eq!(available, 0);
+        assert_eq!(trusted, lock(&wallet).balance(0));
+        lock(&wallet).save(true).unwrap();
+        drop(wallet);
+        let wallet = Mutex::new(Wallet::open(&dir.0, network).unwrap());
+        let reopened = lock(&wallet).balances().trusted;
+        assert_eq!(trusted, reopened);
+        assert_eq!(trusted, expected, "no pending credit can be counted twice");
+
+        if !abandon_parent {
+            // Once both confirm again the reported total recovers.
+            for prepared in [&first, &second] {
+                NodeSource(&mut node)
+                    .broadcast(&prepared.transaction)
+                    .unwrap();
+                mine(&mut node, miner);
+                sync(&wallet, &mut node);
+            }
+            assert_eq!(lock(&wallet).balances().trusted, expected);
+            return;
+        }
+        lock(&wallet).abandon(first.txid).unwrap();
+        let before = lock(&wallet).balances().trusted;
+        let ready = lock(&wallet).balance(1);
+        lock(&wallet).abandon(second.txid).unwrap();
+        let after = lock(&wallet).balances().trusted;
+        assert_eq!(after, reward);
+        assert_eq!(ready, reward);
+        assert_eq!(
+            before, reward,
+            "the child cannot be funded by abandoned parent change"
+        );
     }
 }

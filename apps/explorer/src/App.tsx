@@ -141,31 +141,41 @@ export default function App() {
   // Refresh the open chain detail only when its context changes. A height
   // route follows that height, while an ID route must keep the original ID.
   const lastSnapshot = useRef<ExplorerSnapshot | null>(null);
+  const detailRefresh = useRef(0);
+  const openView = useRef(view);
+  openView.current = view;
   useEffect(() => {
     const previous = lastSnapshot.current;
     lastSnapshot.current = snapshot;
     if (!snapshot || !previous || preview || navigating || previous.network_id !== snapshot.network_id) return;
     const route = parseRoute(window.location.pathname);
     if (!route || (route.kind !== "block" && route.kind !== "transaction")) return;
+    // Mempool changes matter only to a transaction that is still pending.
+    const open = openView.current;
+    const pending = open.kind === "transaction" && open.transaction.status === "mempool";
     if (previous.tip === snapshot.tip && previous.validated_height === snapshot.validated_height
-      && (route.kind !== "transaction" || previous.mempool_transactions === snapshot.mempool_transactions)) return;
+      && (!pending || previous.mempool_transactions === snapshot.mempool_transactions)) return;
 
+    // The newest request wins. A later snapshot that needs no reload leaves
+    // the request in flight running instead of cancelling it.
+    const request = ++detailRefresh.current;
     const version = navigationVersion.current;
-    let cancelled = false;
+    const current = () => request === detailRefresh.current && version === navigationVersion.current;
     const update = async () => {
       try {
         const next: ExplorerView = route.kind === "block"
           ? { kind: "block", block: await loadBlock(route.query, false) }
           : { kind: "transaction", transaction: await loadTransaction(route.txid, false) };
-        if (!cancelled && version === navigationVersion.current) setView(next);
+        if (current()) setView(next);
       } catch (reason) {
-        if (cancelled || version !== navigationVersion.current) return;
+        // Only a detail that no longer exists leaves the page. On an outage
+        // or timeout, keep the view and try again on the next change.
+        if (!current() || !(reason instanceof ExplorerRequestError && reason.status === 404)) return;
         showOverview();
-        setError(reason instanceof Error ? reason.message : "This chain detail is no longer available.");
+        setError(reason.message || "This chain detail is no longer available.");
       }
     };
     void update();
-    return () => { cancelled = true; };
   }, [snapshot, showOverview]);
 
   // Browser back/forward: reopen the page for the restored path; hash-only changes keep the current page.

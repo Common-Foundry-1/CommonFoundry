@@ -85,9 +85,9 @@ export function ReceiveDialog({ open, wallet, onClose }: ReceiveDialogProps) {
   const amountText = requestAmount.trim();
   const amountAtoms = amountText ? parseCmfd(amountText) : null;
   const amountInvalid = amountText !== "" && (amountAtoms === null || amountAtoms <= 0n);
-  const hasRequest = requesting && ((amountAtoms !== null && amountAtoms > 0n) || requestMessage.trim() !== "");
+  const hasRequest = requesting && !amountInvalid && ((amountAtoms !== null && amountAtoms > 0n) || requestMessage.trim() !== "");
   const paymentLink = hasRequest
-    ? buildPaymentLink(checksummed ?? address, { amount: amountInvalid ? undefined : amountText, message: requestMessage })
+    ? buildPaymentLink(checksummed ?? address, { amount: amountText, message: requestMessage })
     : null;
   const qrValue = paymentLink ?? address;
 
@@ -140,7 +140,8 @@ export function ReceiveDialog({ open, wallet, onClose }: ReceiveDialogProps) {
         {address ? (
           <>
             <div className="dialog-qr" aria-label={paymentLink ? "QR code for the payment request" : "QR code for the wallet address"}>
-              <QRCodeSVG value={qrValue} size={216} level="M" marginSize={2} />
+              {requesting && amountInvalid ? <span>Correct the amount to show the QR code.</span>
+                : <QRCodeSVG value={qrValue} size={216} level="M" marginSize={2} />}
             </div>
             {requesting ? (
               <div className="payment-request" role="group" aria-label="Payment request">

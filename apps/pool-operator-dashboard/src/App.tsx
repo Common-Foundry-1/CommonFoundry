@@ -33,7 +33,7 @@ import {
   runPoolAction,
   savePoolSettings,
 } from "./api";
-import logo from "../../pool-dashboard/src/assets/common-foundry-mark.png";
+import logo from "../../pool-dashboard/src/assets/common-foundry-mark-display.png";
 import type { OperatorLog, OperatorStatus } from "./types";
 
 type ControlAction = "start" | "stop" | "restart";

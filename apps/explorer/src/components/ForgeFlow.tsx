@@ -1,7 +1,7 @@
 import { memo, useState } from "react";
 import { Box, Pause, Play } from "lucide-react";
-import hammer from "../assets/forge-hammer.png";
-import anvil from "../assets/forge-anvil.png";
+import hammer from "../assets/forge-hammer-display.webp";
+import anvil from "../assets/forge-anvil-display.webp";
 import { shortHash } from "../format";
 import type { ExplorerBlock, ExplorerTransaction } from "../types";
 

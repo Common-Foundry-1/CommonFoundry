@@ -1,6 +1,6 @@
 import { Activity, Menu, Search, X } from "lucide-react";
 import { useState, type FormEvent } from "react";
-import mark from "../assets/common-foundry-mark.png";
+import mark from "../assets/common-foundry-mark-display.png";
 import type { ExplorerSearchKind } from "../types";
 
 type HeaderProps = {

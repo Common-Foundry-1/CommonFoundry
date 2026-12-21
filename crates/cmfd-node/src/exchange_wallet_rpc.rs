@@ -2208,22 +2208,58 @@ fn list_unspent(context: &Context, params: &Params) -> Result<Value, RpcError> {
                     ));
                 }
             }
-            Some(wanted)
+            (!wanted.is_empty()).then_some(wanted)
         }
         None => None,
     };
+    let _include_unsafe = params.boolean(3, "include_unsafe")?;
+    let options = Params::parse(
+        params.raw(4),
+        &[
+            "minimumAmount",
+            "maximumAmount",
+            "maximumCount",
+            "minimumSumAmount",
+            "include_immature_coinbase",
+        ],
+    )?;
+    if params
+        .raw(4)
+        .is_some_and(|raw| !raw.get().trim_start().starts_with('{'))
+    {
+        return Err(wrong_type("query_options", "object"));
+    }
+    let min_value = options.amount(0)?.unwrap_or(0);
+    let max_value = options.amount(1)?.unwrap_or(u64::MAX);
+    let limit = options.count(2, "maximumCount", 0)?;
+    let min_total = options.amount(3)?.unwrap_or(u64::MAX);
+    let include_immature = options
+        .boolean(4, "include_immature_coinbase")?
+        .unwrap_or(false);
     let wallet = lock(&context.wallet);
+    let mut total = 0_u64;
     let rows = wallet
         .unspent_coins()
         .into_iter()
         .filter(|(coin, locked)| {
             let confirmations = wallet.confirmations_at(coin.height);
             !locked
-                && wallet.is_mature(coin.spendable_height)
+                && (wallet.is_mature(coin.spendable_height) || (coin.coinbase && include_immature))
+                && (min_value..=max_value).contains(&coin.value)
                 && (minimum..=maximum).contains(&confirmations)
                 && addresses
                     .as_ref()
                     .is_none_or(|wanted| wanted.contains(&coin.address.0))
+        })
+        .take(if limit == 0 {
+            usize::MAX
+        } else {
+            usize::try_from(limit).unwrap_or(usize::MAX)
+        })
+        .take_while(|(coin, _)| {
+            let keep = total < min_total;
+            total = total.saturating_add(coin.value);
+            keep
         })
         .map(|(coin, _)| {
             let mut row = json!({
@@ -2232,7 +2268,7 @@ fn list_unspent(context: &Context, params: &Params) -> Result<Value, RpcError> {
                 "address": context.addresses.render(&coin.address.0),
                 "amount": amount(coin.value),
                 "confirmations": wallet.confirmations_at(coin.height),
-                "spendable": true,
+                "spendable": wallet.is_mature(coin.spendable_height),
                 "solvable": true,
                 "safe": true,
             });
@@ -2251,14 +2287,22 @@ fn list_transactions(context: &Context, params: &Params) -> Result<Value, RpcErr
     let count = usize::try_from(params.count(1, "count", 10)?).unwrap_or(usize::MAX);
     let skip = usize::try_from(params.count(2, "skip", 0)?).unwrap_or(usize::MAX);
     let wallet = lock(&context.wallet);
-    let entries = wallet
+    // Skip and count RPC rows, not transactions. One transaction can emit
+    // several rows, so reverse both the transaction order and each group.
+    let mut entries = wallet
         .transactions()
         .into_iter()
-        .flat_map(|tx| tx_entries(&wallet, context.addresses, tx, true, false, label))
+        .rev()
+        .flat_map(|tx| {
+            tx_entries(&wallet, context.addresses, tx, true, false, label)
+                .into_iter()
+                .rev()
+        })
+        .skip(skip)
+        .take(count)
         .collect::<Vec<_>>();
-    let end = entries.len().saturating_sub(skip);
-    let start = end.saturating_sub(count);
-    Ok(json!(entries[start..end]))
+    entries.reverse();
+    Ok(Value::Array(entries))
 }
 
 fn list_since_block(context: &Context, params: &Params) -> Result<Value, RpcError> {
@@ -2384,11 +2428,8 @@ fn get_transaction(context: &Context, params: &Params) -> Result<Value, RpcError
         .iter()
         .map(|credit| i128::from(credit.value))
         .sum::<i128>();
-    let net = if tx.from_me() {
-        credit - i128::from(tx.output_total)
-    } else {
-        credit
-    };
+    // Report only our flows. Deduct the fee separately when all inputs are ours.
+    let net = credit - i128::from(tx.debit) + i128::from(tx.fee().unwrap_or(0));
     let mut document = Map::new();
     document.insert("amount".to_owned(), signed_amount(net));
     if let Some(fee) = tx.fee() {
@@ -2438,7 +2479,7 @@ fn received_by_address(
             entry.0 = entry.0.saturating_add(credit.value);
             entry.1 = entry.1.min(confirmations);
             let txid = tx.txid.to_string();
-            if !entry.2.contains(&txid) {
+            if entry.2.last() != Some(&txid) {
                 entry.2.push(txid);
             }
         }
@@ -2792,5 +2833,165 @@ fallbackupstreampassword=p
         );
         drop(context);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    use crate::exchange_wallet::{SourceBlock, SourceOutput, SourceTransaction};
+
+    fn credit_deposits(ctx: &Context, addr: [u8; 32], count: u64, twice: bool) {
+        let mut w = lock(&ctx.wallet);
+        for _ in 0..count {
+            let (h, previous) = w.tip();
+            let mut hash = [0x22; 32];
+            hash[..8].copy_from_slice(&(h + 1).to_le_bytes());
+            let mut txid = hash;
+            txid[31] = 3;
+            let outputs = vec![
+                SourceOutput {
+                    value: 1_000_000_000,
+                    destination: Some(addr),
+                    spendable_height: 0
+                };
+                if twice && h % 13 == 0 { 2 } else { 1 }
+            ];
+            w.connect_block(&SourceBlock {
+                height: h + 1,
+                hash,
+                previous,
+                time: 1700000000 + h * 60,
+                next: None,
+                active: true,
+                transactions: vec![SourceTransaction {
+                    txid,
+                    coinbase: false,
+                    inputs: vec![([9; 32], 0)],
+                    outputs,
+                    hex: None,
+                }],
+            })
+            .unwrap();
+        }
+    }
+    #[test]
+    fn mixed_input_net_amount_and_empty_unspent_filters() {
+        let dir = crate::tests::test_dir("rpc");
+        let c = offline_context(&dir, "");
+        let rpc = |method: &str, params: Value| {
+            let raw = RawValue::from_string(params.to_string()).unwrap();
+            call(&c, method, Some(&raw)).unwrap()
+        };
+        let txt = rpc("getnewaddress", json!(["payments"]));
+        let (addr, _) = c.addresses.decode(txt.as_str().unwrap()).unwrap();
+        credit_deposits(&c, addr, 2, false);
+        let no_filter = rpc("listunspent", json!([1, 9999999]));
+        let empty = rpc("listunspent", json!([1, 9999999, []]));
+        let unfiltered = rpc("listunspent", json!({"addresses":[]}));
+        let one = rpc("listunspent", json!([1, 9999999, [txt]]));
+        let opts = rpc("listunspent", json!({"query_options":{"maximumCount":1}}));
+        let len = |a: &Value| a.as_array().unwrap().len();
+        assert_eq!(len(&no_filter), 2);
+        assert_eq!(one, no_filter);
+        let mut w = lock(&c.wallet);
+        let (height, previous) = w.tip();
+        let prior = w.unspent_coins()[0].0.txid.0;
+        let before = w.balance(1);
+        let txid = [55; 32];
+        w.connect_block(&SourceBlock {
+            height: height + 1,
+            previous,
+            hash: [98; 32],
+            time: 1700000900,
+            next: None,
+            active: true,
+            transactions: vec![SourceTransaction {
+                txid,
+                coinbase: false,
+                inputs: vec![(prior, 0), ([99; 32], 0)],
+                outputs: vec![SourceOutput {
+                    destination: Some([94; 32]),
+                    value: 10_900_000_000,
+                    spendable_height: 0,
+                }],
+                hex: None,
+            }],
+        })
+        .unwrap();
+        let after = w.balance(1);
+        let tx = w.tx(txid).unwrap();
+        assert_eq!(tx.debit, 1_000_000_000);
+        assert_eq!(tx.fee(), None);
+        drop(w);
+        let response = rpc("gettransaction", json!([hex::encode(txid)]));
+        let amount = render(&response["amount"]);
+        assert_eq!(before - after, 1_000_000_000);
+        assert!(response.get("fee").is_none());
+        drop(c);
+        crate::tests::clean_test_dir(&dir);
+        assert_eq!(amount, "-10.00000000");
+        assert_eq!(empty, no_filter);
+        assert_eq!(unfiltered, no_filter);
+        assert_eq!(len(&opts), 1);
+    }
+
+    #[test]
+    fn history_pages_count_rows_and_unspent_limits_count_coins() {
+        let dir = crate::tests::test_dir("history-options");
+        let c = offline_context(&dir, "");
+        let addr = lock(&c.wallet)
+            .new_address(KeyChain::Receive, "test")
+            .unwrap();
+        credit_deposits(&c, addr, 120, true);
+        let page = |label: &str, count: usize, skip: usize| {
+            let raw = RawValue::from_string(json!([label, count, skip]).to_string()).unwrap();
+            call(&c, "listtransactions", Some(&raw)).unwrap()
+        };
+        let all = page("*", 500, 0);
+        let rows = all.as_array().unwrap();
+        assert_eq!(rows.len(), 130);
+        for (skip, count) in [
+            (0, 0),
+            (0, 10),
+            (1, 7),
+            (5, 90),
+            (115, 7),
+            (200, 10),
+            (0, 500),
+        ] {
+            let end = rows.len().saturating_sub(skip);
+            assert_eq!(
+                page("*", count, skip),
+                json!(rows[end.saturating_sub(count)..end])
+            );
+        }
+        assert_eq!(page("other", 10, 0), json!([]));
+        {
+            let w = lock(&c.wallet);
+            let received = received_by_address(&w, 1);
+            assert_eq!(received[&addr].2.len(), 120);
+            assert_eq!(received[&addr].0, 130_000_000_000);
+        }
+        let options = |options: Value| {
+            let raw =
+                RawValue::from_string(json!([1, 9999999, [], true, options]).to_string()).unwrap();
+            call(&c, "listunspent", Some(&raw))
+        };
+        for (o, len) in [
+            (
+                json!({"minimumAmount":10, "maximumAmount":"10.00000000"}),
+                130,
+            ),
+            (json!({"minimumAmount":"10.00000001"}), 0),
+            (json!({"maximumAmount":"9.99999999"}), 0),
+            (json!({"maximumCount":0}), 130),
+            (json!({"maximumCount":2}), 2),
+            (json!({"minimumSumAmount":"20.00000000"}), 2),
+            (json!({"minimumSumAmount":21}), 3),
+            (json!({"minimumSumAmount":21, "maximumCount":2}), 2),
+        ] {
+            assert_eq!(options(o).unwrap().as_array().unwrap().len(), len);
+        }
+        assert!(options(json!({"maximumCount":-1})).is_err());
+        assert!(options(json!({"unknown":10})).is_err());
+        drop(c);
+        crate::tests::clean_test_dir(&dir);
     }
 }

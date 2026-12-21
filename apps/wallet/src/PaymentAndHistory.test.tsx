@@ -128,3 +128,52 @@ it("uses the scan start height to separate old receipts from a new one during a 
   });
   expect(deliver).toHaveBeenCalledTimes(2);
 });
+
+it("a plain address after a payment link clears the link's amount and message but keeps edits", () => {
+  render(<SendDialog open wallet={wallet} onClose={() => {}} onCompleted={() => {}} onRefresh={() => {}} />);
+  const address = screen.getByRole("textbox", { name: "Recipient" });
+  const amount = screen.getByRole("textbox", { name: "Amount" }) as HTMLInputElement;
+  const note = document.getElementById("send-note") as HTMLInputElement;
+  fireEvent.change(address, { target: { value: "cmfd:" + recipient2 + "?amount=9&message=Coffee" } });
+  expect(note.value).toBe("Coffee");
+  fireEvent.change(address, { target: { value: recipient } });
+  expect({ amount: amount.value, note: note.value }).toEqual({ amount: "", note: "" });
+  fireEvent.change(address, { target: { value: "cmfd:" + recipient2 + "?amount=9&message=Coffee" } });
+  fireEvent.change(note, { target: { value: "Lunch" } });
+  fireEvent.change(address, { target: { value: recipient } });
+  expect({ amount: amount.value, note: note.value }).toEqual({ amount: "", note: "Lunch" });
+});
+
+it("history filled in during a long catch-up is not announced once the node is synced", () => {
+  const receipt = (h: number): WalletHistoryEntry => ({
+    kind: "received",
+    txid: h.toString(16).padStart(64, "0"),
+    height: h,
+    timestamp: 1700000000,
+    confirmations: 162 - h,
+    status: "confirmed",
+    net_amount_atoms: "250000000",
+    fee_burned_atoms: "0",
+    counterparty: recipient,
+  });
+  const deliver = vi.fn();
+  const scanning: WalletSnapshot = { ...wallet, history_scanning: true, accepted_height: 100, next_height: 101 };
+  const hook = renderHook(
+    ({ data, behind }) => useWalletNotifications(data, behind, DEFAULT_UI_SETTINGS, () => undefined, deliver),
+    { initialProps: { data: scanning, behind: true } },
+  );
+  hook.rerender({ data: { ...scanning, accepted_height: 150, next_height: 151 }, behind: true });
+  hook.rerender({ data: { ...scanning, accepted_height: 160, next_height: 161 }, behind: false });
+  hook.rerender({
+    data: {
+      ...scanning,
+      history_scanning: false,
+      accepted_height: 161,
+      next_height: 162,
+      history: [receipt(161), receipt(155), receipt(120)],
+    },
+    behind: false,
+  });
+  expect(deliver).toHaveBeenCalledTimes(1);
+  expect(deliver.mock.calls[0][0].title).toEqual("Received 2.50000000 CMFD");
+});

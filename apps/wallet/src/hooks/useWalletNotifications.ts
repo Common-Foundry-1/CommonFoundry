@@ -97,7 +97,9 @@ export function useWalletNotifications(
   contactFor: (address: string | null) => Contact | undefined,
   deliver: (notice: WalletNotice) => void,
 ) {
-  const seen = useRef<{ destination: string; entries: Seen; height: number; scanStart?: number; scanning?: boolean } | null>(null);
+  const seen = useRef<{
+    destination: string; entries: Seen; height: number; scanStart?: number; scanning?: boolean; behind?: boolean;
+  } | null>(null);
   const latest = useRef({ behind, settings, contactFor, deliver });
   latest.current = { behind, settings, contactFor, deliver };
 
@@ -106,9 +108,15 @@ export function useWalletNotifications(
     const entries: Seen = new Map(wallet.history.map((entry) => [keyOf(entry), entry.status]));
     const previous = seen.current;
     const activeScanStart = previous?.destination === wallet.destination ? previous.scanStart : undefined;
-    const scanStart = wallet.history_scanning ? activeScanStart ?? wallet.accepted_height : undefined;
+    // Until the first poll after blocks stop downloading, follow the height:
+    // scans restarted during catch-up only fill in history that is old news.
+    const caughtUp = !latest.current.behind && previous?.behind === false;
+    const scanStart = !wallet.history_scanning ? undefined
+      : caughtUp ? activeScanStart ?? wallet.accepted_height
+        : wallet.accepted_height;
     seen.current = {
-      destination: wallet.destination, entries, height: wallet.accepted_height, scanStart, scanning: wallet.history_scanning,
+      destination: wallet.destination, entries, height: wallet.accepted_height, scanStart,
+      scanning: wallet.history_scanning, behind: latest.current.behind,
     };
     // The first look, another wallet, or blocks still coming in: remember what is there and say nothing.
     if (!previous || previous.destination !== wallet.destination || latest.current.behind) return;

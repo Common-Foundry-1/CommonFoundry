@@ -91,6 +91,9 @@ export function SendDialog({
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<WalletSendResult | null>(null);
   const submittingRef = useRef(false);
+  // What the last payment link filled in. A different recipient clears
+  // those values unless they have been edited since.
+  const linkFill = useRef<{ amount: string; note: string } | null>(null);
 
   useEffect(() => {
     if (!open || submittingRef.current) return;
@@ -100,6 +103,7 @@ export function SendDialog({
     setFee(DEFAULT_FEE);
     setNote("");
     setFromLink(null);
+    linkFill.current = null;
     setPickerOpen(false);
     setPickerQuery("");
     setContactName("");
@@ -166,25 +170,37 @@ export function SendDialog({
     || displayAddress(wallet?.network, contact.address).includes(pickerNeedle));
   const pickerRecent = pickerNeedle ? [] : recentRecipients(wallet, (key) => extras.contactFor(key) !== undefined, 5);
 
+  const forgetLinkFill = () => {
+    const filled = linkFill.current;
+    linkFill.current = null;
+    if (!filled) return;
+    setAmount((current) => (current === filled.amount ? "" : current));
+    setNote((current) => (current === filled.note ? "" : current));
+  };
+
   /** Takes a pasted payment link apart; a plain address stays as typed. */
   const changeRecipient = (text: string) => {
     const link = parsePaymentLink(text);
     if (link === null) {
       setRecipient(text);
       setFromLink(null);
+      forgetLinkFill();
       setErrors((current) => ({ ...current, recipient: undefined, form: undefined }));
       return;
     }
     if ("error" in link) {
       setRecipient(text);
       setFromLink(null);
+      forgetLinkFill();
       setErrors((current) => ({ ...current, recipient: link.error, form: undefined }));
       return;
     }
     setRecipient(link.address);
-    setAmount(link.amount ?? "");
-    const payerText = [link.label, link.message].filter(Boolean).join(" · ");
-    setNote(payerText.slice(0, NOTE_MAX));
+    const linkAmount = link.amount ?? "";
+    setAmount(linkAmount);
+    const payerText = [link.label, link.message].filter(Boolean).join(" · ").slice(0, NOTE_MAX);
+    setNote(payerText);
+    linkFill.current = { amount: linkAmount, note: payerText };
     setFromLink(link.label ? `Filled in from a payment link from ${link.label}.` : "Filled in from a payment link.");
     setErrors({});
   };
@@ -192,6 +208,7 @@ export function SendDialog({
   const pickRecipient = (hex: string) => {
     setRecipient(displayAddress(wallet?.network, hex));
     setFromLink(null);
+    forgetLinkFill();
     setPickerOpen(false);
     setPickerQuery("");
     setErrors((current) => ({ ...current, recipient: undefined, form: undefined }));

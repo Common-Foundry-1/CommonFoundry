@@ -61,8 +61,10 @@ The scan times complete replay requests and checks each lane against a
 published answer. The first pass stops growing after a batch takes at least
 1.5 seconds, the measured probes reach eight seconds, or the worker fails
 to run a larger batch, for example when it runs out of memory.
-The miner rechecks up to three candidates in opposite orders and picks the
-smallest finalist within 2% of the highest median rate. Warmup, rechecks and
+The miner rechecks up to three candidates in opposite orders. It keeps the
+fastest probe and favors the two shortest other sizes within 2% of it,
+filling any remaining slots by speed. It then picks the smallest finalist
+within 2% of the highest median rate. Warmup, rechecks and
 final validation take additional time. Scan results never count as shares or
 mined work. A wrong answer at any size stops startup. The first probe,
 rechecks and final validation must all succeed.

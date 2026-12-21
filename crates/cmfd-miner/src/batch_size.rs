@@ -112,27 +112,19 @@ fn scan(
         }
     }
 
-    // Recheck the two fastest sizes and a short, competitive batch. Sampling
-    // in opposite orders keeps changing boost clocks from favoring one size.
+    // Keep the fastest probe. When several sizes are close, recheck two
+    // short alternatives so one noisy sample can't crowd out the next
+    // shortest competitive batch. Fill spare slots by first-pass speed.
     candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
-    if candidates.len() > 3 {
-        let cutoff = candidates[0].1 * 0.96;
-        let short = candidates
-            .iter()
-            .enumerate()
-            .take_while(|(_, candidate)| candidate.1 >= cutoff)
-            .min_by_key(|(_, candidate)| candidate.0);
-        if let Some((index, _)) = short
-            && index > 2
-        {
-            candidates.swap(2, index);
-        }
-        candidates.truncate(3);
-    }
+    let cutoff = candidates[0].1 * NEAR_PEAK;
+    let near = candidates.partition_point(|&(_, speed)| speed >= cutoff);
+    candidates[1..near].sort_by_key(|&(n, _)| n);
+    candidates.truncate(3);
     let mut finalists: Vec<_> = candidates
         .into_iter()
         .map(|(n, speed)| (n, [speed, 0.0, 0.0]))
         .collect();
+    // Sample in opposite orders to limit bias from changing boost clocks.
     for round in 1..=2 {
         finalists.reverse();
         for (n, samples) in &mut finalists {
@@ -185,6 +177,27 @@ mod tests {
         assert!((speed - 99.0).abs() < 0.001);
         assert_eq!((calls[9], calls[21], calls[33]), (3, 3, 3));
         assert_eq!(calls[64], 1);
+    }
+
+    #[test]
+    fn rechecks_two_short_sizes_when_the_fastest_batches_are_long() {
+        let mut calls = [0; 65];
+        let (size, _) = scan(&AtomicBool::new(false), |n| {
+            calls[n as usize] += 1;
+            let fw = match n {
+                6 if calls[6] == 1 => 99.0,
+                9 => 99.5,
+                24 => 99.9,
+                33 => 100.0,
+                _ => 80.0,
+            };
+            Ok(Duration::from_secs_f64(f64::from(n) / fw))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(size, 9);
+        assert_eq!((calls[6], calls[9], calls[33]), (3, 3, 3));
+        assert_eq!(calls[24], 1);
     }
 
     #[test]

@@ -135,6 +135,10 @@ const PEER_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// Covers the external verifier's bounded 900-second authenticated restart
 /// while still placing a hard ceiling on retaining one exact candidate.
 const FOUND_BLOCK_RETRY_BUDGET: Duration = Duration::from_secs(20 * 60);
+/// A multiple of 3: the replay worker's 192-row search kernel takes the
+/// nonces of a batch three at a time.
+#[cfg(feature = "production-v4")]
+const PRODUCTION_V4_POOL_SEARCH_BATCH_SIZE: u32 = 33;
 #[cfg(feature = "production-v4")]
 const POOL_RECONNECT_INITIAL: Duration = Duration::from_millis(250);
 #[cfg(feature = "production-v4")]
@@ -246,8 +250,9 @@ enum Command {
         /// An inherited single CUDA_VISIBLE_DEVICES selector is also honored.
         #[arg(long)]
         gpu: Option<String>,
-        /// Scan batch sizes on this GPU at startup, or use a fixed 1-64 nonces per batch.
-        #[arg(long, default_value = "auto")]
+        /// Nonces per batch, from 1 through 64, or `auto` to scan batch sizes
+        /// on this GPU at startup.
+        #[arg(long, default_value_t = BatchSize::Fixed(PRODUCTION_V4_POOL_SEARCH_BATCH_SIZE))]
         batch_size: BatchSize,
         /// Release this miner's GPU model before submitting each share, for
         /// pool replay/proving sharing this GPU. Reload before the next search.
@@ -6360,7 +6365,7 @@ mod tests {
         assert!(matches!(
             Cli::try_parse_from(args).unwrap().command,
             Command::Pool {
-                batch_size: BatchSize::Auto,
+                batch_size: BatchSize::Fixed(PRODUCTION_V4_POOL_SEARCH_BATCH_SIZE),
                 ..
             }
         ));

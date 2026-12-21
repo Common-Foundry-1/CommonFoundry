@@ -1,5 +1,6 @@
 //! Startup calibration for a single, already selected pool GPU.
 
+use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -23,11 +24,20 @@ pub enum BatchSize {
     Fixed(u32),
 }
 
+impl fmt::Display for BatchSize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => write!(f, "auto"),
+            Self::Fixed(n) => write!(f, "{n}"),
+        }
+    }
+}
+
 impl FromStr for BatchSize {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value == "auto" {
+        if value.eq_ignore_ascii_case("auto") {
             return Ok(Self::Auto);
         }
         value

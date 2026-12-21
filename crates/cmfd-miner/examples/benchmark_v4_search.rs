@@ -33,8 +33,9 @@ struct Options {
     /// GPU index or UUID. Defaults to the inherited CUDA device selection.
     #[arg(long)]
     gpu: Option<String>,
-    /// Use the miner's startup scan or force a fixed width for before/after tests.
-    #[arg(long, default_value = "auto")]
+    /// Nonces per batch, or `auto` for the miner's startup scan. Defaults to
+    /// the fixed 33 the miner uses unless `auto` is requested.
+    #[arg(long, default_value = "33")]
     batch_size: BatchSize,
     /// Measured batches, excluding one whole warm-up batch and startup checks.
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]

@@ -51,11 +51,10 @@ assignment or end-to-end share acceptance.
 
 ## Automatic batch sizing in the source build
 
-`cmfd-miner pool` defaults to `--batch-size auto`. Each process scans its
-selected GPU once, after loading the model and before connecting. A reconnect
-keeps that choice. Use `--batch-size 9` to skip calibration or
-`--batch-size 33` to restore the previous fixed size. The accepted range is
-1 through 64 nonces.
+`cmfd-miner pool` defaults to a fixed `--batch-size 33`. Pass `--batch-size
+auto` to opt in to startup calibration: each process then scans its selected
+GPU once, after loading the model and before connecting. A reconnect keeps
+that choice. Any fixed size from 1 through 64 nonces skips calibration.
 
 The scan times complete replay requests and checks each lane against a
 published answer. The first pass stops growing after a batch takes at least
@@ -101,8 +100,9 @@ cargo run --locked --release -p cmfd-miner --features production-v4 \
   --gpu 0 --batch-size auto --batches 10
 ```
 
-The example uses the miner's persistent searcher and a published block.
-It reports startup, scan, warmup and measured throughput separately. Compare
+The example uses the miner's persistent searcher and a published block. It
+reports startup, scan, warmup and measured throughput separately. Its default
+matches the miner's fixed 33; pass `--batch-size auto` to scan instead. Compare
 workers with the same fixed batch size and number of batches. The checksum
 covers every returned work digest including the warmup batch.
 

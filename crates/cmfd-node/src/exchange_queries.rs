@@ -313,17 +313,21 @@ pub(crate) fn address_utxos(
     }
     let next_height = node.state.next_height();
     let pending = pending_spends(node);
-    let mut available: Vec<_> = node
-        .state
-        .utxos()
-        .iter()
-        .filter(|(outpoint, output)| {
-            output.lock == OutputLock::Key(destination)
-                && output.spendable_height <= next_height
-                && !pending.contains(outpoint)
-                && !node.exchange_withdrawal_reservations.contains_key(outpoint)
-        })
-        .collect();
+    let mut available = Vec::new();
+    if let Some(outputs) = node.sparse_address_outputs(destination) {
+        available = outputs;
+    } else {
+        for (point, output) in node.state.utxos().iter() {
+            if output.lock == OutputLock::Key(destination) {
+                available.push((point, output));
+            }
+        }
+    }
+    available.retain(|(outpoint, output)| {
+        output.spendable_height <= next_height
+            && !pending.contains(outpoint)
+            && !node.exchange_withdrawal_reservations.contains_key(outpoint)
+    });
     available.sort_unstable_by_key(|(outpoint, _)| (outpoint.txid, outpoint.index));
 
     // Bind pagination to both chain state and the outputs still available
@@ -409,10 +413,7 @@ pub(crate) fn address_balance(node: &Node, destination: [u8; 32]) -> Result<Valu
     let mut available = 0u128;
     let mut pending_outgoing = 0u128;
     let mut count = 0usize;
-    for (outpoint, output) in node.state.utxos().iter() {
-        if output.lock != OutputLock::Key(destination) {
-            continue;
-        }
+    let mut add = |outpoint: &OutPoint, output: &cmfd_consensus::TxOutput| {
         count += 1;
         confirmed += u128::from(output.value);
         let pending = pending_spends.contains(outpoint);
@@ -425,7 +426,20 @@ pub(crate) fn address_balance(node: &Node, destination: [u8; 32]) -> Result<Valu
                 available += u128::from(output.value);
             }
         }
+    };
+    if let Some(outputs) = node.sparse_address_outputs(destination) {
+        for (outpoint, output) in outputs {
+            add(outpoint, output);
+        }
+    } else {
+        for (outpoint, output) in node.state.utxos().iter() {
+            if output.lock != OutputLock::Key(destination) {
+                continue;
+            }
+            add(outpoint, output);
+        }
     }
+
     let pending_incoming: u128 = node
         .mempool
         .values()
@@ -454,4 +468,60 @@ pub(crate) fn address_balance(node: &Node, destination: [u8; 32]) -> Result<Valu
         "utxo_count": count,
         "mempool_scope": "this_node_only",
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{clean_test_dir, test_dir};
+    use crate::{DEFAULT_MINING_ATTEMPTS, DEVNET_GENESIS_TIMESTAMP, DEVNET_PROFILE};
+
+    #[test]
+    fn sparse_and_dense_address_queries_agree_with_live_outputs() {
+        let path = test_dir("indexed-address-reads");
+        let mut node = Node::open_with_profile(&path, DEVNET_PROFILE).unwrap();
+        let wallet = node.wallet_destination();
+        let other = [42; 32];
+        for height in 1..=60 {
+            let destination = if height == 1 { wallet } else { other };
+            node.mine_once(
+                destination,
+                DEVNET_GENESIS_TIMESTAMP + height * 60,
+                DEFAULT_MINING_ATTEMPTS,
+            )
+            .unwrap();
+        }
+        assert_eq!(node.sparse_address_outputs(wallet).unwrap().len(), 1);
+        assert!(node.sparse_address_outputs(other).is_none());
+        for key in [wallet, other, [0; 32]] {
+            let outputs: Vec<_> = node
+                .state
+                .utxos()
+                .iter()
+                .filter(|(_, output)| output.lock == OutputLock::Key(key))
+                .collect();
+            let total: u64 = outputs.iter().map(|(_, output)| output.value).sum();
+            let available = outputs
+                .iter()
+                .filter(|(_, output)| output.spendable_height <= node.state.next_height())
+                .count();
+            let balance = address_balance(&node, key).unwrap();
+            assert_eq!(balance["utxo_count"], outputs.len());
+            assert_eq!(balance["confirmed_atoms"], total.to_string());
+            assert_eq!(
+                address_utxos(&node, key, 10, None).unwrap()["total_utxos"],
+                available
+            );
+        }
+        let expected = node.wallet_snapshot().unwrap();
+        let before = address_balance(&node, wallet).unwrap();
+        let point = *node.explorer_outputs.outputs(&other).next().unwrap();
+        node.explorer_outputs
+            .insert_qualification_output(wallet, point);
+        assert!(node.sparse_address_outputs(wallet).is_none());
+        assert_eq!(address_balance(&node, wallet).unwrap(), before);
+        assert_eq!(node.wallet_snapshot().unwrap(), expected);
+        drop(node);
+        clean_test_dir(&path);
+    }
 }

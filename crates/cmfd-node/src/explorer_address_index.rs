@@ -523,6 +523,10 @@ impl AddressOutputIndex {
         consistent
     }
 
+    pub fn output_count(&self, address: &[u8; 32]) -> usize {
+        self.outputs.get(address).map_or(0, HashSet::len)
+    }
+
     pub fn outputs(&self, address: &[u8; 32]) -> impl Iterator<Item = &OutPoint> {
         self.outputs.get(address).into_iter().flatten()
     }

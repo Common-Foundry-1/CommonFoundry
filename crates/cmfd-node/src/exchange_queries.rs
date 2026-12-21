@@ -473,8 +473,19 @@ pub(crate) fn address_balance(node: &Node, destination: [u8; 32]) -> Result<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{clean_test_dir, test_dir};
-    use crate::{DEFAULT_MINING_ATTEMPTS, DEVNET_GENESIS_TIMESTAMP, DEVNET_PROFILE};
+    use cmfd_consensus::wire::decode_block;
+    use crate::lock_floor_tests::{add, block_time, open, votes};
+    use crate::tests::{clean_test_dir, mined_child, mined_child_with_transactions, spend_coinbase_output, test_dir};
+    use crate::{
+        DEFAULT_MINING_ATTEMPTS, DEVNET_GENESIS_TIMESTAMP, DEVNET_PROFILE,
+        default_miner_destination,
+    };
+
+    /// The same derivation `mined_child` uses for test destinations.
+    fn dev_destination(secret_byte: u8) -> [u8; 32] {
+        let signing = k256::schnorr::SigningKey::from_slice(&[secret_byte; 32]).unwrap();
+        signing.verifying_key().to_bytes().into()
+    }
 
     #[test]
     fn sparse_and_dense_address_queries_agree_with_live_outputs() {
@@ -523,5 +534,166 @@ mod tests {
         assert_eq!(node.wallet_snapshot().unwrap(), expected);
         drop(node);
         clean_test_dir(&path);
+    }
+
+    /// Every answer the index can produce must equal the full coin-set scan,
+    /// even after the events that rotate or retire the index: a reorg, a
+    /// lock-floor switch onto a stored side branch, and a prune rewrite. A
+    /// missing index entry would silently drop that coin from these answers;
+    /// these checks compare the index against the authoritative UTXO set.
+    /// The 288-block operator floor is checked by `configure_pruning`, so the
+    /// prune pass sets the field directly like the pruning tests do and uses
+    /// the reduced test retention cadence.
+    #[test]
+    fn address_index_matches_the_coin_set_after_reorg_lock_and_prune() {
+        let path = test_dir("indexed-address-parity");
+        clean_test_dir(&path);
+        crate::pruning::REHEARSAL_INTERVAL.with(|interval| interval.set(Some(1)));
+        let mut node = Node::open_with_profile(&path, DEVNET_PROFILE).unwrap();
+        node.prune_keep_blocks = Some(10);
+
+        // One funded wallet coin plus one other-key coin, both indexed.
+        let wallet = node.wallet_destination();
+        let other = dev_destination(0x41);
+        node.mine_once(wallet, block_time(1), DEFAULT_MINING_ATTEMPTS)
+            .unwrap();
+        node.mine_once(other, block_time(2), DEFAULT_MINING_ATTEMPTS)
+            .unwrap();
+        for height in 3..=12 {
+            node.mine_once(default_miner_destination(), block_time(height), DEFAULT_MINING_ATTEMPTS)
+                .unwrap();
+        }
+        parity(&mut node, &[wallet, other]);
+
+        // A side branch replaces two blocks below the tip with blocks that
+        // carry a payment of their own, so the replacement changes what each
+        // branch confirms while neither of the two indexed coins moves. The
+        // tip rotates and the index keeps both coins. The payment spends the
+        // wallet's block-1 coin; mining the maturity window first keeps it
+        // spendable at the replacement heights.
+        for height in 13..=(12 + cmfd_consensus::COINBASE_MATURITY as u64) {
+            node.mine_once(default_miner_destination(), block_time(height), DEFAULT_MINING_ATTEMPTS)
+                .unwrap();
+        }
+        parity(&mut node, &[wallet, other]);
+        let funding_block = node.active_block_id_at_height(1).unwrap();
+        let stored_funding = node.canonical_block(funding_block).unwrap().unwrap();
+        let funding = decode_block(&stored_funding, node.params.network_id).unwrap();
+        let side_payment = spend_coinbase_output(&node, &funding, 2, 0x12, 0x81, 10);
+        let fork_height = node.state.next_height() - 2;
+        let side = mined_child_with_transactions(
+            &node,
+            node.active_block_id_at_height(fork_height).unwrap(),
+            block_time(fork_height + 1),
+            0x74,
+            vec![side_payment],
+        );
+        node.submit_block(side.clone(), block_time(fork_height + 1)).unwrap();
+        let heavier = mined_child(&node, side.block_id(), block_time(fork_height + 2), 0x75);
+        node.submit_block(heavier.clone(), block_time(fork_height + 2)).unwrap();
+        assert_eq!(node.state.tip(), heavier.block_id());
+        parity(&mut node, &[wallet, other]);
+        drop(node);
+        clean_test_dir(&path);
+
+        // A lock-floor switch onto a stored side branch: two signers lock a
+        // block below the tip and the node moves onto that branch. The wallet
+        // and other coins stay put, so the index keeps answering identically.
+        let lock_path = test_dir("indexed-address-parity-lock");
+        clean_test_dir(&lock_path);
+        let mut locked = open(&lock_path);
+        locked.prune_keep_blocks = Some(10);
+        let lock_wallet = locked.wallet_destination();
+        let lock_other = dev_destination(0x41);
+        locked.mine_once(lock_wallet, block_time(1), DEFAULT_MINING_ATTEMPTS).unwrap();
+        locked.mine_once(lock_other, block_time(2), DEFAULT_MINING_ATTEMPTS).unwrap();
+        for height in 3..=12 {
+            locked.mine_once(default_miner_destination(), block_time(height), DEFAULT_MINING_ATTEMPTS)
+                .unwrap();
+        }
+        parity(&mut locked, &[lock_wallet, lock_other]);
+        let lock_fork = locked.state.next_height() - 2;
+        let locked_child = mined_child(&locked, locked.active_block_id_at_height(lock_fork).unwrap(), block_time(lock_fork + 1), 0x76);
+        locked.submit_block(locked_child.clone(), block_time(lock_fork + 1)).unwrap();
+        let locked_tip = add(&mut locked, locked_child.block_id(), 0x77);
+        let votes = votes(&locked, [1, 3], lock_fork + 1, locked_child.block_id());
+        locked.submit_lock_votes(&votes).unwrap();
+        assert_eq!(locked.lock_floor(), Some((lock_fork + 1, locked_child.block_id())));
+        assert_eq!(locked.state.tip(), locked_tip);
+        parity(&mut locked, &[lock_wallet, lock_other]);
+        drop(locked);
+        clean_test_dir(&lock_path);
+
+        // The pruned node keeps the same coin set while its proofs below the
+        // keep window are rewritten, and restarts from the saved anchor with
+        // the same answers. The candidate the mining loop saves at height 128
+        // is the anchor the rewrite uses.
+        let path2 = test_dir("indexed-address-parity-pruned");
+        clean_test_dir(&path2);
+        let mut pruned = Node::open_with_profile(&path2, DEVNET_PROFILE).unwrap();
+        pruned.prune_keep_blocks = Some(10);
+        let miner = pruned.wallet_destination();
+        pruned.mine_once(miner, block_time(1), DEFAULT_MINING_ATTEMPTS).unwrap();
+        for _ in 0..cmfd_consensus::COINBASE_MATURITY {
+            pruned.mine_once(miner, block_time(pruned.state.next_height()), DEFAULT_MINING_ATTEMPTS)
+                .unwrap();
+        }
+        while pruned.state.next_height() - 1 < 140 {
+            pruned.mine_once(miner, block_time(pruned.state.next_height()), DEFAULT_MINING_ATTEMPTS)
+                .unwrap();
+        }
+        parity(&mut pruned, &[miner]);
+        assert!(crate::pruning::list_candidates(&path2).contains(&128));
+        let report = pruned.prune_block_log().unwrap().unwrap();
+        assert_eq!(pruned.prune_height(), Some(report.anchor_height));
+        let utxos_after_prune = pruned.state.utxos().len();
+        drop(pruned);
+        let mut reopened = Node::open_with_profile(&path2, DEVNET_PROFILE).unwrap();
+        parity(&mut reopened, &[miner]);
+        assert_eq!(reopened.state.utxos().len(), utxos_after_prune);
+        drop(reopened);
+        crate::pruning::REHEARSAL_INTERVAL.with(|interval| interval.set(None));
+        clean_test_dir(&path2);
+        clean_test_dir(&path);
+        clean_test_dir(&lock_path);
+    }
+
+    /// Compares every indexed-address answer against a full coin-set scan.
+    fn parity(node: &mut Node, addresses: &[[u8; 32]]) {
+        for &address in addresses {
+            let outputs: Vec<_> = node
+                .state
+                .utxos()
+                .iter()
+                .filter(|(_, output)| output.lock == OutputLock::Key(address))
+                .collect();
+            let total: u64 = outputs.iter().map(|(_, output)| output.value).sum();
+            let available: u64 = outputs
+                .iter()
+                .filter(|(_, output)| output.spendable_height <= node.state.next_height())
+                .map(|(_, output)| output.value)
+                .sum();
+            let available_count = outputs
+                .iter()
+                .filter(|(_, output)| output.spendable_height <= node.state.next_height())
+                .count();
+            let balance = address_balance(node, address).unwrap();
+            assert_eq!(balance["utxo_count"], outputs.len());
+            assert_eq!(balance["confirmed_atoms"], total.to_string());
+            assert_eq!(balance["spendable_atoms"], available.to_string());
+            assert_eq!(
+                address_utxos(node, address, 10, None).unwrap()["total_utxos"],
+                available_count
+            );
+        }
+        let snapshot = node.wallet_snapshot().unwrap();
+        let wallet_outputs: Vec<_> = node
+            .state
+            .utxos()
+            .iter()
+            .filter(|(_, output)| output.lock == OutputLock::Key(node.wallet_destination()))
+            .filter(|(_, output)| output.spendable_height <= node.state.next_height())
+            .collect();
+        assert_eq!(snapshot.spendable_utxo_count, wallet_outputs.len());
     }
 }

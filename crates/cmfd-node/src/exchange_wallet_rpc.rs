@@ -2213,6 +2213,12 @@ fn list_unspent(context: &Context, params: &Params) -> Result<Value, RpcError> {
         None => None,
     };
     let _include_unsafe = params.boolean(3, "include_unsafe")?;
+    if params
+        .raw(4)
+        .is_some_and(|raw| !raw.get().trim_start().starts_with('{'))
+    {
+        return Err(wrong_type("query_options", "object"));
+    }
     let options = Params::parse(
         params.raw(4),
         &[
@@ -2223,12 +2229,6 @@ fn list_unspent(context: &Context, params: &Params) -> Result<Value, RpcError> {
             "include_immature_coinbase",
         ],
     )?;
-    if params
-        .raw(4)
-        .is_some_and(|raw| !raw.get().trim_start().starts_with('{'))
-    {
-        return Err(wrong_type("query_options", "object"));
-    }
     let min_value = options.amount(0)?.unwrap_or(0);
     let max_value = options.amount(1)?.unwrap_or(u64::MAX);
     let limit = options.count(2, "maximumCount", 0)?;
@@ -2428,8 +2428,11 @@ fn get_transaction(context: &Context, params: &Params) -> Result<Value, RpcError
         .iter()
         .map(|credit| i128::from(credit.value))
         .sum::<i128>();
-    // Report only our flows. Deduct the fee separately when all inputs are ours.
-    let net = credit - i128::from(tx.debit) + i128::from(tx.fee().unwrap_or(0));
+    let net = if tx.from_me() {
+        credit - i128::from(tx.output_total)
+    } else {
+        credit
+    };
     let mut document = Map::new();
     document.insert("amount".to_owned(), signed_amount(net));
     if let Some(fee) = tx.fee() {
@@ -2872,7 +2875,7 @@ fallbackupstreampassword=p
         }
     }
     #[test]
-    fn mixed_input_net_amount_and_empty_unspent_filters() {
+    fn mixed_input_amount_matches_core_and_empty_unspent_filters() {
         let dir = crate::tests::test_dir("rpc");
         let c = offline_context(&dir, "");
         let rpc = |method: &str, params: Value| {
@@ -2887,6 +2890,11 @@ fallbackupstreampassword=p
         let unfiltered = rpc("listunspent", json!({"addresses":[]}));
         let one = rpc("listunspent", json!([1, 9999999, [txt]]));
         let opts = rpc("listunspent", json!({"query_options":{"maximumCount":1}}));
+        for wrong in [json!({"query_options": "x"}), json!({"query_options": [1, 2, 3, 4, 5, 6]})] {
+            let raw = RawValue::from_string(wrong.to_string()).unwrap();
+            let error = call(&c, "listunspent", Some(&raw)).unwrap_err();
+            assert_eq!(error.code, RPC_TYPE_ERROR);
+        }
         let len = |a: &Value| a.as_array().unwrap().len();
         assert_eq!(len(&no_filter), 2);
         assert_eq!(one, no_filter);
@@ -2926,7 +2934,9 @@ fallbackupstreampassword=p
         assert!(response.get("fee").is_none());
         drop(c);
         crate::tests::clean_test_dir(&dir);
-        assert_eq!(amount, "-10.00000000");
+        // Bitcoin Core reports credits minus every output for a transaction
+        // that spends any of our coins, mixed inputs included.
+        assert_eq!(amount, "-109.00000000");
         assert_eq!(empty, no_filter);
         assert_eq!(unfiltered, no_filter);
         assert_eq!(len(&opts), 1);

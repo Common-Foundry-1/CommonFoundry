@@ -176,6 +176,8 @@ pub enum PoolError {
     ProductionV4Unsupported,
     #[error("Production V4 share replay failed: {0}")]
     ProductionV4Replay(String),
+    #[error("Production V4 search batch of {0} failed the known-answer check")]
+    ProductionV4SearchMismatch(u32),
     #[error("Production V4 replay returned a chain-winning share without its consensus proof")]
     ProductionV4ChainProofMissing,
     #[error("Production V4 replay returned a proof whose work digest does not match its replay")]

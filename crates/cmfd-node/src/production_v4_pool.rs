@@ -10,7 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
@@ -49,6 +49,15 @@ const WORKER_RESTART_BACKOFF: Duration = Duration::from_secs(10);
 const FOUND_BLOCK_KNOWN_ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 const FROZEN_TEMPLATE_FORMAT_VERSION: u16 = 1;
 pub const PRODUCTION_V4_POOL_SEARCH_MAX_BATCH_SIZE: u32 = 64;
+
+fn validate_search_batch_size(size: u32) -> Result<(), PoolError> {
+    if !(1..=PRODUCTION_V4_POOL_SEARCH_MAX_BATCH_SIZE).contains(&size) {
+        return Err(pool_replay_failure(format!(
+            "ProductionV4 pool search batch size must be between 1 and {PRODUCTION_V4_POOL_SEARCH_MAX_BATCH_SIZE}"
+        )));
+    }
+    Ok(())
+}
 
 /// One exact command used to start a persistent worker. Arguments must include
 /// the worker's `--server` flag and authenticated model/artifact paths.
@@ -469,6 +478,7 @@ struct PersistentWorker {
 struct WorkerProcess {
     /// The pinned file matched just before this process started.
     pinned: bool,
+    supports_search_poll: bool,
     child: Child,
     stdin: ChildStdin,
     /// Lines from the worker's stdout, read on their own thread so every wait
@@ -1409,11 +1419,7 @@ impl ProductionV4PersistentPoolSearcher {
     ) -> Result<Self, PoolError> {
         validate_expected_network_id(expected_network_id)?;
         validate_scratch_paths(&config.scratch_directory, &config.worker_scratch_directory)?;
-        if !(1..=PRODUCTION_V4_POOL_SEARCH_MAX_BATCH_SIZE).contains(&config.batch_size) {
-            return Err(pool_replay_failure(format!(
-                "ProductionV4 pool search batch size must be between 1 and {PRODUCTION_V4_POOL_SEARCH_MAX_BATCH_SIZE}"
-            )));
-        }
+        validate_search_batch_size(config.batch_size)?;
         fs::create_dir_all(&config.scratch_directory).map_err(replay_error)?;
         let replay = PersistentWorker::start_pinned(
             &config.replay,
@@ -1436,6 +1442,92 @@ impl ProductionV4PersistentPoolSearcher {
                 resumable: None,
             }),
         })
+    }
+
+    /// A share may have been the final lane. In that case the miner needs
+    /// to poll for a new job before the next search launches another batch.
+    pub fn has_unread_lanes(&self) -> Result<bool, PoolError> {
+        self.state
+            .lock()
+            .map(|state| state.resumable.is_some())
+            .map_err(|_| pool_replay_failure("persistent search worker lock is poisoned"))
+    }
+
+    /// Time one offline batch on this worker, including coefficient generation,
+    /// scratch I/O and the normal CPU or GPU digest path. A probe never enters
+    /// the resumable search cursor or consumes live job nonces.
+    pub fn measure_search_batch(&mut self, lanes: u32) -> Result<Duration, PoolError> {
+        validate_search_batch_size(lanes)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| pool_replay_failure("persistent search worker lock is poisoned"))?;
+        let challenges: Vec<_> = WORK_KNOWN_ANSWERS
+            .iter()
+            .cycle()
+            .take(lanes as usize)
+            .map(|answer| answer.challenge_digest)
+            .collect();
+        let gpu_digests = self.prepare_search_digests(&mut state)?;
+        if !gpu_digests {
+            // A legacy worker may have exited on the digest command.
+            // Exclude its restart and model upload from this measurement.
+            state.replay.running_restarts()?;
+        }
+        let start = Instant::now();
+        let actual = self.replay_search_lanes(&mut state, &challenges, gpu_digests)?;
+        let elapsed = start.elapsed();
+        let expected = WORK_KNOWN_ANSWERS
+            .iter()
+            .cycle()
+            .take(lanes as usize)
+            .map(|answer| answer.final_activation_digest);
+        if !actual.into_iter().eq(expected) {
+            return Err(PoolError::ProductionV4SearchMismatch(lanes));
+        }
+        Ok(elapsed)
+    }
+
+    /// Set the live batch size and check it on the current process before
+    /// accepting a pool job. A digest check for a probe size cannot qualify
+    /// another size. Preserve the existing CPU fallback on older workers.
+    pub fn prepare_search_batch(&mut self, lanes: u32) -> Result<(), PoolError> {
+        validate_search_batch_size(lanes)?;
+        let state = self
+            .state
+            .get_mut()
+            .map_err(|_| pool_replay_failure("persistent search worker lock is poisoned"))?;
+        if state.resumable.is_some() {
+            return Err(pool_replay_failure(
+                "cannot tune a partially read search batch",
+            ));
+        }
+        if self.batch_size != lanes && state.digest_mode != SearchDigestMode::Unavailable {
+            state.digest_mode = SearchDigestMode::Unchecked;
+        }
+        let previous = std::mem::replace(&mut self.batch_size, lanes);
+        if let Err(error) = self.measure_search_batch(lanes) {
+            self.batch_size = previous;
+            if let Ok(state) = self.state.get_mut()
+                && state.digest_mode != SearchDigestMode::Unavailable
+            {
+                state.digest_mode = SearchDigestMode::Unchecked;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Perform the existing raw/GPU digest comparison before a live job
+    /// arrives, including for an explicitly configured batch size.
+    pub fn warm_up_search(&self) -> Result<(), PoolError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| pool_replay_failure("persistent search worker lock is poisoned"))?;
+        self.prepare_search_digests(&mut state)?;
+        state.replay.running_restarts()?;
+        Ok(())
     }
 
     pub fn search(
@@ -1470,8 +1562,14 @@ impl ProductionV4PersistentPoolSearcher {
                 )
             })
             .collect();
-        let final_activation_digests =
-            self.replay_final_activation_digests(&mut state, &challenge_digests)?;
+        let gpu_digests = self.prepare_search_digests(&mut state)?;
+        let digests = self.replay_checked(&mut state, &challenge_digests, gpu_digests, stop)?;
+        let Some(final_activation_digests) = digests else {
+            return Ok(PoolWorkSearchResult::Cancelled {
+                attempts_completed: 0,
+                next_nonce: start_nonce,
+            });
+        };
         if stop.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(PoolWorkSearchResult::Cancelled {
                 attempts_completed: u64::from(batch_size),
@@ -1487,23 +1585,17 @@ impl ProductionV4PersistentPoolSearcher {
         Ok(read_replayed_search_batch(job, batch, &mut state.resumable))
     }
 
-    /// Replays one lane per challenge digest and returns the lanes'
-    /// final-activation digests. They come from the worker's GPU once the
-    /// current worker process has returned the same digests as were computed
-    /// here from its final activations.
-    fn replay_final_activation_digests(
-        &self,
-        state: &mut SearchWorkerState,
-        challenge_digests: &[[u8; 32]],
-    ) -> Result<Vec<[u8; 32]>, PoolError> {
+    fn prepare_search_digests(&self, state: &mut SearchWorkerState) -> Result<bool, PoolError> {
         let restarts = state.replay.running_restarts()?;
         if state.digest_mode != SearchDigestMode::Unavailable
             && state.digest_mode != (SearchDigestMode::Checked { restarts })
         {
             state.digest_mode = self.compare_worker_digests(state);
         }
-        let gpu_digests = matches!(state.digest_mode, SearchDigestMode::Checked { .. });
-        self.replay_search_lanes(state, challenge_digests, gpu_digests)
+        Ok(matches!(
+            state.digest_mode,
+            SearchDigestMode::Checked { .. }
+        ))
     }
 
     /// Replays one fixed batch twice on the current worker process: once
@@ -1551,6 +1643,22 @@ impl ProductionV4PersistentPoolSearcher {
         challenge_digests: &[[u8; 32]],
         gpu_digests: bool,
     ) -> Result<Vec<[u8; 32]>, PoolError> {
+        self.replay_checked(
+            state,
+            challenge_digests,
+            gpu_digests,
+            &AtomicBool::new(false),
+        )?
+        .ok_or_else(|| pool_replay_failure("unexpected cancellation during digest check"))
+    }
+
+    fn replay_checked(
+        &self,
+        state: &mut SearchWorkerState,
+        challenge_digests: &[[u8; 32]],
+        gpu_digests: bool,
+        stop: &AtomicBool,
+    ) -> Result<Option<Vec<[u8; 32]>>, PoolError> {
         let attempt_number = state.next_attempt;
         state.next_attempt = state.next_attempt.wrapping_add(1);
         let token = format!(
@@ -1573,21 +1681,34 @@ impl ProductionV4PersistentPoolSearcher {
         if gpu_digests {
             let challenges_path = files.path("challenges.bin");
             write_scratch_file(&challenges_path, &challenge_digests.concat())?;
-            state.replay.invoke(
+            let poll = state.replay.running_process()?.supports_search_poll;
+            let completed = state.replay.invoke_checked(
                 &[
-                    "RUNBATCHDIGEST".to_owned(),
+                    if poll {
+                        "RUNBATCHDIGESTPOLL"
+                    } else {
+                        "RUNBATCHDIGEST"
+                    }
+                    .to_owned(),
                     lanes.to_string(),
                     self.worker_path(&coefficients_path)?,
                     self.worker_path(&search_prefix)?,
                     self.worker_path(&challenges_path)?,
                 ],
                 "CMFD_V4_REPLAY_DONE",
+                WORKER_COMMAND_TIMEOUT,
+                poll.then_some(stop),
             )?;
+            if !completed {
+                return Ok(None);
+            }
             let digests = read_exact_file(&files.path("search-final-digest.bin"), lanes * 32)?;
-            return Ok(digests
-                .chunks_exact(32)
-                .map(|digest| digest.try_into().expect("32-byte chunk"))
-                .collect());
+            return Ok(Some(
+                digests
+                    .chunks_exact(32)
+                    .map(|digest| digest.try_into().expect("32-byte chunk"))
+                    .collect(),
+            ));
         }
         state.replay.invoke(
             &[
@@ -1609,7 +1730,8 @@ impl ProductionV4PersistentPoolSearcher {
             .map(|(challenge_digest, final_activation)| {
                 final_activation_digest_from_bytes(*challenge_digest, final_activation)
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
     }
 
     fn worker_path(&self, local_path: &Path) -> Result<String, PoolError> {
@@ -1766,6 +1888,17 @@ impl PersistentWorker {
         done_marker: &str,
         timeout: Duration,
     ) -> Result<(), PoolError> {
+        self.invoke_checked(fields, done_marker, timeout, None)
+            .map(|_| ())
+    }
+
+    fn invoke_checked(
+        &mut self,
+        fields: &[String],
+        done_marker: &str,
+        timeout: Duration,
+        search_stop: Option<&AtomicBool>,
+    ) -> Result<bool, PoolError> {
         if fields.is_empty()
             || fields.iter().any(|field| {
                 field.is_empty()
@@ -1781,7 +1914,7 @@ impl PersistentWorker {
         }
         let label = self.label;
         let process = self.running_process()?;
-        let result = process.invoke(fields, done_marker, label, timeout);
+        let result = process.invoke(fields, done_marker, label, timeout, search_stop);
         if let Err(error) = &result {
             // Never reuse a worker whose last command failed: its stream
             // position and GPU state are unknown. The next command restarts it.
@@ -1900,11 +2033,12 @@ impl WorkerProcess {
             .map_err(replay_error)?;
         let mut process = Self {
             pinned: false,
+            supports_search_poll: false,
             child,
             stdin,
             lines,
         };
-        process.read_until(ready_marker, label, ready_timeout)?;
+        process.read_until(ready_marker, label, ready_timeout, None)?;
         Ok(process)
     }
 
@@ -1914,13 +2048,14 @@ impl WorkerProcess {
         done_marker: &str,
         label: &'static str,
         timeout: Duration,
-    ) -> Result<(), PoolError> {
+        search_stop: Option<&AtomicBool>,
+    ) -> Result<bool, PoolError> {
         self.stdin
             .write_all(fields.join("\t").as_bytes())
             .and_then(|()| self.stdin.write_all(b"\n"))
             .and_then(|()| self.stdin.flush())
             .map_err(replay_error)?;
-        self.read_until(done_marker, label, timeout)
+        self.read_until(done_marker, label, timeout, search_stop)
     }
 
     fn read_until(
@@ -1928,8 +2063,10 @@ impl WorkerProcess {
         marker: &str,
         label: &'static str,
         timeout: Duration,
-    ) -> Result<(), PoolError> {
+        search_stop: Option<&AtomicBool>,
+    ) -> Result<bool, PoolError> {
         let deadline = Instant::now() + timeout;
+        let mut cancelled = false;
         let mut total_bytes = 0_usize;
         for _ in 0..WORKER_OUTPUT_MAX_LINES {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1958,8 +2095,33 @@ impl WorkerProcess {
                     "{label} exceeded its output limit"
                 )));
             }
-            if line.trim_end_matches(['\r', '\n']) == marker {
-                return Ok(());
+            let line = line.trim_end_matches(['\r', '\n']);
+            if marker == "CMFD_V4_REPLAY_READY" && line == "CMFD_V4_SEARCH_POLL_V1" {
+                self.supports_search_poll = true;
+            }
+            if let Some(stop) = search_stop {
+                if line == "CMFD_V4_SEARCH_POLL" && !cancelled {
+                    cancelled = stop.load(Ordering::Acquire);
+                    self.stdin
+                        .write_all(if cancelled {
+                            b"CANCEL\n"
+                        } else {
+                            b"CONTINUE\n"
+                        })
+                        .and_then(|()| self.stdin.flush())
+                        .map_err(replay_error)?;
+                    continue;
+                }
+                if line == "CMFD_V4_SEARCH_CANCELLED" && cancelled {
+                    return Ok(false);
+                }
+            }
+            if line == marker && !cancelled {
+                return Ok(true);
+            }
+            if matches!(line, "CMFD_V4_SEARCH_POLL" | "CMFD_V4_SEARCH_CANCELLED") || line == marker
+            {
+                return Err(pool_replay_failure("unexpected search checkpoint response"));
             }
         }
         Err(pool_replay_failure(format!(
@@ -3542,6 +3704,157 @@ while read -r line; do [ "$line" = QUIT ] && exit 0; echo CMFD_V4_PROOF_DONE; do
             arguments: vec!["-c".into(), script.into(), "fake-proof".into()],
             environment: Vec::new(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_checkpoints_require_explicit_agreement_and_a_matching_reply() {
+        let command = ProductionV4PoolWorkerCommand {
+            program: PathBuf::from("/bin/sh"),
+            arguments: vec!["-c".into(), r#"
+echo CMFD_V4_SEARCH_POLL_V1
+echo CMFD_V4_REPLAY_READY
+while read -r command; do
+    case "$command" in
+        QUIT) exit 0 ;;
+        EVICT) echo CMFD_V4_REPLAY_EVICTED; continue ;;
+        UNSOLICITED) echo CMFD_V4_SEARCH_CANCELLED; continue ;;
+    esac
+    echo CMFD_V4_SEARCH_POLL
+    read -r reply || exit 1
+    case "$command/$reply" in
+        GO/CONTINUE) echo CMFD_V4_SEARCH_POLL; read -r second; [ "$second" = CONTINUE ] || exit 2; echo CMFD_V4_REPLAY_DONE ;;
+        STOP/CANCEL) echo CMFD_V4_SEARCH_CANCELLED ;;
+        WRONG/CANCEL) echo CMFD_V4_REPLAY_DONE ;;
+        AGAIN/CANCEL) echo CMFD_V4_SEARCH_POLL ;;
+        *) exit 3 ;;
+    esac
+done"#.into()],
+            environment: vec![],
+        };
+        let mut worker =
+            PersistentWorker::start(&command, "CMFD_V4_REPLAY_READY", "fixture").unwrap();
+        assert!(worker.running_process().unwrap().supports_search_poll);
+        let invoke = |worker: &mut PersistentWorker, cmd: &str, stop: bool| {
+            worker.invoke_checked(
+                &[cmd.to_owned()],
+                "CMFD_V4_REPLAY_DONE",
+                Duration::from_secs(2),
+                Some(&AtomicBool::new(stop)),
+            )
+        };
+        assert!(invoke(&mut worker, "GO", false).unwrap());
+        assert!(!invoke(&mut worker, "STOP", true).unwrap());
+        assert!(invoke(&mut worker, "GO", false).unwrap());
+        worker
+            .invoke(&["EVICT".to_owned()], "CMFD_V4_REPLAY_EVICTED")
+            .unwrap();
+        assert_eq!(worker.restarts, 0);
+        for (bad, stop) in [("UNSOLICITED", false), ("WRONG", true), ("AGAIN", true)] {
+            let error = invoke(&mut worker, bad, stop).unwrap_err();
+            assert!(
+                error.to_string().contains("unexpected search checkpoint"),
+                "{error}"
+            );
+            assert!(worker.process.is_none());
+        }
+        assert!(invoke(&mut worker, "GO", false).unwrap());
+        assert_eq!(worker.restarts, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replay_without_a_poll_banner_keeps_the_original_digest_command() {
+        let scratch = worker_test_path("legacy-digest");
+        let searcher = ProductionV4PersistentPoolSearcher::start_for_network(
+            BATCH_TEST_NETWORK_ID,
+            ProductionV4PoolSearcherConfig {
+                replay: ProductionV4PoolWorkerCommand {
+                    program: PathBuf::from("/bin/sh"),
+                    arguments: vec!["-c".into(), r#"
+echo CMFD_V4_REPLAY_READY
+while read -r command count coeff prefix challenges; do
+    case "$command" in
+        QUIT) exit 0 ;;
+        RUNBATCHDIGEST) dd if=/dev/zero of="$prefix-final-digest.bin" bs=32 count="$count" 2>/dev/null || exit 2 ;;
+        *) exit 3 ;;
+    esac
+    echo CMFD_V4_REPLAY_DONE
+done"#.into()],
+                    environment: vec![],
+                },
+                scratch_directory: scratch.clone(),
+                worker_scratch_directory: scratch.to_str().unwrap().to_owned(),
+                batch_size: 2,
+            }
+        ).unwrap();
+        let mut state = searcher.state.lock().unwrap();
+        assert!(!state.replay.running_process().unwrap().supports_search_poll);
+        let digests = searcher
+            .replay_checked(
+                &mut state,
+                &[[1; 32], [2; 32]],
+                true,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(digests, Some(vec![[0; 32], [0; 32]]));
+        assert_eq!(state.replay.restarts, 0);
+        drop(state);
+        drop(searcher);
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_batch_probes_reject_wrong_answers_and_do_not_change_the_search_cursor() {
+        let scratch = worker_test_path("search-probe");
+        let log = scratch.join("commands");
+        let mut searcher = ProductionV4PersistentPoolSearcher::start_for_network(
+            BATCH_TEST_NETWORK_ID,
+            ProductionV4PoolSearcherConfig {
+                replay: fake_replay_worker(&log),
+                scratch_directory: scratch.clone(),
+                worker_scratch_directory: scratch.to_str().unwrap().to_owned(),
+                batch_size: 1,
+            },
+        )
+        .unwrap();
+        for n in [0, PRODUCTION_V4_POOL_SEARCH_MAX_BATCH_SIZE + 1] {
+            assert!(searcher.measure_search_batch(n).is_err());
+            assert!(searcher.prepare_search_batch(n).is_err());
+        }
+        assert!(!log.exists());
+        // This fixture only knows RUNBATCH and produces canonical, incorrect
+        // activations. The CPU digest fallback must still check the answer.
+        let error = searcher.prepare_search_batch(2).unwrap_err();
+        assert!(matches!(error, PoolError::ProductionV4SearchMismatch(2)));
+        assert_eq!(searcher.batch_size, 1);
+        assert!(!searcher.has_unread_lanes().unwrap());
+        let state = searcher.state.get_mut().unwrap();
+        assert_eq!(state.digest_mode, SearchDigestMode::Unavailable);
+        assert!(state.resumable.is_none());
+        state.resumable = Some(ReplayedSearchBatch {
+            first_nonce: 17,
+            next_lane: 1,
+            challenge_digests: vec![[1; 32], [2; 32]],
+            final_activation_digests: vec![[3; 32], [4; 32]],
+        });
+        assert!(searcher.prepare_search_batch(3).is_err());
+        assert!(searcher.has_unread_lanes().unwrap());
+        assert_eq!(
+            searcher
+                .state
+                .get_mut()
+                .unwrap()
+                .resumable
+                .as_ref()
+                .unwrap()
+                .next_lane,
+            1
+        );
+        drop(searcher);
+        fs::remove_dir_all(scratch).unwrap();
     }
 
     #[cfg(unix)]

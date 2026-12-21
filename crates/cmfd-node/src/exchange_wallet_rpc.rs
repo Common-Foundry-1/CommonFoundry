@@ -2890,7 +2890,10 @@ fallbackupstreampassword=p
         let unfiltered = rpc("listunspent", json!({"addresses":[]}));
         let one = rpc("listunspent", json!([1, 9999999, [txt]]));
         let opts = rpc("listunspent", json!({"query_options":{"maximumCount":1}}));
-        for wrong in [json!({"query_options": "x"}), json!({"query_options": [1, 2, 3, 4, 5, 6]})] {
+        for wrong in [
+            json!({"query_options": "x"}),
+            json!({"query_options": [1, 2, 3, 4, 5, 6]}),
+        ] {
             let raw = RawValue::from_string(wrong.to_string()).unwrap();
             let error = call(&c, "listunspent", Some(&raw)).unwrap_err();
             assert_eq!(error.code, RPC_TYPE_ERROR);

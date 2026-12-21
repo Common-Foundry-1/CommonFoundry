@@ -138,6 +138,36 @@ export default function App() {
     else { setNavigating(false); syncLocation("/", true); }
   }, [snapshot]);
 
+  // Refresh the open chain detail only when its context changes. A height
+  // route follows that height, while an ID route must keep the original ID.
+  const lastSnapshot = useRef<ExplorerSnapshot | null>(null);
+  useEffect(() => {
+    const previous = lastSnapshot.current;
+    lastSnapshot.current = snapshot;
+    if (!snapshot || !previous || preview || navigating || previous.network_id !== snapshot.network_id) return;
+    const route = parseRoute(window.location.pathname);
+    if (!route || (route.kind !== "block" && route.kind !== "transaction")) return;
+    if (previous.tip === snapshot.tip && previous.validated_height === snapshot.validated_height
+      && (route.kind !== "transaction" || previous.mempool_transactions === snapshot.mempool_transactions)) return;
+
+    const version = navigationVersion.current;
+    let cancelled = false;
+    const update = async () => {
+      try {
+        const next: ExplorerView = route.kind === "block"
+          ? { kind: "block", block: await loadBlock(route.query, false) }
+          : { kind: "transaction", transaction: await loadTransaction(route.txid, false) };
+        if (!cancelled && version === navigationVersion.current) setView(next);
+      } catch (reason) {
+        if (cancelled || version !== navigationVersion.current) return;
+        showOverview();
+        setError(reason instanceof Error ? reason.message : "This chain detail is no longer available.");
+      }
+    };
+    void update();
+    return () => { cancelled = true; };
+  }, [snapshot, showOverview]);
+
   // Browser back/forward: reopen the page for the restored path; hash-only changes keep the current page.
   useEffect(() => {
     const onPopState = () => {

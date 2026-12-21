@@ -1,8 +1,10 @@
 """Unit tests for cmfd-richlist.py against a fake exchange RPC (python -m unittest)."""
 import importlib.util
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location('richlist', Path(__file__).with_name('cmfd-richlist.py'))
 richlist = importlib.util.module_from_spec(SPEC)
@@ -78,6 +80,34 @@ class RichListTests(unittest.TestCase):
         self.assertEqual(document['addresses_with_balance'], 3)
         self.assertEqual(document['unkeyed_atoms'], '9')
         self.assertEqual([row['rank'] for row in document['top']], [1, 2, 3])
+
+    def test_failed_disconnect_rolls_back_and_can_be_retried(self):
+        self.chain.add('h1', A)
+        self.chain.add('h2', B, [spend('t1', [('cb-h1', 0)], [out(0, C, 99)])])
+        self.assertTrue(richlist.sync(self.db, self.chain, 1))
+        self.db.execute("""CREATE TEMP TRIGGER fail_undo BEFORE DELETE ON undo
+                           BEGIN SELECT RAISE(ABORT, 'interrupted undo'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'interrupted undo'):
+            richlist.disconnect_tip(self.db)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(self.balances()[0], {B: 100, C: 99})
+        self.db.execute('DROP TRIGGER fail_undo')
+        richlist.disconnect_tip(self.db)
+        self.assertEqual(richlist.tip(self.db), (1, 'h1'))
+        self.assertTrue(richlist.sync(self.db, self.chain, 1))
+        self.assertEqual(self.balances()[0], {B: 100, C: 99})
+
+    def test_once_requires_publication_and_preserves_the_previous_result(self):
+        root = Path(self.directory.name)
+        output = root / 'richlist.json'
+        output.write_text('previous')
+        argv = ['cmfd-richlist.py', '--once', '--state', str(root), '--credentials', 'unused']
+        with patch('sys.argv', argv), patch.object(richlist, 'Rpc', return_value=self.chain), \
+                patch.object(richlist, 'open_state', return_value=self.db), \
+                patch.object(richlist, 'build_list', return_value=None):
+            with self.assertRaisesRegex(RuntimeError, 'no rich list published'):
+                richlist.main()
+        self.assertEqual(output.read_text(), 'previous')
 
     def test_reorganization_restores_spent_outputs(self):
         self.chain.add('h1', A)

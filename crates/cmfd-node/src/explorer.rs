@@ -40,6 +40,7 @@ impl AuthenticatedExplorerBlock {
 pub(super) struct ExplorerHistoryCache {
     tip: [u8; 32],
     checked_at: Instant,
+    total_supply_atoms: u64,
     blocks: Vec<ExplorerBlock>,
     transactions: Vec<ExplorerTransaction>,
 }
@@ -224,7 +225,7 @@ impl Node {
             expected_target: status.expected_target,
             cumulative_work: status.cumulative_work,
             utxo_count: status.utxo_count,
-            total_supply_atoms: self.total_supply_atoms().to_string(),
+            total_supply_atoms: cached.total_supply_atoms.to_string(),
             mempool_transactions: status.mempool_transactions,
             mempool_bytes: status.mempool_bytes,
             connected_peers,
@@ -278,6 +279,7 @@ impl Node {
         self.explorer_history_cache = Some(ExplorerHistoryCache {
             tip,
             checked_at: Instant::now(),
+            total_supply_atoms: self.total_supply_atoms(),
             blocks: latest_blocks,
             transactions: recent_transactions,
         });
@@ -575,6 +577,12 @@ mod tests {
         blocks.push(mine(&mut node));
         assert_eq!(blocks[3].transactions.len(), 1);
         assert_eq!(node.total_supply_atoms(), minted(&blocks) - fee);
+        for _ in 0..2 {
+            assert_eq!(
+                node.explorer_snapshot().unwrap().total_supply_atoms,
+                (minted(&blocks) - fee).to_string()
+            );
+        }
         drop(node);
         clean_test_dir(&path);
     }

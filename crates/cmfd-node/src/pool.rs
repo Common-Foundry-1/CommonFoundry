@@ -117,17 +117,19 @@ const POOL_WORK_RATE_FRESHNESS: Duration = Duration::from_secs(120);
 const POOL_EARNING_HISTORY_SECONDS: u64 = 7 * 24 * 60 * 60;
 const POOL_EARNING_WINDOW_SECONDS: u64 = 24 * 60 * 60;
 const POOL_MIN_PACE_SAMPLE_SECONDS: u64 = 15 * 60;
-const POOL_SHARE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
+pub const POOL_SHARE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
 const POOL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const POOL_ACCEPT_POLL: Duration = Duration::from_millis(25);
 const POOL_SHARE_VERIFICATION_WAIT: Duration = Duration::from_secs(5);
 /// How often batch waits re-check the stop flag.
 const POOL_SHARE_BATCH_POLL: Duration = Duration::from_millis(200);
+/// Check for job changes during verification without blocking a replay worker.
+const POOL_JOB_POLL: Duration = Duration::from_millis(50);
 /// A batch whose replay worker failed this quickly (a crash, not a hang) is
 /// handed to another worker once before its shares are failed.
 const POOL_SHARE_BATCH_RETRY_WINDOW: Duration = Duration::from_secs(60);
-const POOL_SHARE_RATE_BURST: u32 = 8;
-const POOL_SHARE_RATE_INTERVAL: Duration = Duration::from_millis(250);
+pub const POOL_SHARE_RATE_BURST: u32 = 8;
+pub const POOL_SHARE_RATE_INTERVAL: Duration = Duration::from_millis(250);
 const POOL_SOURCE_FAILURE_LIMIT: u32 = 4;
 const POOL_SOURCE_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const POOL_SOURCE_BAN_DURATION: Duration = Duration::from_secs(60);
@@ -1096,6 +1098,9 @@ struct ActiveJob {
     wire: PoolJob,
     mining: MiningJob,
     seen_nonces: Mutex<HashSet<u64>>,
+    // A session may have cloned this job just before the listener rotated it.
+    // Check this under the batch queue lock without taking the pool state lock.
+    retired: AtomicBool,
 }
 
 struct ServerState {
@@ -3059,7 +3064,16 @@ impl ShareVerificationGate {
         }
     }
 
+    #[cfg(test)]
     fn acquire(&self, stop: &AtomicBool) -> Result<Option<ShareVerificationPermit<'_>>, PoolError> {
+        self.acquire_while(stop, &mut || true)
+    }
+
+    fn acquire_while(
+        &self,
+        stop: &AtomicBool,
+        current: &mut impl FnMut() -> bool,
+    ) -> Result<Option<ShareVerificationPermit<'_>>, PoolError> {
         let mut state = self
             .state
             .lock()
@@ -3084,11 +3098,25 @@ impl ShareVerificationGate {
                 return Ok(Some(ShareVerificationPermit { gate: self }));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let (next, _) = self
+            let (next, timeout) = self
                 .ready
-                .wait_timeout(state, remaining)
+                .wait_timeout(state, remaining.min(POOL_JOB_POLL))
                 .map_err(|_| PoolError::SharedStatePoisoned)?;
             state = next;
+            if timeout.timed_out() {
+                // Publishing a job can write to a socket. Never hold the
+                // verification gate while it runs.
+                drop(state);
+                let keep_waiting = current();
+                state = self
+                    .state
+                    .lock()
+                    .map_err(|_| PoolError::SharedStatePoisoned)?;
+                if !keep_waiting {
+                    state.waiting -= 1;
+                    return Ok(None);
+                }
+            }
         }
     }
 
@@ -3143,13 +3171,25 @@ impl<P> ShareBatcher<P> {
         }
     }
 
-    /// Queues one share and waits for its result. `None` means the queue is
-    /// full or the pool is stopping, which the caller reports as busy.
+    #[cfg(test)]
     fn submit(
         &self,
         stop: &AtomicBool,
         payload: P,
         nonce: u64,
+    ) -> Result<Option<ProductionV4PoolShareEvaluation>, PoolError> {
+        self.submit_with_updates(stop, payload, nonce, &AtomicBool::new(false), &mut || true)
+    }
+
+    /// A dropped request returns None. The caller distinguishes a retired
+    /// job from a busy verifier by checking the current parent again.
+    fn submit_with_updates(
+        &self,
+        stop: &AtomicBool,
+        payload: P,
+        nonce: u64,
+        retired: &AtomicBool,
+        current: &mut impl FnMut() -> bool,
     ) -> Result<Option<ProductionV4PoolShareEvaluation>, PoolError> {
         let (reply, result) = std::sync::mpsc::sync_channel(1);
         {
@@ -3157,7 +3197,10 @@ impl<P> ShareBatcher<P> {
                 .queue
                 .lock()
                 .map_err(|_| PoolError::SharedStatePoisoned)?;
-            if stop.load(Ordering::Acquire) || queue.len() >= self.capacity {
+            if stop.load(Ordering::Acquire)
+                || retired.load(Ordering::Acquire)
+                || queue.len() >= self.capacity
+            {
                 return Ok(None);
             }
             queue.push_back(BatchedShare {
@@ -3169,17 +3212,28 @@ impl<P> ShareBatcher<P> {
         }
         self.ready.notify_all();
         loop {
-            match result.recv_timeout(POOL_SHARE_BATCH_POLL) {
+            match result.recv_timeout(POOL_JOB_POLL) {
                 Ok(evaluation) => return evaluation.map(Some),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if stop.load(Ordering::Acquire) {
                         return Ok(None);
                     }
+                    // A running verification still owns its receipt.
+                    // Notify the miner without abandoning its result.
+                    current();
                 }
-                // The batch thread dropped the share because the pool is stopping.
+                // Stopped or removed from the queue on a tip change.
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
             }
         }
+    }
+
+    fn discard_queued(&self, retired: impl Fn(&P) -> bool) -> Result<(), PoolError> {
+        self.queue
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)?
+            .retain(|share| !retired(&share.payload));
+        Ok(())
     }
 
     /// Waits for the next batch. `None` once the pool stops; queued shares
@@ -4006,6 +4060,7 @@ pub fn spawn_pool_server(
         },
         mining,
         seen_nonces: Mutex::new(HashSet::new()),
+        retired: AtomicBool::new(false),
     });
     let ledger = DurableLedger::open_with_limit(
         config.ledger_directory,
@@ -4554,21 +4609,20 @@ fn handle_connection(
                 // The listener rotates the job as soon as the tip changes.
                 // Push the replacement now so miners stop searching a stale
                 // parent instead of learning about it only with their next share.
-                let job = current_job(&shared)?;
-                if pool_job_fingerprint(&shared, job.challenge.height) != session_fingerprint {
+                if !push_replacement_job(
+                    &shared,
+                    &mut stream,
+                    session_fingerprint,
+                    &mut sent_job_id,
+                )? {
                     return Ok(());
-                }
-                if job.job_id != sent_job_id {
-                    sent_job_id = job.job_id;
-                    write_frame(&mut stream, &ServerMessage::Job { job })?;
                 }
                 continue;
             }
             Err(error) => return Err(error),
         };
-        if pool_job_fingerprint(&shared, current_job(&shared)?.challenge.height)
-            != session_fingerprint
-        {
+        let current = current_job(&shared)?;
+        if pool_job_fingerprint(&shared, current.challenge.height) != session_fingerprint {
             return Ok(());
         }
         message_count = message_count
@@ -4589,6 +4643,12 @@ fn handle_connection(
                 search_micros,
             } => {
                 record_work_progress(&shared, session_id, completed_work, search_micros)?;
+                // A steady stream of progress frames can prevent the idle
+                // read timeout that normally delivers a replacement job.
+                if current.job_id != sent_job_id {
+                    sent_job_id = current.job_id;
+                    write_frame(&mut stream, &ServerMessage::Job { job: current })?;
+                }
                 continue;
             }
             ClientMessage::Hello { .. } => {
@@ -4608,7 +4668,25 @@ fn handle_connection(
             return Ok(());
         }
         let result = if share_rate.allow(Instant::now()) {
-            match process_share(&shared, session_id, job_id, nonce) {
+            // Preserve the share's decision even if writing a job fails.
+            // Only this session thread ever touches its TLS connection.
+            let mut update = Ok(true);
+            let mut current = || {
+                if matches!(update, Ok(true)) {
+                    update = push_replacement_job(
+                        &shared,
+                        &mut stream,
+                        session_fingerprint,
+                        &mut sent_job_id,
+                    );
+                }
+                matches!(update, Ok(true)) && sent_job_id == job_id
+            };
+            let checked = process_share(&shared, session_id, job_id, nonce, &mut current);
+            if !update? {
+                return Ok(());
+            }
+            match checked {
                 Ok(result) => result,
                 Err(error) => {
                     // A chain-winning share whose proof worker fails ends up here;
@@ -4631,13 +4709,31 @@ fn handle_connection(
         if pool_job_fingerprint(&shared, after.challenge.height) != session_fingerprint {
             return Ok(());
         }
-        if before.job_id != after.job_id || job_id != before.job_id || after.job_id != sent_job_id {
+        if job_id != before.job_id || after.job_id != sent_job_id {
             sent_job_id = after.job_id;
             write_frame(&mut stream, &ServerMessage::Job { job: after })?;
         }
         write_frame(&mut stream, &ServerMessage::ShareResult { result })?;
     }
     Ok(())
+}
+
+/// False means a new handshake is required for the next job's fingerprint.
+fn push_replacement_job(
+    shared: &SharedServer,
+    stream: &mut impl Write,
+    session_fingerprint: [u8; 32],
+    sent_job_id: &mut [u8; 32],
+) -> Result<bool, PoolError> {
+    let job = current_job(shared)?;
+    if pool_job_fingerprint(shared, job.challenge.height) != session_fingerprint {
+        return Ok(false);
+    }
+    if job.job_id != *sent_job_id {
+        *sent_job_id = job.job_id;
+        write_frame(stream, &ServerMessage::Job { job })?;
+    }
+    Ok(true)
 }
 
 fn checked_pool_deadline(now: Instant, duration: Duration) -> Result<Instant, PoolError> {
@@ -4710,11 +4806,42 @@ fn record_work_progress(
     Ok(())
 }
 
+/// Direct V4 evaluation can spend seconds constructing a proof. Run it
+/// under the existing verification permit, leaving the connection free to
+/// push replacement jobs. Batched shares already have a separate worker.
+fn verify_with_updates<T: Send>(
+    verify: impl FnOnce() -> Result<T, PoolError> + Send,
+    current: &mut impl FnMut() -> bool,
+) -> Result<T, PoolError> {
+    thread::scope(|scope| {
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("cmfd-pool-verify".to_owned())
+            .spawn_scoped(scope, move || {
+                let _ = reply.send(verify());
+            })?;
+        loop {
+            match result.recv_timeout(POOL_JOB_POLL) {
+                Ok(checked) => return checked,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    current();
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(PoolError::ProductionV4Replay(
+                        "verification thread exited".to_owned(),
+                    ));
+                }
+            }
+        }
+    })
+}
+
 fn process_share(
     shared: &Arc<SharedServer>,
     session_id: u64,
     job_id: [u8; 32],
     nonce: u64,
+    current: &mut impl FnMut() -> bool,
 ) -> Result<PoolShareResult, PoolError> {
     let processing_started = Instant::now();
     let active = {
@@ -4728,19 +4855,49 @@ fn process_share(
         return rejected_result(shared, session_id, job_id, nonce, "stale_job");
     }
     let evaluation_started = Instant::now();
+    let unavailable = || {
+        if active.retired.load(Ordering::Acquire) {
+            rejected_result(shared, session_id, job_id, nonce, "stale_job")
+        } else {
+            retryable_result(shared, session_id, job_id, nonce, "share_verifier_busy")
+        }
+    };
     let evaluation = match &shared.share_batcher {
         Some(batcher) => {
-            let Some(evaluation) = batcher.submit(&shared.stop, Arc::clone(&active), nonce)? else {
-                return retryable_result(shared, session_id, job_id, nonce, "share_verifier_busy");
+            let Some(evaluation) = batcher.submit_with_updates(
+                &shared.stop,
+                Arc::clone(&active),
+                nonce,
+                &active.retired,
+                current,
+            )?
+            else {
+                return unavailable();
             };
             verified_production_v4_share(&active.mining.template, evaluation)?
         }
         None => {
-            let Some(_verification_permit) = shared.share_verification.acquire(&shared.stop)?
+            let Some(verification_permit) = shared
+                .share_verification
+                .acquire_while(&shared.stop, current)?
             else {
-                return retryable_result(shared, session_id, job_id, nonce, "share_verifier_busy");
+                return unavailable();
             };
-            evaluate_pool_share(shared, &active, nonce)?
+            if active.retired.load(Ordering::Acquire) {
+                drop(verification_permit);
+                return rejected_result(shared, session_id, job_id, nonce, "stale_job");
+            }
+            let verify = || {
+                // Release the permit as soon as evaluation ends even if the
+                // connection is still writing a job to a slow miner.
+                let _permit = verification_permit;
+                evaluate_pool_share(shared, &active, nonce)
+            };
+            if shared.production_v4_share_verifier.is_some() {
+                verify_with_updates(verify, current)?
+            } else {
+                verify()?
+            }
         }
     };
     let share_evaluation_seconds = evaluation_started.elapsed().as_secs_f64();
@@ -5142,7 +5299,7 @@ fn release_valid_share(active: &ActiveJob, nonce: u64) -> Result<(), PoolError> 
 }
 
 fn rotate_if_tip_changed(shared: &Arc<SharedServer>) -> Result<bool, PoolError> {
-    let changed = {
+    let retired = {
         // Node then pool-state is the only nested lock order in this module.
         // Keep both locks through template capture and installation so no
         // stale job can be published between the two operations.
@@ -5156,7 +5313,7 @@ fn rotate_if_tip_changed(shared: &Arc<SharedServer>) -> Result<bool, PoolError> 
             .lock()
             .map_err(|_| PoolError::SharedStatePoisoned)?;
         if state.current.wire.challenge.previous_block == tip {
-            false
+            None
         } else {
             let mining = match node.build_mining_job(shared.block_destination, unix_time_seconds()?)
             {
@@ -5173,7 +5330,7 @@ fn rotate_if_tip_changed(shared: &Arc<SharedServer>) -> Result<bool, PoolError> 
             let share_target =
                 easier_target(shared.configured_share_target, mining.challenge().target);
             let job_nonce = random_nonce()?;
-            state.current = Arc::new(ActiveJob {
+            let replacement = Arc::new(ActiveJob {
                 wire: PoolJob {
                     job_id: make_job_id(
                         shared.startup_nonce,
@@ -5187,17 +5344,25 @@ fn rotate_if_tip_changed(shared: &Arc<SharedServer>) -> Result<bool, PoolError> 
                 },
                 mining,
                 seen_nonces: Mutex::new(HashSet::new()),
+                retired: AtomicBool::new(false),
             });
-            true
+            state.current.retired.store(true, Ordering::Release);
+            Some(std::mem::replace(&mut state.current, replacement))
         }
     };
-    if changed {
+    if let Some(retired) = &retired {
+        // Discard only queued work for this exact retired job. Do this
+        // after releasing the node and pool locks. Running batches and
+        // requests for newer jobs are untouched.
+        if let Some(batcher) = &shared.share_batcher {
+            batcher.discard_queued(|job| Arc::ptr_eq(job, retired))?;
+        }
         // Reconciliation reads blocks and writes the ledger; it runs on the
         // reconcile thread so this caller (listener or share thread) returns
         // to its miners at once.
         shared.reconcile.request()?;
     }
-    Ok(changed)
+    Ok(retired.is_some())
 }
 
 /// How the chain currently sees a pool block. A block the node no longer
@@ -7660,12 +7825,17 @@ fn validate_message_count(count: u64) -> Result<(), PoolError> {
 }
 
 fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> Result<(), PoolError> {
-    let body = serde_json::to_vec(value)?;
-    if body.is_empty() || body.len() > POOL_MAX_FRAME_BYTES {
+    // StreamOwned can flush a TLS record on each write. Keep the 4-byte
+    // length and JSON in one write without changing the wire format.
+    let mut frame = Vec::with_capacity(256);
+    frame.extend_from_slice(&[0; 4]);
+    serde_json::to_writer(&mut frame, value)?;
+    let len = frame.len() - 4;
+    if len == 0 || len > POOL_MAX_FRAME_BYTES {
         return Err(PoolError::FrameLimit);
     }
-    writer.write_all(&(body.len() as u32).to_be_bytes())?;
-    writer.write_all(&body)?;
+    frame[..4].copy_from_slice(&(len as u32).to_be_bytes());
+    writer.write_all(&frame)?;
     writer.flush()?;
     Ok(())
 }
@@ -8160,6 +8330,38 @@ mod tests {
         assert!(!limiter.allow(now));
         assert!(limiter.allow(now + POOL_SHARE_RATE_INTERVAL));
         assert!(!limiter.allow(now + POOL_SHARE_RATE_INTERVAL));
+    }
+
+    #[test]
+    fn frame_header_and_payload_share_one_write_and_preserve_the_wire_format() {
+        #[derive(Default)]
+        struct Sink(Vec<u8>, usize);
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.1 += 1;
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut out = Sink::default();
+        let msg = ClientMessage::SubmitShare {
+            job_id: [0xfa; 32],
+            nonce: u64::MAX,
+        };
+        write_frame(&mut out, &msg).unwrap();
+        let body = serde_json::to_vec(&msg).unwrap();
+        assert_eq!(out.1, 1);
+        assert_eq!(&out.0[..4], &(body.len() as u32).to_be_bytes());
+        assert_eq!(&out.0[4..], body);
+        assert!(matches!(
+            write_frame(&mut out, &"x".repeat(POOL_MAX_FRAME_BYTES)),
+            Err(PoolError::FrameLimit)
+        ));
+        assert_eq!(out.1, 1);
     }
 
     #[test]
@@ -10732,6 +10934,153 @@ mod tests {
         assert_eq!(engine.block_calls(), 1);
         assert_eq!(recorded(&node.lock().unwrap()), (1, 0));
         assert_eq!(server.ledger_snapshot().unwrap().pool_blocks, 1);
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn queued_share_gets_a_new_job_before_a_verification_slot_opens() {
+        let (_root, server, node, pin) = server("notify-while-queued");
+        let mut client = client(server.local_addr(), pin, "queued");
+        let job_id = client.current_job().job_id;
+        let gate = &server.shared.share_verification;
+        let held = gate.acquire(&server.shared.stop).unwrap().unwrap();
+        client.send_share(job_id, 42).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while gate.state.lock().unwrap().waiting == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "share never reached the verifier"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let tip = {
+            let mut node = node.lock().unwrap();
+            node.mine_once(
+                default_miner_destination(),
+                unix_time_seconds().unwrap(),
+                10_000,
+            )
+            .unwrap();
+            node.state.tip()
+        };
+        rotate_if_tip_changed(&server.shared).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut next = || loop {
+            if let Some(event) = client.try_receive().unwrap() {
+                break event;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "job or receipt stuck behind verification"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        let PoolClientEvent::Job(replacement) = next() else {
+            panic!("expected replacement job first");
+        };
+        assert_ne!(replacement.job_id, job_id);
+        assert_eq!(replacement.challenge.previous_block, tip);
+        let PoolClientEvent::ShareResult(receipt) = next() else {
+            panic!("expected one receipt for the retired job");
+        };
+        assert_eq!((receipt.job_id, receipt.nonce), (job_id, 42));
+        assert_eq!(receipt.code, "stale_job");
+        assert!(!receipt.accepted);
+        assert_eq!(gate.state.lock().unwrap().waiting, 0);
+        drop(held);
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn notifying_miners_does_not_cancel_an_active_verification() {
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut notified = false;
+        let checked = verify_with_updates(
+            move || {
+                wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(42)
+            },
+            &mut || {
+                if !notified {
+                    notified = true;
+                    release.send(()).unwrap();
+                }
+                false
+            },
+        )
+        .unwrap();
+        assert!(notified);
+        assert_eq!(checked, 42);
+    }
+
+    #[test]
+    fn retiring_queued_replays_preserves_work_for_the_next_job() {
+        let queue = ShareBatcher::new(2, Duration::from_secs(1), 2, 1);
+        let stop = AtomicBool::new(false);
+        let retired = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let old = scope.spawn(|| queue.submit(&stop, 1, 7).unwrap());
+            let fresh = scope.spawn(|| queue.submit(&stop, 2, 9).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while queue.queue.lock().unwrap().len() != 2 {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            retired.store(true, Ordering::Release);
+            queue.discard_queued(|id| *id == 1).unwrap();
+            assert!(old.join().unwrap().is_none());
+            // A submitter that took a reference before rotation must not
+            // reinsert work after the retired job has already been drained.
+            assert!(
+                queue
+                    .submit_with_updates(&stop, 1, 8, &retired, &mut || panic!(
+                        "retired share queued"
+                    ))
+                    .unwrap()
+                    .is_none()
+            );
+            let item = queue.queue.lock().unwrap().pop_front().unwrap();
+            assert_eq!((item.payload, item.nonce), (2, 9));
+            item.reply.send(batch_result(item.nonce)).unwrap();
+            assert!(fresh.join().unwrap().is_some());
+        });
+    }
+
+    #[test]
+    fn continuous_progress_does_not_starve_replacement_jobs() {
+        let (_root, server, node, pin) = server("push-new-tip-progress");
+        let mut client = client(server.local_addr(), pin, "fast-progress");
+        let first = client.current_job().clone();
+        let tip = {
+            let mut node = node.lock().unwrap();
+            node.mine_once(
+                default_miner_destination(),
+                unix_time_seconds().unwrap(),
+                10_000,
+            )
+            .unwrap();
+            node.state.tip()
+        };
+        rotate_if_tip_changed(&server.shared).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut count = 0;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "continuous progress delayed the new job"
+            );
+            count += 1;
+            client.report_work_progress(count, count * 1_000).unwrap();
+            if let Some(event) = client.try_receive().unwrap() {
+                let PoolClientEvent::Job(job) = event else {
+                    panic!("unsolicited share result")
+                };
+                assert_ne!(job.job_id, first.job_id);
+                assert_eq!(job.challenge.previous_block, tip);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
         server.stop().unwrap();
     }
 

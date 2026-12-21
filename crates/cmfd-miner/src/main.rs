@@ -93,6 +93,10 @@ use fs2::FileExt;
 #[cfg(any(feature = "production-v3-testnet", feature = "production-v4"))]
 use same_file::Handle as SameFileHandle;
 
+#[cfg(feature = "production-v4")]
+mod batch_size;
+#[cfg(feature = "production-v4")]
+use batch_size::BatchSize;
 mod telemetry;
 
 #[cfg(feature = "production-v4")]
@@ -127,10 +131,6 @@ const PEER_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// Covers the external verifier's bounded 900-second authenticated restart
 /// while still placing a hard ceiling on retaining one exact candidate.
 const FOUND_BLOCK_RETRY_BUDGET: Duration = Duration::from_secs(20 * 60);
-/// A multiple of 3: the replay worker's 192-row search kernel takes the
-/// nonces of a batch three at a time.
-#[cfg(feature = "production-v4")]
-const PRODUCTION_V4_POOL_SEARCH_BATCH_SIZE: u32 = 33;
 #[cfg(feature = "production-v4")]
 const POOL_RECONNECT_INITIAL: Duration = Duration::from_millis(250);
 #[cfg(feature = "production-v4")]
@@ -242,6 +242,9 @@ enum Command {
         /// An inherited single CUDA_VISIBLE_DEVICES selector is also honored.
         #[arg(long)]
         gpu: Option<String>,
+        /// Scan batch sizes on this GPU at startup, or use a fixed 1-64 nonces per batch.
+        #[arg(long, default_value = "auto")]
+        batch_size: BatchSize,
         /// Release this miner's GPU model before submitting each share, for
         /// pool replay/proving sharing this GPU. Reload before the next search.
         #[arg(long)]
@@ -682,6 +685,7 @@ fn main() -> Result<()> {
             miner,
             worker,
             gpu,
+            batch_size,
             yield_gpu_on_share,
             production_v4_bank,
             production_v4_replay_worker,
@@ -693,6 +697,7 @@ fn main() -> Result<()> {
             miner,
             worker,
             gpu,
+            batch_size,
             yield_gpu_on_share,
             model_bank: production_v4_bank,
             replay_worker: production_v4_replay_worker,
@@ -992,6 +997,7 @@ struct ProductionV4PoolMinerOptions {
     miner: String,
     worker: String,
     gpu: Option<String>,
+    batch_size: BatchSize,
     yield_gpu_on_share: bool,
     model_bank: PathBuf,
     replay_worker: PathBuf,
@@ -1344,17 +1350,24 @@ fn run_production_v4_pool_miner(options: ProductionV4PoolMinerOptions) -> Result
     )?;
     #[cfg(feature = "production-mainnet")]
     let client_config = client_config.with_compact_mainnet_compatibility()?;
-    let searcher = ProductionV4PersistentPoolSearcher::start(production_v4_pool_searcher_config(
-        &options.replay_worker,
-        &options.model_bank,
-        &options.scratch_directory,
-        PRODUCTION_V4_POOL_SEARCH_BATCH_SIZE,
-        options.wsl_distribution.as_deref(),
-        Some(&gpu.uuid),
-    )?)?;
+    let mut searcher =
+        ProductionV4PersistentPoolSearcher::start(production_v4_pool_searcher_config(
+            &options.replay_worker,
+            &options.model_bank,
+            &options.scratch_directory,
+            options.batch_size.initial(),
+            options.wsl_distribution.as_deref(),
+            Some(&gpu.uuid),
+        )?)?;
     let stop = Arc::new(AtomicBool::new(false));
     let handler_stop = Arc::clone(&stop);
     ctrlc::set_handler(move || handler_stop.store(true, Ordering::Release))?;
+    let Some(batch_size) = options
+        .batch_size
+        .configure(&mut searcher, &stop, &gpu.uuid)?
+    else {
+        return Ok(());
+    };
     let mut statistics = PoolMinerStatistics::new();
     let report_interval = Duration::from_secs(options.stats_seconds);
     let mut reconnect_delay = POOL_RECONNECT_INITIAL;
@@ -1363,6 +1376,7 @@ fn run_production_v4_pool_miner(options: ProductionV4PoolMinerOptions) -> Result
     println!("Payout: {}", options.miner);
     println!("Worker: {worker}");
     println!("GPU {}: {}", gpu.physical_index, gpu.uuid);
+    println!("Search batch size: {batch_size}");
     while !stop.load(Ordering::Acquire) {
         let mut client = match PoolClient::connect(client_config.clone()) {
             Ok(client) => client,
@@ -6380,6 +6394,51 @@ mod tests {
         assert!(
             matches!(cli.command, Command::Pool { gpu: Some(value), yield_gpu_on_share: true, .. } if value == "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
         );
+    }
+
+    #[cfg(feature = "production-v4")]
+    #[test]
+    fn pool_search_batch_size_is_bounded() {
+        let args = [
+            "cmfd-miner",
+            "pool",
+            "--pool",
+            "offline",
+            "--miner",
+            "miner",
+            "--worker",
+            "rig",
+            "--production-v4-bank",
+            "/tmp/bank",
+            "--production-v4-replay-worker",
+            "/tmp/replay",
+            "--production-v4-scratch",
+            "/tmp/scratch",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Command::Pool {
+                batch_size: BatchSize::Auto,
+                ..
+            }
+        ));
+        let with_batch = |size| Cli::try_parse_from(args.into_iter().chain(["--batch-size", size]));
+        assert!(matches!(
+            with_batch("auto").unwrap().command,
+            Command::Pool {
+                batch_size: BatchSize::Auto,
+                ..
+            }
+        ));
+        for size in ["1", "9", "33", "64"] {
+            assert!(matches!(
+                with_batch(size).unwrap().command,
+                Command::Pool { batch_size: BatchSize::Fixed(n), .. } if n == size.parse::<u32>().unwrap()
+            ));
+        }
+        for size in ["0", "65", "invalid"] {
+            assert!(with_batch(size).is_err());
+        }
     }
 
     #[cfg(feature = "production-v4")]

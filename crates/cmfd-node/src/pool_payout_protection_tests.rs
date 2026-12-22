@@ -350,8 +350,8 @@ fn payout_hold_is_scoped_and_wallet_planner_keeps_signed_inputs_reserved() {
         fee_atoms: 1,
     };
     assert_eq!(
-        next_payout_candidate(&ledger, policy).unwrap(),
-        Some((other, 130))
+        payout_candidates(&ledger.state.lock().unwrap(), policy.minimum_payout_atoms).unwrap(),
+        vec![(other, 130)]
     );
     let reserved = signed.inputs.iter().map(|i| i.previous).collect();
     let (unrelated, _) = node
@@ -529,15 +529,9 @@ fn legacy_abandoned_signatures_are_held_and_never_automatically_replaced() {
     assert!(reconcile_pool_payout_protection(&mut node, protection_request(&report)).is_err());
     let ledger = protection_ledger(&node);
     assert!(
-        next_payout_candidate(
-            &ledger,
-            PoolPayoutPolicy {
-                minimum_payout_atoms: 100,
-                fee_atoms: 1
-            }
-        )
-        .unwrap()
-        .is_none()
+        payout_candidates(&ledger.state.lock().unwrap(), 100)
+            .unwrap()
+            .is_empty()
     );
     assert_eq!(
         snapshot_ledger(&ledger).unwrap().payouts[0].held_payout_atoms,

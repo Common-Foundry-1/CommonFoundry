@@ -3411,10 +3411,9 @@ struct SharedServer {
     payout_pause: PayoutPause,
 }
 
-/// Whether pool payouts are waiting for coins in blocks this node has not
-/// finished checking, so that the wait is logged at warn once, when it
-/// starts, and at debug while it lasts. It ends when a payment can be
-/// prepared or no payout is due.
+/// Whether a pool payout is waiting for coins the wallet can spend, so that
+/// the wait is logged at warn once, when it starts, and at debug while it
+/// lasts. It ends with a run that skips no payout.
 #[derive(Debug, Default)]
 struct PayoutPause(AtomicBool);
 
@@ -3424,8 +3423,7 @@ impl PayoutPause {
         !self.0.swap(true, Ordering::AcqRel)
     }
 
-    /// Records that a payment could be prepared, or that none is due: a
-    /// pause is over.
+    /// Records that a run skipped no payout: a pause is over.
     fn end(&self) {
         self.0.store(false, Ordering::Release);
     }
@@ -5780,62 +5778,68 @@ fn reconcile_pool_payouts(shared: &SharedServer, create_new: bool) -> Result<(),
         return Ok(());
     }
 
-    for _ in 0..POOL_MAX_PAYOUTS_PER_TIP {
-        payout_protection::check_funding(&shared.ledger, &node, policy.fee_atoms)?;
-        let Some((payout, amount)) = next_payout_candidate(&shared.ledger, policy)? else {
-            // No payout waits: a pause is over.
-            shared.payout_pause.end();
-            break;
-        };
-        let reserved_inputs = shared
+    let candidates = {
+        let ledger = shared
             .ledger
             .state
             .lock()
-            .map_err(|_| PoolError::SharedStatePoisoned)?
-            .payout_transactions
-            .values()
-            .filter(|record| record.state.reserves_inputs())
-            .flat_map(|record| record.transaction.inputs.iter().map(|input| input.previous))
-            .collect();
-        let (transaction, _) = match node.prepare_pool_wallet_payment(
-            payout,
-            amount,
-            policy.fee_atoms,
-            &reserved_inputs,
-        ) {
-            Ok(prepared) => {
-                shared.payout_pause.end();
-                prepared
-            }
-            Err(NodeError::WalletFundsVerifying {
-                verifying,
-                required,
-            }) => {
+            .map_err(|_| PoolError::SharedStatePoisoned)?;
+        payout_candidates(&ledger, policy.minimum_payout_atoms)?
+    };
+    // Each payout gets at most one payment per run. One the wallet cannot fund
+    // is skipped, so it never holds up the payouts after it.
+    let mut unfunded = false;
+    for (payout, due) in candidates.into_iter().take(POOL_MAX_PAYOUTS_PER_TIP) {
+        payout_protection::check_funding(&shared.ledger, &node, policy.fee_atoms)?;
+        let reserved_inputs = reserved_payout_inputs(
+            &*shared
+                .ledger
+                .state
+                .lock()
+                .map_err(|_| PoolError::SharedStatePoisoned)?,
+        );
+        let (amount, (transaction, _)) = match fund_payout(due, policy, |amount| {
+            node.prepare_pool_wallet_payment(payout, amount, policy.fee_atoms, &reserved_inputs)
+        }) {
+            Ok(prepared) => prepared,
+            Err(
+                reason @ (NodeError::WalletFundsImmature { .. }
+                | NodeError::WalletFundsVerifying { .. }
+                | NodeError::WalletInsufficientFunds { .. }
+                | NodeError::WalletInputLimit { .. }),
+            ) => {
+                let payout = hex::encode(payout);
                 let validated_height = node.work_validated_height();
                 if shared.payout_pause.begin() {
                     tracing::warn!(
-                        verifying,
-                        required,
-                        validated_height = ?validated_height,
-                        "pool payouts wait for coins in blocks this node has not finished checking"
+                        %payout,
+                        due,
+                        %reason,
+                        ?validated_height,
+                        "the pool wallet cannot fund a payout now; it is skipped and tried again on the next block"
                     );
                 } else {
                     tracing::debug!(
-                        verifying,
-                        required,
-                        validated_height = ?validated_height,
-                        "pool payouts still wait for coins in blocks this node has not finished checking"
+                        %payout,
+                        due,
+                        %reason,
+                        ?validated_height,
+                        "pool payout skipped: the wallet cannot fund it now"
                     );
                 }
-                break;
+                unfunded = true;
+                continue;
             }
-            Err(
-                NodeError::WalletFundsImmature { .. }
-                | NodeError::WalletInsufficientFunds { .. }
-                | NodeError::WalletInputLimit { .. },
-            ) => break,
             Err(error) => return Err(PoolError::Node(error)),
         };
+        if amount < due {
+            tracing::info!(
+                payout = %hex::encode(payout),
+                due,
+                amount,
+                "pool payout is larger than the wallet's coins can carry in one transaction; paying a part of it"
+            );
+        }
         let txid = transaction.txid();
         // The chain tip the transaction is created at: it is in no block of
         // that chain.
@@ -5914,26 +5918,49 @@ fn reconcile_pool_payouts(shared: &SharedServer, create_new: bool) -> Result<(),
             })?;
         }
     }
+    if !unfunded {
+        shared.payout_pause.end();
+    }
     Ok(())
 }
 
-fn next_payout_candidate(
-    ledger: &DurableLedger,
-    policy: PoolPayoutPolicy,
-) -> Result<Option<([u8; 32], u64)>, PoolError> {
-    let ledger = ledger
-        .state
-        .lock()
-        .map_err(|_| PoolError::SharedStatePoisoned)?;
-    Ok(payout_candidates(&ledger, policy.minimum_payout_atoms)?
-        .into_iter()
-        .next())
+/// The coins of the ledger's signed payments, which the wallet planner must
+/// not select for another payment.
+fn reserved_payout_inputs(ledger: &Ledger) -> HashSet<OutPoint> {
+    ledger
+        .payout_transactions
+        .values()
+        .filter(|record| record.state.reserves_inputs())
+        .flat_map(|record| record.transaction.inputs.iter().map(|input| input.previous))
+        .collect()
 }
 
-/// Every payout the automatic run would make next, in the order it makes
-/// them: unheld identities whose unreserved credit reaches the minimum, each
-/// paid its whole available amount. The offline status report lists these as
-/// a dry run.
+/// Plans one payment of a balance of `due` with `prepare`: the whole balance,
+/// or, when that takes more coins than a transaction may spend, as much as the
+/// largest coins carry after the fee. The rest stays credited for a later run.
+/// A part below the minimum payout is not worth a transaction, so the input
+/// limit is returned instead.
+fn fund_payout<T>(
+    due: u64,
+    policy: PoolPayoutPolicy,
+    prepare: impl Fn(u64) -> Result<T, NodeError>,
+) -> Result<(u64, T), NodeError> {
+    match prepare(due) {
+        Err(NodeError::WalletInputLimit { selected, .. })
+            if selected.saturating_sub(policy.fee_atoms) >= policy.minimum_payout_atoms =>
+        {
+            let part = selected - policy.fee_atoms;
+            Ok((part, prepare(part)?))
+        }
+        prepared => Ok((due, prepared?)),
+    }
+}
+
+/// Every payout that is due, in the order the automatic run makes them:
+/// unheld identities whose unreserved credit reaches the minimum, with their
+/// whole available amount. The largest comes first: a balance a run did not
+/// reach grows until it does, so none waits forever behind the others. The
+/// offline status report lists these as a dry run.
 fn payout_candidates(
     ledger: &Ledger,
     minimum_payout_atoms: u64,
@@ -5954,6 +5981,7 @@ fn payout_candidates(
             candidates.push((payout, available));
         }
     }
+    candidates.sort_by_key(|(payout, available)| (std::cmp::Reverse(*available), *payout));
     Ok(candidates)
 }
 
@@ -7909,13 +7937,13 @@ mod tests {
     }
 
     #[test]
-    fn a_payout_pause_is_reported_once_until_a_payment_is_prepared() {
+    fn a_payout_pause_is_reported_once_until_it_ends() {
         let pause = super::PayoutPause::default();
         assert!(pause.begin(), "the first wait starts a pause");
         assert!(!pause.begin());
         assert!(!pause.begin());
         pause.end();
-        assert!(pause.begin(), "a wait after a payment starts another");
+        assert!(pause.begin(), "a wait after the end starts another");
     }
 
     #[test]
@@ -7967,6 +7995,7 @@ mod tests {
 
     include!("pool_lifecycle_tests.rs");
     include!("pool_payout_protection_tests.rs");
+    include!("pool_large_payout_tests.rs");
     include!("pool_ledger_archive_tests.rs");
     include!("pool_channel_close_tests.rs");
 

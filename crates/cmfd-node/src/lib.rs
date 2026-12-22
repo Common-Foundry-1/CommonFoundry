@@ -7002,8 +7002,6 @@ impl Node {
         Ok((transaction, plan.change_atoms))
     }
 
-    /// Pool payments must also exclude inputs of journaled payments that are
-    /// not currently in the mempool (including held signed transactions).
     pub(crate) fn prepare_pool_wallet_payment(
         &self,
         recipient: [u8; 32],
@@ -7011,17 +7009,30 @@ impl Node {
         fee_burned: u64,
         reserved: &HashSet<OutPoint>,
     ) -> Result<(Transaction, u64), NodeError> {
+        let plan = self.plan_pool_wallet_payment(recipient, amount, fee_burned, reserved)?;
+        let transaction = self.sign_wallet_payment_plan(&plan, false)?;
+        Ok((transaction, plan.change_atoms))
+    }
+
+    /// Plans a pool payment without signing it. Pool payments must also
+    /// exclude inputs of journaled payments that are not currently in the
+    /// mempool (including held signed transactions).
+    pub(crate) fn plan_pool_wallet_payment(
+        &self,
+        recipient: [u8; 32],
+        amount: u64,
+        fee_burned: u64,
+        reserved: &HashSet<OutPoint>,
+    ) -> Result<WalletPaymentPlan, NodeError> {
         let destination = self.wallet_destination();
-        let plan = self.plan_wallet_payment_for_destinations(
+        self.plan_wallet_payment_for_destinations(
             recipient,
             amount,
             fee_burned,
             &[destination],
             destination,
             reserved,
-        )?;
-        let transaction = self.sign_wallet_payment_plan(&plan, false)?;
-        Ok((transaction, plan.change_atoms))
+        )
     }
 
     /// Selects inputs and fixes the exact payment semantics without using the

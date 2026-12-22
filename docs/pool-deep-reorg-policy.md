@@ -106,10 +106,14 @@ wallet. It does not approve an actual ledger adjustment or money movement.
    shortfall and `blocking_signed_transactions`. A local node may be behind its
    peers: synchronize normally before stopping for final inspection, and check
    the expected network tip independently. `planned_payouts` is a dry run of
-   the next automatic payout run at `--pool-minimum-payout-atoms` (pass the
-   service's value): each recipient and amount in the order the pool would pay
-   them, with the totals in `planned_payout_atoms` and
-   `planned_payout_fees_atoms`. Nothing is signed or sent.
+   the automatic payouts at `--pool-minimum-payout-atoms` (pass the service's
+   value): each recipient and balance due, largest first, in the order the pool
+   pays them, with the totals in `planned_payout_atoms` and
+   `planned_payout_fees_atoms`. `next_payment_atoms` is what the next run pays
+   of each balance: a part when the whole needs more than the 128 coins one
+   transaction may spend, "0" when the wallet cannot fund it, absent when the
+   run does not reach it. `funding_problem` gives the reason. Each part burns
+   its own payout fee. Nothing is signed or sent.
    `reserved_payout_inputs` lists `payout_txid`, `input_txid` and `input_index`
    for each input the pool planner excludes, including held and legacy abandoned
    signatures. `spent_payout_inputs` lists, for each blocking signed payment,
@@ -201,7 +205,8 @@ Tests cover credited reward loss, funded/unfunded holds, actual paid-reward
 reorgs, restart persistence, restored backing requiring explicit resume, repeated
 reorgs without duplicate credit/payment, exact transaction retry, stale operator
 requests, held input exclusion, legacy abandoned signatures, signed payments
-waiting for earlier unconfirmed payouts of the ledger, exclusive ledger
+waiting for earlier unconfirmed payouts of the ledger, balances paid in parts
+from a wallet of small coins, payouts the wallet cannot fund, exclusive ledger
 locking and corrupt/missing/torn persistence. Dashboard tests cover both scoped
 and global holds, old API compatibility, and a fresh snapshot clearing the banner.
 

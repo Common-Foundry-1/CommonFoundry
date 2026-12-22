@@ -1409,10 +1409,27 @@ struct DurableLedger {
     writer: Mutex<()>,
     store: Option<LedgerStore>,
     faulted: AtomicBool,
+    /// Pool blocks whose submission to the node is under way: the ledger holds
+    /// them as pending although the node does not know them yet.
+    submitting: Mutex<HashSet<[u8; 32]>>,
     #[cfg(test)]
     persist_count: AtomicU64,
     #[cfg(test)]
     persist_delay_millis: AtomicU64,
+}
+
+/// Keeps a pool block marked as being submitted until dropped.
+struct PoolBlockSubmission<'a> {
+    ledger: &'a DurableLedger,
+    block_id: [u8; 32],
+}
+
+impl Drop for PoolBlockSubmission<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut submitting) = self.ledger.submitting.lock() {
+            submitting.remove(&self.block_id);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1886,11 +1903,32 @@ impl DurableLedger {
             writer: Mutex::new(()),
             store,
             faulted: AtomicBool::new(false),
+            submitting: Mutex::new(HashSet::new()),
             #[cfg(test)]
             persist_count: AtomicU64::new(0),
             #[cfg(test)]
             persist_delay_millis: AtomicU64::new(0),
         }
+    }
+
+    /// Marks a pool block as being submitted. Call it with the node lock held,
+    /// before the block is reserved, so no reconciliation sees the pending
+    /// block without its mark.
+    fn begin_submission(&self, block_id: [u8; 32]) -> Result<PoolBlockSubmission<'_>, PoolError> {
+        let added = self
+            .submitting
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)?
+            .insert(block_id);
+        if !added {
+            return Err(PoolError::LedgerCorrupt(
+                "pool block was reserved twice".to_owned(),
+            ));
+        }
+        Ok(PoolBlockSubmission {
+            ledger: self,
+            block_id,
+        })
     }
 
     /// Appends the retired records to the archive file. Memory-only ledgers
@@ -4858,6 +4896,7 @@ fn process_share(
         share_target: active.wire.share_target,
         block_target: active.wire.challenge.target,
     };
+    let submission = shared.ledger.begin_submission(block_credit.block_id)?;
     reserve_pending_pool_block(
         &shared.ledger,
         session_id,
@@ -4948,6 +4987,9 @@ fn process_share(
             }
             Err(error) => {
                 log_pool_block(&active, nonce, &format!("submit_error: {error}"), None);
+                // This submission is over, so the block is removed unless the
+                // node holds it.
+                drop(submission);
                 reconcile_pool_blocks_without_funding(shared, true)?;
                 return Err(PoolError::Node(error));
             }
@@ -5408,12 +5450,22 @@ fn credit_bonus_funding(
     Ok(())
 }
 
+/// `recover_missing_pending` removes pending blocks the node does not hold,
+/// except those still being submitted. Once the node's storage has failed it
+/// removes none: a block may be in the node's log already, which only a
+/// restart shows.
 fn reconcile_pool_blocks_for_node(
     ledger: &DurableLedger,
     node: &Node,
     recover_missing_pending: bool,
     bonus_rate_bps: u16,
 ) -> Result<(), PoolError> {
+    let recover_missing_pending = recover_missing_pending && !node.storage_faulted;
+    let submitting = ledger
+        .submitting
+        .lock()
+        .map_err(|_| PoolError::SharedStatePoisoned)?
+        .clone();
     let blocks = {
         let state = ledger
             .state
@@ -5430,7 +5482,11 @@ fn reconcile_pool_blocks_for_node(
         state
             .blocks
             .iter()
-            .map(|(block_id, record)| (*block_id, record.height))
+            .map(|(block_id, record)| {
+                let submitting =
+                    record.state == PoolBlockState::Pending && submitting.contains(block_id);
+                (*block_id, record.height, submitting)
+            })
             .collect::<Vec<_>>()
     };
     if blocks.is_empty() {
@@ -5440,7 +5496,7 @@ fn reconcile_pool_blocks_for_node(
     let chain_height = node.state.next_height().saturating_sub(1);
     let updates = blocks
         .into_iter()
-        .map(|(block_id, height)| {
+        .filter_map(|(block_id, height, submitting)| {
             let (state, confirmations) = classify_pool_block(
                 node.active_chain_confirmations(block_id),
                 node.contains_block(block_id),
@@ -5448,7 +5504,12 @@ fn reconcile_pool_blocks_for_node(
                 chain_height,
                 height,
             );
-            (block_id, state, confirmations)
+            // Its submission settles a block the node does not hold yet.
+            (!submitting || state != PoolBlockState::Unknown).then_some((
+                block_id,
+                state,
+                confirmations,
+            ))
         })
         .collect::<Vec<_>>();
     let (changed, retired) = {

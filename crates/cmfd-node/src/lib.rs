@@ -7004,26 +7004,53 @@ impl Node {
         Ok((transaction, plan.change_atoms))
     }
 
-    /// Pool payments must also exclude inputs of journaled payments that are
-    /// not currently in the mempool (including held signed transactions).
-    pub(crate) fn prepare_pool_wallet_payment(
+    /// Plans a pool payment without signing it. Pool payments must also
+    /// exclude inputs of journaled payments that are not currently in the
+    /// mempool (including held signed transactions).
+    pub(crate) fn plan_pool_wallet_payment(
         &self,
         recipient: [u8; 32],
         amount: u64,
         fee_burned: u64,
         reserved: &HashSet<OutPoint>,
-    ) -> Result<(Transaction, u64), NodeError> {
+    ) -> Result<WalletPaymentPlan, NodeError> {
         let destination = self.wallet_destination();
-        let plan = self.plan_wallet_payment_for_destinations(
+        self.plan_wallet_payment_for_destinations(
             recipient,
             amount,
             fee_burned,
             &[destination],
             destination,
             reserved,
-        )?;
-        let transaction = self.sign_wallet_payment_plan(&plan, false)?;
-        Ok((transaction, plan.change_atoms))
+        )
+    }
+
+    /// How many inputs a new payment may have to fit the next block beside the
+    /// mempool, as [`Self::submit_transaction`] requires.
+    pub(crate) fn next_block_input_room(&self) -> usize {
+        if self.mempool.len() >= MAX_MEMPOOL_TRANSACTIONS {
+            return 0;
+        }
+        let checks: usize = self
+            .mempool
+            .values()
+            .flat_map(|entry| &entry.transaction.inputs)
+            .map(|input| match input.witness {
+                InputWitness::InferenceSettlement { .. } => 2,
+                _ => 1,
+            })
+            .sum();
+        MAX_BLOCK_SIGNATURE_CHECKS.saturating_sub(checks)
+    }
+
+    /// The most one pool payment can carry now, its fee included: the largest
+    /// spendable coins, as many as one transaction may spend.
+    pub(crate) fn pool_payment_capacity(
+        &self,
+        reserved: &HashSet<OutPoint>,
+    ) -> Result<u64, NodeError> {
+        let coins = self.wallet_coins(&HashSet::from([self.wallet_destination()]), reserved)?;
+        Ok(select_send_utxos(coins.spendable, u64::MAX)?.selected_value)
     }
 
     /// Selects inputs and fixes the exact payment semantics without using the
@@ -7068,6 +7095,43 @@ impl Node {
         )
     }
 
+    /// The unreserved coins locked to `destinations`, by whether a payment may
+    /// spend them now.
+    fn wallet_coins(
+        &self,
+        destinations: &HashSet<[u8; 32]>,
+        additional_reserved: &HashSet<OutPoint>,
+    ) -> Result<WalletCoins, NodeError> {
+        let mut reserved = self.wallet_reserved_inputs();
+        reserved.extend(additional_reserved);
+        let verifying_coin = self.wallet_coin_check();
+        let mut spendable = Vec::new();
+        let mut immature = 0_u64;
+        let mut verifying = 0_u64;
+        for (outpoint, output) in self.state.utxos().iter() {
+            let OutputLock::Key(public_key) = output.lock else {
+                continue;
+            };
+            if !destinations.contains(&public_key) {
+                continue;
+            }
+            if self.state.next_height() < output.spendable_height {
+                immature = checked_wallet_add(immature, output.value)?;
+            } else if reserved.contains(outpoint) {
+                continue;
+            } else if verifying_coin(outpoint, public_key) {
+                verifying = checked_wallet_add(verifying, output.value)?;
+            } else {
+                spendable.push((*outpoint, output.value));
+            }
+        }
+        Ok(WalletCoins {
+            spendable,
+            immature,
+            verifying,
+        })
+    }
+
     fn plan_wallet_payment_for_destinations(
         &self,
         recipient: [u8; 32],
@@ -7102,30 +7166,12 @@ impl Node {
         let required = amount
             .checked_add(fee_burned)
             .ok_or(NodeError::WalletAmountOverflow)?;
-        let mut reserved = self.wallet_reserved_inputs();
-        reserved.extend(additional_reserved);
-        let verifying_coin = self.wallet_coin_check();
-        let mut candidates = Vec::new();
-        let mut immature = 0_u64;
-        let mut verifying = 0_u64;
-        for (outpoint, output) in self.state.utxos().iter() {
-            let OutputLock::Key(public_key) = output.lock else {
-                continue;
-            };
-            if !destinations.contains(&public_key) {
-                continue;
-            }
-            if self.state.next_height() < output.spendable_height {
-                immature = checked_wallet_add(immature, output.value)?;
-            } else if reserved.contains(outpoint) {
-                continue;
-            } else if verifying_coin(outpoint, public_key) {
-                verifying = checked_wallet_add(verifying, output.value)?;
-            } else {
-                candidates.push((*outpoint, output.value));
-            }
-        }
-        let selection = select_send_utxos(candidates, required)?;
+        let WalletCoins {
+            spendable,
+            immature,
+            verifying,
+        } = self.wallet_coins(&destinations, additional_reserved)?;
+        let selection = select_send_utxos(spendable, required)?;
         let available = selection.available;
         let selected = selection.outpoints;
         let selected_value = selection.selected_value;
@@ -9986,6 +10032,12 @@ struct WalletCoinSelection {
     outpoints: Vec<OutPoint>,
     selected_value: u64,
     available: u64,
+}
+
+struct WalletCoins {
+    spendable: Vec<(OutPoint, u64)>,
+    immature: u64,
+    verifying: u64,
 }
 
 fn select_send_utxos(

@@ -177,6 +177,11 @@ Credit deposits after at least 60 confirmations, for example with
   `sendtoaddress` returns -6 and says to retry after the next block.
 - **Incoming deposits appear once mined** (1 confirmation), not while in the
   mempool.
+- **`listunspent`** treats an empty address list as no filter, as Bitcoin Core
+  does: skip the call for a customer without addresses. `include_unsafe` must be
+  a boolean and `query_options` an object, and unknown options are refused.
+  `maximumCount` does not return the newest coins first, so do not look for
+  deposits with it.
 - **At most 128 inputs per transaction.** When the wallet holds more than 200
   coins (`consolidatethreshold` in the config; 0 turns it off), it merges the
   128 smallest into one, paying the 0.1 CMFD fee. Merges are not listed by

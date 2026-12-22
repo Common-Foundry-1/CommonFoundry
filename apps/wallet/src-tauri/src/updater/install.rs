@@ -1076,7 +1076,16 @@ fn is_reparse_point(meta: &fs::Metadata) -> bool {
 /// a new one under the same name. The pid and time in it are only
 /// diagnostics.
 struct StagingLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for StagingLock {
+    /// Closing the file is not enough: a child process that another thread
+    /// is starting holds a copy of the handle until its exec, and the lock
+    /// would last as long as that copy.
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
 }
 
 impl StagingLock {
@@ -1118,7 +1127,7 @@ impl StagingLock {
                 unix_now()
             )
         });
-        Ok(Some(Self { _file: file }))
+        Ok(Some(Self { file }))
     }
 }
 
@@ -2595,19 +2604,7 @@ pub(super) mod tests {
 
         /// A staging dir whose archive was just "downloaded".
         fn staging(&self) -> Staging {
-            // A test thread that is starting a child process can still hold
-            // a copy of the lock handle for a moment after an earlier
-            // install in this test released it.
-            let mut tries = 0;
-            let staging = loop {
-                match Staging::open(self.iroot(), V17) {
-                    Err(InstallError::Busy) if tries < 50 => {
-                        tries += 1;
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    result => break result.unwrap(),
-                }
-            };
+            let staging = Staging::open(self.iroot(), V17).unwrap();
             let archive = staging
                 .archive(&self.release, &SystemHost, |dir| {
                     let path = dir.join(fetch::ARCHIVE_NAME);
@@ -2993,6 +2990,17 @@ pub(super) mod tests {
         assert!(Staging::open(fixture.iroot(), Version::new(1, 0, 18)).is_ok());
         drop(staging);
         assert!(Staging::open(fixture.iroot(), V17).is_ok());
+    }
+
+    #[test]
+    fn releasing_the_lock_does_not_wait_for_copies_of_its_handle() {
+        let fixture = Fixture::new();
+        let staging = Staging::open(fixture.iroot(), V17).unwrap();
+        // What a child process being started holds until its exec.
+        let copy = staging._lock.file.try_clone().unwrap();
+        drop(staging);
+        assert!(Staging::open(fixture.iroot(), V17).is_ok());
+        drop(copy);
     }
 
     #[test]

@@ -162,17 +162,22 @@ export function App() {
   const { copied, copy } = useClipboard();
 
   const latestRequest = useRef(0);
+  // The newest request whose answer was used. Only older answers are dropped:
+  // on a slow pool every answer arrives after the next request has started.
+  const lastAnswered = useRef(0);
   const load = useCallback(async (signal?: AbortSignal) => {
     const request = ++latestRequest.current;
     setRefreshing(true);
     try {
       const next = await fetchPoolDashboard(signal);
-      if (signal?.aborted || request !== latestRequest.current) return;
+      if (signal?.aborted || request < lastAnswered.current) return;
+      lastAnswered.current = request;
       setDocument(next);
       setError("");
     } catch (loadError) {
-      if (signal?.aborted || request !== latestRequest.current) return;
+      if (signal?.aborted || request < lastAnswered.current) return;
       if (loadError instanceof DOMException && loadError.name === "AbortError") return;
+      lastAnswered.current = request;
       setError(loadError instanceof Error ? loadError.message : "Pool status is unavailable");
     } finally {
       if (request === latestRequest.current) setRefreshing(false);

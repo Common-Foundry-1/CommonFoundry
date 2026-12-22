@@ -20,7 +20,6 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use blake3::Hasher;
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -35,6 +34,7 @@ use crate::exchange_withdrawal_v3::{
     ValidatedV2MigrationInputV3, WithdrawalPhaseV3, derive_authorized_completion,
     migrate_validated_v2, validate_authorized_completion, validated_v2_snapshot_digest,
 };
+use crate::locked_file::LockedFile;
 use crate::wallet_backup::{MAXIMUM_PASSPHRASE_BYTES, MINIMUM_PASSPHRASE_BYTES};
 use crate::wallet_keyring::{
     KEYRING_ANCHOR_BYTES, KeyringAnchorV1, MAX_KEYRING_ENVELOPE_BYTES, WalletKeyringError,
@@ -227,7 +227,7 @@ pub(crate) struct ExchangeCustodyV3Store {
     external_anchor_file: PathBuf,
     journal_key: LoadedJournalKeyV3,
     state: ExchangeWithdrawalJournalV3,
-    _storage_lock: File,
+    _storage_lock: LockedFile,
     redundancy_degraded: bool,
     faulted: bool,
     security: FileSecurity,
@@ -2372,7 +2372,7 @@ fn validate_regular_file(
 fn acquire_storage_lock(
     data_dir: &Path,
     security: FileSecurity,
-) -> Result<File, ExchangeCustodyV3Error> {
+) -> Result<LockedFile, ExchangeCustodyV3Error> {
     let path = data_dir.join(V3_LOCK_FILE);
     let file = match create_node_file(&path, security) {
         Ok(file) => {
@@ -2404,14 +2404,13 @@ fn acquire_storage_lock(
         }
         Err(error) => return Err(error),
     };
-    file.try_lock_exclusive().map_err(|source| {
+    LockedFile::try_lock(file).map_err(|source| {
         if source.kind() == io::ErrorKind::WouldBlock {
             ExchangeCustodyV3Error::Busy
         } else {
             io_error("lock exchange custody v3 storage", &path, source)
         }
-    })?;
-    Ok(file)
+    })
 }
 
 fn atomic_replace_node_file(

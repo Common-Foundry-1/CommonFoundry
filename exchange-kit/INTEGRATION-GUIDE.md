@@ -179,7 +179,8 @@ Credit deposits after at least 60 confirmations, for example with
   mempool.
 - **`listunspent`** treats an empty address list as no filter, as Bitcoin Core
   does: skip the call for a customer without addresses. `include_unsafe` must be
-  a boolean and `query_options` an object, and unknown options are refused.
+  a boolean and `query_options` an object, and unknown options are refused. A
+  `minimumSumAmount` of 0 means no minimum.
   `maximumCount` does not return the newest coins first, so do not look for
   deposits with it.
 - **At most 128 inputs per transaction.** When the wallet holds more than 200

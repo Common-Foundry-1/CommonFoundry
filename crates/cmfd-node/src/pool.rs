@@ -30,7 +30,6 @@ use cmfd_consensus::{
     ForgeMatrixV2AcceleratorBatch, ForgeMatrixV2AcceleratorModel, ForgeMatrixV2Error, OutPoint,
     OutputLock, PowError, Transaction, block_work, v2_reference_for_network,
 };
-use fs2::FileExt;
 use k256::schnorr::{
     Signature, SigningKey, VerifyingKey,
     signature::{Signer, Verifier},
@@ -49,6 +48,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::honest_work::PoolReplayResult;
+use crate::locked_file::LockedFile;
 use crate::{
     COMPILED_NETWORK_PROFILE, MAX_MINING_SEARCH_ATTEMPTS, MiningJob, NetworkProfile, Node,
     NodeError, ProofProfile, TransactionLocation, TransactionLookup, submit_shared_tip_block,
@@ -1437,7 +1437,7 @@ struct LedgerStore {
     /// Snapshot slot for the next write: never the slot that holds the latest
     /// durable snapshot.
     next_slot: AtomicU8,
-    _lock: std::fs::File,
+    _lock: LockedFile,
 }
 
 #[derive(Debug, Serialize)]
@@ -1489,7 +1489,7 @@ pub fn rebind_pool_ledger_fingerprint(
         .read(true)
         .write(true)
         .open(source_directory.join("pool-ledger.lock"))?;
-    FileExt::try_lock_exclusive(&lock).map_err(|error| {
+    let lock = LockedFile::try_lock(lock).map_err(|error| {
         let expected = fs2::lock_contended_error();
         let contended = match (error.raw_os_error(), expected.raw_os_error()) {
             (Some(actual), Some(expected)) => actual == expected,
@@ -1594,7 +1594,7 @@ pub fn rebind_pool_ledger_fingerprint(
         consensus_fingerprint: target_fingerprint,
         max_bytes,
         next_slot: AtomicU8::new(0),
-        _lock: stage_lock,
+        _lock: LockedFile::try_lock(stage_lock)?,
     };
     let target_digest = ledger_payload_checksum(
         expected_generation,
@@ -1845,17 +1845,18 @@ impl DurableLedger {
             .create(true)
             .truncate(false)
             .open(directory.join("pool-ledger.lock"))?;
-        if let Err(source) = FileExt::try_lock_exclusive(&lock) {
+        let lock = LockedFile::try_lock(lock).map_err(|source| {
             let expected = fs2::lock_contended_error();
             let contended = match (source.raw_os_error(), expected.raw_os_error()) {
                 (Some(actual), Some(expected)) => actual == expected,
                 _ => source.kind() == expected.kind(),
             };
             if contended {
-                return Err(PoolError::LedgerInUse);
+                PoolError::LedgerInUse
+            } else {
+                PoolError::Io(source)
             }
-            return Err(PoolError::Io(source));
-        }
+        })?;
         let store = LedgerStore {
             directory,
             network_id,

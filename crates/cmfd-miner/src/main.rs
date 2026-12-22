@@ -53,6 +53,8 @@ use cmfd_consensus::{BlockProof, ForgeMatrixV2AcceleratorModel};
 use cmfd_cuda::{CudaDevice, CudaLibrary};
 #[cfg(feature = "production-v3-testnet")]
 use cmfd_node::NetworkProfileKind;
+#[cfg(feature = "production-v4")]
+use cmfd_node::locked_file::LockedFile;
 use cmfd_node::p2p::{
     relay_blocks_to_peer_once_with_policy, request_mining_template_once_with_policy,
     spawn_inbound_listener_with_policy, spawn_static_peer_polling,
@@ -88,8 +90,6 @@ use cmfd_node::{
     ProductionV4VerifierArtifacts, RCNET1_PROFILE,
     build_offline_rcnet1_block1_qualification_template, rcnet_candidate::RcnetLaunchCandidate,
 };
-#[cfg(feature = "production-v4")]
-use fs2::FileExt;
 #[cfg(any(feature = "production-v3-testnet", feature = "production-v4"))]
 use same_file::Handle as SameFileHandle;
 
@@ -1073,7 +1073,7 @@ fn pool_gpu_telemetry<'a>(
 }
 
 #[cfg(feature = "production-v4")]
-fn lock_pool_scratch(path: &Path) -> Result<File> {
+fn lock_pool_scratch(path: &Path) -> Result<LockedFile> {
     if !path.is_absolute() {
         bail!("ProductionV4 pool scratch directory must be absolute");
     }
@@ -1087,13 +1087,12 @@ fn lock_pool_scratch(path: &Path) -> Result<File> {
         .write(true)
         .open(&lock_path)
         .with_context(|| format!("open {}", lock_path.display()))?;
-    lock.try_lock_exclusive().with_context(|| {
+    LockedFile::try_lock(lock).with_context(|| {
         format!(
             "scratch directory {} is already in use by another miner",
             canonical.display()
         )
-    })?;
-    Ok(lock)
+    })
 }
 
 #[cfg(feature = "production-v4")]
@@ -1124,7 +1123,7 @@ fn pool_gpu_lock_directory() -> Result<PathBuf> {
 }
 
 #[cfg(feature = "production-v4")]
-fn lock_pool_gpu_at(gpu: &ResolvedPoolGpu, directory: &Path) -> Result<File> {
+fn lock_pool_gpu_at(gpu: &ResolvedPoolGpu, directory: &Path) -> Result<LockedFile> {
     if !valid_gpu_uuid(&gpu.uuid) || !directory.is_absolute() {
         bail!("GPU lock requires a complete UUID and absolute user-state directory");
     }
@@ -1140,13 +1139,12 @@ fn lock_pool_gpu_at(gpu: &ResolvedPoolGpu, directory: &Path) -> Result<File> {
         .write(true)
         .open(&lock_path)
         .with_context(|| format!("open GPU lock {}", lock_path.display()))?;
-    lock.try_lock_exclusive().with_context(|| {
+    LockedFile::try_lock(lock).with_context(|| {
         format!(
             "GPU {} is already assigned to another pool miner process",
             gpu.uuid
         )
-    })?;
-    Ok(lock)
+    })
 }
 
 #[cfg(feature = "production-v4")]

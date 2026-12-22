@@ -41,7 +41,6 @@ use cmfd_proof_worker::{
     PersistentVerifierWorker, ProofWorkerError, VerifierWorkerConfig, VerifierWorkerError,
 };
 pub use cmfd_proof_worker::{ProductionV3VerifierArtifacts, ProductionV3VerifierRecord};
-use fs2::FileExt;
 use k256::schnorr::{SigningKey, VerifyingKey};
 use primitive_types::U512;
 use serde::{Deserialize, Serialize};
@@ -109,6 +108,7 @@ mod lock_floor_tests;
 #[cfg(test)]
 mod lock_rpc_tests;
 pub mod lock_signer;
+pub mod locked_file;
 pub use lock_floor::{
     BlockLocksStatus, LockSignerStatus, LockedBlockStatus, set_trial_block_locks,
 };
@@ -142,6 +142,7 @@ mod rpc_host_guard_tests;
 pub mod seed_peers;
 pub mod startup_progress;
 pub use history_scrub::{HistoryScrub, spawn_history_scrub};
+use locked_file::LockedFile;
 use pruning::StoredBlock;
 pub use pruning::{
     MIN_PRUNE_KEEP_BLOCKS, PRUNE_CHECK_INTERVAL, PruneReport, PrunerHandle, prune_shared_node,
@@ -3750,7 +3751,7 @@ pub struct DevMineResult {
 }
 
 struct DataDirLock {
-    _file: File,
+    _file: LockedFile,
 }
 
 impl DataDirLock {
@@ -3763,27 +3764,28 @@ impl DataDirLock {
         }
         let path = data_dir.join(LOCK_FILE);
         let lock_file_existed = path.exists();
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&path)
             .map_err(|source| io_error("open data-directory lock file", &path, source))?;
-        if let Err(source) = FileExt::try_lock_exclusive(&file) {
+        let file = LockedFile::try_lock(file).map_err(|source| {
             let expected = fs2::lock_contended_error();
             let contended = match (source.raw_os_error(), expected.raw_os_error()) {
                 (Some(actual), Some(expected)) => actual == expected,
                 _ => source.kind() == expected.kind(),
             };
             if contended {
-                return Err(NodeError::DataDirLocked(path));
+                NodeError::DataDirLocked(path.clone())
+            } else {
+                io_error("lock data directory", &path, source)
             }
-            return Err(io_error("lock data directory", &path, source));
-        }
+        })?;
         file.set_len(0)
             .map_err(|source| io_error("refresh lock file", &path, source))?;
-        writeln!(&mut file, "pid={}", std::process::id())
+        writeln!(&*file, "pid={}", std::process::id())
             .map_err(|source| io_error("write lock file", &path, source))?;
         file.sync_all()
             .map_err(|source| io_error("sync lock file", &path, source))?;
@@ -19618,6 +19620,20 @@ mod tests {
         assert!(path.join(LOCK_FILE).exists());
         drop(Node::open(&path).unwrap());
         assert!(path.join(LOCK_FILE).exists());
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn releasing_the_data_directory_lock_does_not_wait_for_copies_of_its_handle() {
+        let path = test_dir("lock-copied-handle");
+        clean_test_dir(&path);
+        let node = Node::open(&path).unwrap();
+        // What a child process being started holds until its exec.
+        let copy = node._lock._file.try_clone().unwrap();
+        drop(node);
+
+        drop(Node::open(&path).unwrap());
+        drop(copy);
         clean_test_dir(&path);
     }
 

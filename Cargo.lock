@@ -1071,7 +1071,6 @@ dependencies = [
  "cmfd-cuda",
  "cmfd-node",
  "ctrlc",
- "fs2",
  "hex",
  "k256",
  "same-file",

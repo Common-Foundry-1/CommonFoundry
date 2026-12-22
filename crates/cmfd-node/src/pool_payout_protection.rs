@@ -135,8 +135,9 @@ pub struct PlannedPayoutView {
     /// The whole balance that is due.
     pub amount_atoms: String,
     /// What the next run pays of it: less than the balance when that takes
-    /// more coins than one transaction may spend, and "0" when the wallet
-    /// cannot fund a payment. Absent for a payout the next run does not reach.
+    /// more coins than one transaction may spend or than the wallet can spend
+    /// now, and "0" when it has to wait. Absent for a payout the next run does
+    /// not reach.
     pub next_payment_atoms: Option<String>,
     /// Why the next run cannot pay the whole balance.
     pub funding_problem: Option<String>,
@@ -553,6 +554,13 @@ pub(super) fn check_funding(
             return Ok(());
         }
         let funds = coverage(node, &state, fee_atoms)?;
+        if funds.assets < funds.required {
+            tracing::warn!(
+                assets = funds.assets,
+                required = funds.required,
+                "the pool wallet holds less than the pool owes with fees; all payouts are held until it covers them"
+            );
+        }
         funds.assets < funds.required
     };
     if must_hold {
@@ -993,45 +1001,6 @@ fn releasable(ledger: &Ledger, txid: [u8; 32], spent: &PayoutSpentInput) -> bool
             .is_some_and(|record| record.state == PoolPayoutTransactionState::Prepared)
 }
 
-/// What the next automatic run would pay of each of the first `planned`
-/// payouts, and why it cannot pay a balance whole. Plans the payments one
-/// after the other as the run does, each without the coins of those before it.
-fn plan_next_run(
-    node: &Node,
-    ledger: &Ledger,
-    fee_atoms: u64,
-    minimum_payout_atoms: Option<u64>,
-    planned: &[([u8; 32], u64)],
-) -> Vec<(Option<u64>, Option<String>)> {
-    let Some(minimum_payout_atoms) = minimum_payout_atoms else {
-        return Vec::new();
-    };
-    let policy = PoolPayoutPolicy {
-        minimum_payout_atoms,
-        fee_atoms,
-    };
-    let mut reserved = super::reserved_payout_inputs(ledger);
-    planned
-        .iter()
-        .take(super::POOL_MAX_PAYOUTS_PER_TIP)
-        .map(|(payout, due)| {
-            let plan =
-                |amount| node.plan_pool_wallet_payment(*payout, amount, fee_atoms, &reserved);
-            match super::fund_payout(*due, policy, plan) {
-                Ok((amount, plan)) => {
-                    let coins = plan.transaction.inputs.len();
-                    reserved.extend(plan.transaction.inputs.iter().map(|input| input.previous));
-                    let problem = (amount < *due).then(|| {
-                        format!("the balance needs more than the {coins} coins one payment may spend; the rest follows in later payments")
-                    });
-                    (Some(amount), problem)
-                }
-                Err(error) => (Some(0), Some(error.to_string())),
-            }
-        })
-        .collect()
-}
-
 fn report(
     node: &mut Node,
     ledger: &DurableLedger,
@@ -1044,12 +1013,23 @@ fn report(
         .map_err(|_| PoolError::SharedStatePoisoned)?;
     let spent = spent_inputs(node, &state)?;
     let funds = coverage(node, &state, fee_atoms)?;
-    let planned = match minimum_payout_atoms {
-        Some(minimum) => super::payout_candidates(&state, minimum)?,
-        None => Vec::new(),
+    let (planned, run) = match minimum_payout_atoms {
+        Some(minimum_payout_atoms) => {
+            let queue = super::payout_queue(&state, minimum_payout_atoms)?;
+            let policy = PoolPayoutPolicy {
+                minimum_payout_atoms,
+                fee_atoms,
+            };
+            let planned = queue.candidates.clone();
+            (planned, super::plan_payout_run(node, policy, queue))
+        }
+        None => (Vec::new(), Vec::new()),
     };
-    let mut funding = plan_next_run(node, &state, fee_atoms, minimum_payout_atoms, &planned);
-    funding.resize(planned.len(), (None, None));
+    // The run goes through the payouts in order; it may not reach the last.
+    let run = run
+        .into_iter()
+        .map(Some)
+        .chain(std::iter::repeat_with(|| None));
     let planned_atoms = planned.iter().try_fold(0_u64, |total, (_, amount)| {
         checked_ledger_add(total, *amount, "planned payouts")
     })?;
@@ -1060,12 +1040,15 @@ fn report(
         planned_payout_minimum_atoms: minimum_payout_atoms.map(|value| value.to_string()),
         planned_payouts: planned
             .iter()
-            .zip(funding)
-            .map(|((payout, amount), (next, problem))| PlannedPayoutView {
+            .zip(run)
+            .map(|((payout, amount), reached)| PlannedPayoutView {
                 payout: hex::encode(payout),
                 amount_atoms: amount.to_string(),
-                next_payment_atoms: next.map(|atoms| atoms.to_string()),
-                funding_problem: problem,
+                next_payment_atoms: reached.as_ref().map(|reached| {
+                    let payment = reached.payment.as_ref();
+                    payment.map_or(0, |plan| plan.amount_atoms).to_string()
+                }),
+                funding_problem: reached.and_then(|reached| reached.problem),
             })
             .collect(),
         planned_payout_atoms: planned_atoms.to_string(),

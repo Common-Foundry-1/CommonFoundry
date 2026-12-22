@@ -354,9 +354,10 @@ fn payout_hold_is_scoped_and_wallet_planner_keeps_signed_inputs_reserved() {
         vec![(other, 130)]
     );
     let reserved = signed.inputs.iter().map(|i| i.previous).collect();
-    let (unrelated, _) = node
-        .prepare_pool_wallet_payment(other, 130, 1, &reserved)
-        .unwrap();
+    let unrelated = node
+        .plan_pool_wallet_payment(other, 130, 1, &reserved)
+        .unwrap()
+        .transaction;
     assert!(unrelated.inputs.iter().all(|input| {
         !signed
             .inputs

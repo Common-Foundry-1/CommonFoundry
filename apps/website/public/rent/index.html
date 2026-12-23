@@ -149,8 +149,8 @@ footer a:hover { color: var(--accent); }
     </div>
     <ul class="cards" id="cards"></ul>
     <div class="empty" id="empty" hidden>No GPUs are listed right now. The list updates by itself; check back soon.</div>
-    <p class="status" id="uptime-note" style="margin-top:12px" hidden>Uptime is the share of the last 30 days this machine's host was running and reached the marketplace, measured by the marketplace. It does not show whether a renter could reach the machine. Time in our own checks, required updates and marketplace maintenance does not count against the host.</p>
-    <p class="status" style="margin-top:12px">Every machine's claims are signed by its host. <span class="pill ok">Tested</span> means Common Foundry's own tester rented it and the hardware measured as claimed; the test is repeated after the host changes anything. Prices are set by the host, and each machine shows whether its host takes CMFD, USDT or both.</p>
+    <p class="status" id="uptime-note" style="margin-top:12px" hidden>Uptime is the share of the time measured, up to the last 30 days, that this machine's host was running and reached the marketplace, measured by the marketplace. Until a machine has 30 days, the time measured so far is shown with it. It does not show whether a renter could reach the machine. Time in our own checks, required updates and marketplace maintenance does not count against the host.</p>
+    <p class="status" style="margin-top:12px">Every machine's claims are signed by its host. <span class="pill ok">Tested</span> means Common Foundry's own tester rented it and the hardware measured as claimed; the test is repeated when the machine's GPUs or memory change. Prices are set by the host, and each machine shows whether its host takes CMFD, USDT or both.</p>
   </section>
 
   <section id="how" aria-labelledby="how-title">
@@ -199,6 +199,6 @@ footer a:hover { color: var(--accent); }
     </span>
   </footer>
 </div>
-<aside style="max-width:1100px;margin:24px auto;padding:0 24px"><p>Want an assistant to follow your rentals? <a href="/docs/marketplace-auth/">Connect read-only rental status access with the opt-in preview</a>.</p></aside><script src="/rent/catalog.js" defer></script>
+<aside style="max-width:1100px;margin:24px auto;padding:0 24px"><p>Want an assistant to follow your rentals? <a href="/docs/marketplace-auth/">Connect read-only rental status access with the opt-in preview</a>.</p></aside><script src="/rent/catalog.js?v=20261222" defer></script>
 </body>
 </html>

@@ -5,36 +5,76 @@
   var CATALOG_URL = "https://sg-rpc.commonfoundry.ai/stats/marketplace.json";
   var REFRESH_MS = 60000;
 
-  // Uptime, when the catalog carries it: a number is the measured share (already rounded down to 0.1), null means the
-  // machine is new on the marketplace, a missing key means unknown (an older catalog file): then nothing is shown.
-  function uptimeKind(host) {
-    if (typeof host.uptime_percent === "number") return "measured";
-    return host.uptime_percent === null ? "new" : null;
+  // Uptime, when the catalog carries it: its top-level `uptime` map holds each machine's counts by machine_id (seconds
+  // up, down and not counted, over at most the last `uptime_window_days` days). A machine missing from the map, or an
+  // older catalog without one, shows nothing. Same line and sort as the Hub.
+  var RANK_SECONDS = 3600; // under an hour measured sorts after the machines with more, whatever its figure
+  function count(value) { return typeof value === "number" && isFinite(value) && value >= 0; }
+  function uptimeOf(host, data) {
+    var map = data && data.uptime;
+    if (!map || typeof map !== "object" || !Object.prototype.hasOwnProperty.call(map, host.machine_id)) return null;
+    var e = map[host.machine_id];
+    if (!e || !count(e.up_seconds) || !count(e.down_seconds) || !count(e.excluded_seconds)) return null;
+    return { up: e.up_seconds, down: e.down_seconds, excluded: e.excluded_seconds, window: Number(data.uptime_window_days) || 30 };
   }
-  function uptimePill(host) {
-    var kind = uptimeKind(host);
-    if (kind === "new") return { text: "New on the marketplace", title: null };
-    if (kind !== "measured") return null;
-    var v = host.uptime_percent;
-    var shown = v === 100 ? "100" : (Math.floor(v * 10 + 1e-9) / 10).toFixed(1);
-    var days = Number(host.uptime_days_observed);
-    var n = days >= 0 && days < 30 ? Math.max(3, Math.floor(days)) : 30;
-    return { text: "Uptime " + shown + "%", title: "Measured over the last " + n + " days" };
+  // up / (up + down), rounded down to 0.1 (99.96 is 99.9); 100 only with no down time; null with nothing measured.
+  function uptimePercent(u) {
+    var measured = u.up + u.down;
+    if (!measured) return null;
+    return u.down === 0 ? 100 : Math.floor(u.up * 1000 / measured) / 10;
   }
-  // "Highest uptime": measured machines by uptime, then new ones, then ones without a figure; the catalog's own price
-  // order breaks ties. "Lowest price" keeps the catalog's order.
-  function sortHosts(hosts, mode) {
-    if (mode !== "uptime") return hosts.slice();
-    function group(host) { var k = uptimeKind(host); return k === "measured" ? 0 : k === "new" ? 1 : 2; }
-    return hosts.map(function (host, i) { return { host: host, i: i }; }).sort(function (a, b) {
-      var ga = group(a.host), gb = group(b.host);
+  // "2 h 10 min", "25 min", "1 d 3 h", "under a minute".
+  function duration(seconds) {
+    var minutes = Math.floor(seconds / 60), hours = Math.floor(minutes / 60), days = Math.floor(hours / 24);
+    if (days) return days + " d" + (hours % 24 ? " " + (hours % 24) + " h" : "");
+    if (hours) return hours + " h" + (minutes % 60 ? " " + (minutes % 60) + " min" : "");
+    return minutes ? minutes + " min" : "under a minute";
+  }
+  // The record covers the whole window, and at least nine tenths of it was measured (the rest is time not counted).
+  function coversWindow(u) {
+    return u.up + u.down + u.excluded >= u.window * 86400 && (u.up + u.down) * 10 >= u.window * 86400 * 9;
+  }
+  // "Uptime 99.9% · 1 d 15 h measured" until the record covers the window, then "Uptime 99.9% (last 30 days)".
+  function uptimeText(u) {
+    var p = uptimePercent(u);
+    if (p === null) return "Uptime: measuring";
+    var shown = p === 100 ? "100" : p.toFixed(1);
+    return coversWindow(u) ? "Uptime " + shown + "% (last " + u.window + " days)" :
+      "Uptime " + shown + "% · " + duration(u.up + u.down) + " measured";
+  }
+  function uptimePill(host, data) {
+    var u = uptimeOf(host, data);
+    return u ? { text: uptimeText(u), title: null } : null;
+  }
+  // "Highest uptime": machines measured for an hour or more by their figure, the longer record first on equal figures
+  // (in whole hours, so machines that read the same go by price);
+  // then machines measured for less; then ones without a figure; the price order breaks ties.
+  // "Lowest price": the catalog's order is by CMFD price, which a machine that takes USDT only still carries but nobody
+  // can pay. Those machines come after the ones with a CMFD price, by USDT price; with "USDT" chosen, all go by USDT price.
+  // A USDT price the catalog does not give comes last.
+  function byPrice(hosts, pay) {
+    return hosts.map(function (host, i) {
+      var byUsdt = pay === "usdt" || !takesCmfd(host), usdt = byUsdt ? usdtPerHour(host) : null;
+      return { host: host, i: i, group: !byUsdt ? 0 : usdt !== null ? 1 : 2, usdt: usdt || 0 };
+    }).sort(function (a, b) {
+      return (a.group - b.group) || (a.usdt - b.usdt) || a.i - b.i;
+    }).map(function (x) { return x.host; });
+  }
+  function sortHosts(hosts, mode, data, pay) {
+    hosts = byPrice(hosts, pay);
+    if (mode !== "uptime") return hosts;
+    function measured(u) { return u.up + u.down; }
+    function hoursShown(u) { return coversWindow(u) ? u.window * 24 : Math.floor(measured(u) / 3600); }
+    function group(u) { return !u ? 2 : measured(u) >= RANK_SECONDS ? 0 : 1; }
+    return hosts.map(function (host, i) { return { host: host, i: i, u: uptimeOf(host, data) }; }).sort(function (a, b) {
+      var ga = group(a.u), gb = group(b.u);
       if (ga !== gb) return ga - gb;
-      if (ga === 0 && a.host.uptime_percent !== b.host.uptime_percent) return b.host.uptime_percent - a.host.uptime_percent;
-      return a.i - b.i;
+      var d = ga === 0 ? (uptimePercent(b.u) - uptimePercent(a.u)) || (hoursShown(b.u) - hoursShown(a.u)) : 0;
+      return d || a.i - b.i;
     }).map(function (x) { return x.host; });
   }
   if (typeof module === "object" && module.exports) {
-    module.exports = { uptimeKind: uptimeKind, uptimePill: uptimePill, sortHosts: sortHosts };
+    module.exports = { uptimeOf: uptimeOf, uptimeText: uptimeText, uptimePill: uptimePill, sortHosts: sortHosts, network: network, usdtPrice: usdtPrice };
     return;
   }
 
@@ -80,8 +120,15 @@
     var micro = terms ? Number(terms.micro_usdt_per_gpu_hour) : 0;
     return micro > 0 ? micro * ((host.gpus && host.gpus.length) || 1) / 1e6 : null;
   }
+  // A speed the host has not stated is listed as 0.
+  function network(host) {
+    var down = Number(host.download_mbps) > 0, up = Number(host.upload_mbps) > 0;
+    if (!down && !up) return "Not stated by the host";
+    return (down ? host.download_mbps + " ↓" : "↓ not stated") + " / " + (up ? host.upload_mbps + " ↑" : "↑ not stated") + " Mbit/s";
+  }
   function takesUsdt(host) { return !!(host.payments && host.payments.usdt && host.payments.usdt["bnb-chain"]); }
-  function usdtPrice(value) { return (value >= 10 ? value.toFixed(1) : value.toFixed(2)) + " USDT"; }
+  // The exact price, with at least two decimals.
+  function usdtPrice(value) { return value.toFixed(6).replace(/0{1,4}$/, "") + " USDT"; }
   function accepted(host) { return pay === "any" || (pay === "cmfd" ? takesCmfd(host) : takesUsdt(host)); }
   var VERIFICATION = {
     passed: ["ok", "Tested"],
@@ -90,7 +137,7 @@
     different_hardware: ["no", "Hardware changed since test"]
   };
 
-  function card(host) {
+  function card(host, data) {
     var li = text("li", "card");
     var gpu = host.gpus && host.gpus[0];
     var top = text("div", "card-top");
@@ -121,7 +168,7 @@
     else spec(dl, "CPU", cpu);
     spec(dl, "RAM", ramGb(host.ram_mib));
     spec(dl, "Disk", host.disk_gib + " GiB");
-    spec(dl, "Network", host.download_mbps + " ↓ / " + host.upload_mbps + " ↑ Mbit/s");
+    spec(dl, "Network", network(host));
     spec(dl, "Driver", host.driver_version + " · CUDA " + host.cuda_version);
     spec(dl, "Max rental", hours(host.max_rental_seconds));
     li.appendChild(dl);
@@ -130,13 +177,13 @@
     var v = VERIFICATION[host.verification] || ["idle", host.verification];
     foot.appendChild(text("span", "pill " + v[0], v[1]));
     if (host.payments) foot.appendChild(text("span", "pill pay", takesCmfd(host) && takesUsdt(host) ? "CMFD or USDT" : takesUsdt(host) ? "USDT only" : takesCmfd(host) ? "CMFD only" : "Not taking rentals"));
-    var up = uptimePill(host);
+    var up = uptimePill(host, data);
     if (up) {
       var upNode = text("span", "pill idle", up.text);
       if (up.title) upNode.title = up.title;
       foot.appendChild(upNode);
     }
-    foot.appendChild(text("span", null, (host.region || "") + (host.traffic_price_per_gb_atoms === "0" ? " · no traffic charge" : "")));
+    foot.appendChild(text("span", null, (host.region || "") + (!takesCmfd(host) && usdt !== null ? " · disk and traffic included" : host.traffic_price_per_gb_atoms === "0" ? " · no traffic charge" : "")));
     li.appendChild(foot);
     return li;
   }
@@ -147,12 +194,12 @@
     // The "Pay with" choice appears once the catalog says what machines accept.
     if (payFilter) payFilter.hidden = !all.some(function (host) { return !!host.payments; });
     // The sort choice and the uptime line appear once the catalog carries uptime.
-    var hasUptime = all.some(function (host) { return uptimeKind(host) !== null; });
+    var hasUptime = all.some(function (host) { return uptimeOf(host, data) !== null; });
     if (sortControl) sortControl.hidden = !hasUptime;
     if (uptimeNote) uptimeNote.hidden = !hasUptime;
-    var hosts = sortHosts(all.filter(accepted), hasUptime ? sort : "price");
+    var hosts = sortHosts(all.filter(accepted), hasUptime ? sort : "price", data, pay);
     cards.textContent = "";
-    hosts.forEach(function (host) { cards.appendChild(card(host)); });
+    hosts.forEach(function (host) { cards.appendChild(card(host, data)); });
     empty.hidden = hosts.length > 0;
     empty.textContent = all.length && !hosts.length ? "No listed machine takes " + (pay === "cmfd" ? "CMFD" : "USDT") + " right now." :
       "No GPUs are listed right now. The list updates by itself; check back soon.";

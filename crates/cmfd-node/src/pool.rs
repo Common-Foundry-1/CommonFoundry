@@ -7040,7 +7040,10 @@ fn record_earning_at(
     } else {
         worker
     };
-    if ledger.earning_history_started_at_unix_seconds == 0 {
+    // The clock can step back, and no credit may be older than the history.
+    if ledger.earning_history_started_at_unix_seconds == 0
+        || credited_at_unix_seconds < ledger.earning_history_started_at_unix_seconds
+    {
         ledger.earning_history_started_at_unix_seconds = credited_at_unix_seconds;
     }
     let cutoff = credited_at_unix_seconds.saturating_sub(POOL_EARNING_HISTORY_SECONDS);
@@ -11951,6 +11954,32 @@ mod tests {
         assert_eq!(covered.bonus_reserve_atoms, 903);
         assert_eq!(covered.pplns_blocks[&block_id].bonus_atoms, 97);
         validate_ledger(&covered).unwrap();
+    }
+
+    #[test]
+    fn a_credit_after_the_clock_steps_back_keeps_the_ledger_valid() {
+        let ledger = DurableLedger::open(None, [0x41; 32], [0x42; 32]).unwrap();
+        let payout = test_payout_signer().payout();
+        register_session(&ledger, 1, "miner".to_owned(), payout).unwrap();
+        credit_accepted_share(&ledger, 1, 60).unwrap();
+        // The first credit was stamped an hour ahead; the clock is right since.
+        let ahead = unix_time_seconds().unwrap() + 3_600;
+        ledger
+            .transaction(|state| {
+                state.earning_history_started_at_unix_seconds = ahead;
+                state.earning_events[0].credited_at_unix_seconds = ahead;
+                Ok(())
+            })
+            .unwrap();
+
+        credit_accepted_share(&ledger, 1, 60).unwrap();
+        let state = ledger.state.lock().unwrap();
+        validate_ledger(&state).unwrap();
+        assert_eq!(state.earning_events.len(), 2);
+        let credited_at = state.earning_events[1].credited_at_unix_seconds;
+        assert!(credited_at < ahead);
+        assert_eq!(state.earning_history_started_at_unix_seconds, credited_at);
+        assert_eq!(state.payouts[&payout].credited_devnet_atoms, 120);
     }
 
     #[test]

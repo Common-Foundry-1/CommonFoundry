@@ -435,6 +435,50 @@ it("a delayed poll must not overwrite the newer operator hold", async () => {
   expect(held).toEqual(true);
 });
 
+it("shows an answer that arrives after the next poll has started", async () => {
+  let poll: () => void = () => {
+    throw new Error("missing poll");
+  };
+  const original = window.setInterval.bind(window);
+  vi.spyOn(window, "setInterval").mockImplementation((handler, delay) => {
+    if (typeof handler === "function" && delay === 60000) {
+      poll = () => handler();
+      return -1;
+    }
+    return original(handler, delay);
+  });
+  const newer = structuredClone(fixture);
+  newer.pool.ledger.payout_protection = {
+    requires_reconciliation: true,
+    all_payouts_paused: true,
+    affected_payouts: [],
+    unresolved_incidents: [],
+    resolved_incidents: 0,
+  };
+  let resolve!: (r: Response) => void;
+  const slow = new Promise<Response>((r) => {
+    resolve = r;
+  });
+  const get = vi
+    .fn()
+    .mockResolvedValueOnce(new Response(JSON.stringify(fixture)))
+    .mockReturnValueOnce(slow)
+    .mockReturnValue(new Promise<Response>(() => {}));
+  vi.stubGlobal("fetch", get);
+  render(<App />);
+  await screen.findByText("Confirmed payouts");
+  await act(async () => {
+    poll();
+  });
+  await act(async () => {
+    poll();
+  });
+  await act(async () => {
+    resolve(new Response(JSON.stringify(newer)));
+  });
+  expect(await screen.findByRole("alert", { name: "Payout protection" })).toBeVisible();
+});
+
 it("uses the global confirmed payout total when accounts and transactions are truncated", async () => {
   const doc = structuredClone(fixture);
   doc.pool.confirmed_payout_atoms = 300_00000000;

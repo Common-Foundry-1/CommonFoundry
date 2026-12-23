@@ -2232,7 +2232,11 @@ fn list_unspent(context: &Context, params: &Params) -> Result<Value, RpcError> {
     let min_value = options.amount(0)?.unwrap_or(0);
     let max_value = options.amount(1)?.unwrap_or(u64::MAX);
     let limit = options.count(2, "maximumCount", 0)?;
-    let min_total = options.amount(3)?.unwrap_or(u64::MAX);
+    // Zero asks for no minimum.
+    let min_total = options
+        .amount(3)?
+        .filter(|total| *total > 0)
+        .unwrap_or(u64::MAX);
     let include_immature = options
         .boolean(4, "include_immature_coinbase")?
         .unwrap_or(false);
@@ -2996,6 +3000,7 @@ fallbackupstreampassword=p
             (json!({"maximumAmount":"9.99999999"}), 0),
             (json!({"maximumCount":0}), 130),
             (json!({"maximumCount":2}), 2),
+            (json!({"minimumSumAmount":0}), 130),
             (json!({"minimumSumAmount":"20.00000000"}), 2),
             (json!({"minimumSumAmount":21}), 3),
             (json!({"minimumSumAmount":21, "maximumCount":2}), 2),

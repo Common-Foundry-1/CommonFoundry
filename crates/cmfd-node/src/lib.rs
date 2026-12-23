@@ -6866,6 +6866,28 @@ impl Node {
         self.latch_authenticated_storage_failure(result)
     }
 
+    /// Only use the address index when scattered lookups are cheaper than a scan.
+    /// Read amounts from the live UTXO set and fall back on any stale entry.
+    fn sparse_address_outputs(
+        &self,
+        destination: [u8; 32],
+    ) -> Option<Vec<(&OutPoint, &cmfd_consensus::TxOutput)>> {
+        let utxos = self.state.utxos();
+        let count = self.explorer_outputs.output_count(&destination);
+        if count > utxos.len() / 25 {
+            return None;
+        }
+        let mut found = Vec::with_capacity(count);
+        for point in self.explorer_outputs.outputs(&destination) {
+            let output = utxos.get(point)?;
+            if output.lock != OutputLock::Key(destination) {
+                return None;
+            }
+            found.push((point, output));
+        }
+        Some(found)
+    }
+
     fn wallet_snapshot_unlatched(&mut self) -> Result<WalletSnapshot, NodeError> {
         let destination = self.wallet_destination();
         let accepted_height = self.state.next_height().saturating_sub(1);
@@ -6893,21 +6915,33 @@ impl Node {
         let mut immature_utxo_count = 0_usize;
         let mut reserved_utxo_count = 0_usize;
         let mut verifying_utxo_count = 0_usize;
-        for (outpoint, output) in self.state.utxos().iter() {
-            if output.lock != OutputLock::Key(destination) {
-                continue;
+        let mut add =
+            |outpoint: &OutPoint, output: &cmfd_consensus::TxOutput| -> Result<(), NodeError> {
+                if self.state.next_height() < output.spendable_height {
+                    immature = checked_wallet_add(immature, output.value)?;
+                    immature_utxo_count += 1;
+                } else if reserved.contains(outpoint) {
+                    reserved_utxo_count += 1;
+                } else if verifying_coin(outpoint, destination) {
+                    verifying = checked_wallet_add(verifying, output.value)?;
+                    verifying_utxo_count += 1;
+                } else {
+                    spendable = checked_wallet_add(spendable, output.value)?;
+                    spendable_utxo_count += 1;
+                }
+
+                Ok(())
+            };
+        if let Some(outputs) = self.sparse_address_outputs(destination) {
+            for (outpoint, output) in outputs {
+                add(outpoint, output)?;
             }
-            if self.state.next_height() < output.spendable_height {
-                immature = checked_wallet_add(immature, output.value)?;
-                immature_utxo_count += 1;
-            } else if reserved.contains(outpoint) {
-                reserved_utxo_count += 1;
-            } else if verifying_coin(outpoint, destination) {
-                verifying = checked_wallet_add(verifying, output.value)?;
-                verifying_utxo_count += 1;
-            } else {
-                spendable = checked_wallet_add(spendable, output.value)?;
-                spendable_utxo_count += 1;
+        } else {
+            for (outpoint, output) in self.state.utxos().iter() {
+                if output.lock != OutputLock::Key(destination) {
+                    continue;
+                }
+                add(outpoint, output)?;
             }
         }
 

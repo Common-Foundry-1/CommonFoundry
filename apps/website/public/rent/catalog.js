@@ -127,6 +127,14 @@
     return (down ? host.download_mbps + " ↓" : "↓ not stated") + " / " + (up ? host.upload_mbps + " ↑" : "↑ not stated") + " Mbit/s";
   }
   function takesUsdt(host) { return !!(host.payments && host.payments.usdt && host.payments.usdt["bnb-chain"]); }
+  // What the host charges for storage and bandwidth in USDT beside the GPU price, for the whole rental. A machine without
+  // these numbers includes both.
+  function usdtExtras(host) {
+    var terms = takesUsdt(host) && host.payments.usdt["bnb-chain"];
+    if (!terms || terms.storage_micro_usdt_per_gib_month === undefined) return null;
+    return { storage: Number(terms.storage_micro_usdt_per_gib_month), upload: Number(terms.upload_micro_usdt_per_tb), download: Number(terms.download_micro_usdt_per_tb) };
+  }
+  function extraPrice(micro, per) { return micro ? usdtPrice(micro / 1e6) + " " + per : "Included"; }
   // The exact price, with at least two decimals.
   function usdtPrice(value) { return value.toFixed(6).replace(/0{1,4}$/, "") + " USDT"; }
   function accepted(host) { return pay === "any" || (pay === "cmfd" ? takesCmfd(host) : takesUsdt(host)); }
@@ -171,6 +179,12 @@
     spec(dl, "Network", network(host));
     spec(dl, "Driver", host.driver_version + " · CUDA " + host.cuda_version);
     spec(dl, "Max rental", hours(host.max_rental_seconds));
+    var extras = usdtExtras(host);
+    if (extras) {
+      spec(dl, "Storage price", extraPrice(extras.storage, "per GiB per month"));
+      spec(dl, "Upload price", extraPrice(extras.upload, "per TB"));
+      spec(dl, "Download price", extraPrice(extras.download, "per TB"));
+    }
     li.appendChild(dl);
 
     var foot = text("div", "card-foot");
@@ -183,7 +197,9 @@
       if (up.title) upNode.title = up.title;
       foot.appendChild(upNode);
     }
-    foot.appendChild(text("span", null, (host.region || "") + (!takesCmfd(host) && usdt !== null ? " · disk and traffic included" : host.traffic_price_per_gb_atoms === "0" ? " · no traffic charge" : "")));
+    var included = !takesCmfd(host) && usdt !== null ? (extras ? "" : " · disk and traffic included") :
+      host.traffic_price_per_gb_atoms === "0" && !(extras && (extras.upload || extras.download)) ? " · no traffic charge" : "";
+    foot.appendChild(text("span", null, (host.region || "") + included));
     li.appendChild(foot);
     return li;
   }

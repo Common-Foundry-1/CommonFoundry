@@ -103,6 +103,7 @@ export function Roadmap() {
             <a href={WHITEPAPER_URL} target="_blank" rel="noopener noreferrer"><DocumentIcon /><span>White paper</span></a>
             <a href={SECURITY_URL} target="_blank" rel="noopener noreferrer"><ShieldIcon /><span>Security</span></a>
             <a href={X_URL} target="_blank" rel="noopener noreferrer"><XIcon /><span>X @CommonFoundry1</span></a>
+            <a href="/branding/"><span>Branding</span><ArrowIcon /></a>
           </nav>
           <p>Open compute. Verifiable work. A maker-built GPU economy.</p>
         </footer>

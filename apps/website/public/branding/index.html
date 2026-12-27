@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#050606">
+<title>Common Foundry Branding</title>
+<meta name="description" content="Official Common Foundry (CMFD) logo files, colors, typefaces, project description and links.">
+<meta property="og:title" content="Common Foundry Branding">
+<meta property="og:description" content="Official Common Foundry (CMFD) logo files, colors, typefaces, project description and links.">
+<meta property="og:url" content="https://commonfoundry.ai/branding/">
+<meta property="og:image" content="https://commonfoundry.ai/assets/common-foundry-inference-first.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="https://commonfoundry.ai/branding/">
+<link rel="icon" href="/assets/common-foundry-mark.png">
+<style>
+@font-face { font-family: "Rajdhani"; font-style: normal; font-weight: 600; font-display: swap; src: url("/exchanges/fonts/rajdhani-latin-600-normal.woff2") format("woff2"); }
+@font-face { font-family: "Rajdhani"; font-style: normal; font-weight: 700; font-display: swap; src: url("/exchanges/fonts/rajdhani-latin-700-normal.woff2") format("woff2"); }
+@font-face { font-family: "Inter Variable"; font-style: normal; font-weight: 100 900; font-display: swap; src: url("/exchanges/fonts/inter-latin-wght-normal.woff2") format("woff2-variations"); }
+/* Same tokens as the main site: graphite, mineral, copper. */
+:root {
+  --bg: #050606;
+  --surface: #101212;
+  --fg: #f2f0ec;
+  --muted: #a6a39e;
+  --line: rgba(242, 240, 236, 0.12);
+  --accent: #ec7a30;
+  --accent-strong: #f6a05a;
+  --display: "Rajdhani", "Arial Narrow", sans-serif;
+  --body: "Inter Variable", "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--fg); font-family: var(--body); font-size: 16px; line-height: 1.65; padding-inline: 20px; }
+img { display: block; max-width: 100%; height: auto; }
+a { color: var(--accent-strong); text-underline-offset: 3px; }
+a:hover { color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 3px; }
+.page { max-width: 1120px; margin-inline: auto; padding-block: 24px 56px; }
+
+.masthead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 24px; padding-bottom: 18px; border-bottom: 1px solid var(--line); }
+.brand { display: inline-flex; align-items: center; gap: 10px; color: var(--fg); text-decoration: none; font-family: var(--display); font-weight: 600; font-size: 1.4rem; }
+.masthead nav { display: flex; gap: 20px; }
+
+h1, h2, h3 { font-family: var(--display); line-height: 1.1; margin: 0; }
+h1 { font-weight: 700; font-size: clamp(2.6rem, 7vw, 4.2rem); }
+h2 { font-weight: 700; font-size: 2rem; margin-bottom: 18px; }
+h3 { font-weight: 600; font-size: 1.25rem; }
+p { margin: 0 0 14px; max-width: 68ch; }
+.hero { padding-block: 48px 8px; }
+.hero p { margin-top: 14px; font-size: 1.15rem; color: var(--muted); }
+section { padding-top: 48px; }
+
+/* Logo previews */
+.logos { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.plate { display: grid; place-items: center; padding: 28px; border: 1px solid var(--line); border-radius: 8px; }
+.plate img { width: min(300px, 80%); }
+.plate.dark { background: #050606; }
+.plate.light { background: #fbfaf7; }
+.files { list-style: none; margin: 16px 0 0; padding: 0; border-top: 1px solid var(--line); }
+.files li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 20px; padding: 14px 0; border-bottom: 1px solid var(--line); }
+.files span { color: var(--muted); font-size: 0.9rem; display: block; }
+.button { display: inline-block; padding: 9px 16px; border-radius: 6px; font-weight: 600; font-size: 0.95rem; text-decoration: none; background: var(--accent); color: #140802; }
+.button:hover { background: var(--accent-strong); color: #140802; }
+.artwork { border: 1px solid var(--line); border-radius: 8px; }
+
+/* Colors: a click selects the whole hex value */
+.colors { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 16px; margin: 0; }
+.chip { height: 96px; border-radius: 8px; border: 1px solid var(--line); margin-bottom: 10px; }
+.colors dt { font-weight: 600; }
+.colors dd { margin: 0; font-family: var(--mono); font-size: 0.9rem; color: var(--muted); user-select: all; }
+
+.type { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 40px; }
+.type p { color: var(--muted); }
+.sample { font-size: 2.4rem; line-height: 1.2; margin-bottom: 8px; }
+.sample.display { font-family: var(--display); font-weight: 600; }
+
+.facts { margin: 0; border-top: 1px solid var(--line); }
+.facts div { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 4px 20px; padding: 14px 0; border-bottom: 1px solid var(--line); }
+.facts dt { font-family: var(--display); font-weight: 600; font-size: 1.1rem; color: var(--accent-strong); }
+.facts dd { margin: 0; max-width: 68ch; overflow-wrap: anywhere; }
+
+footer { margin-top: 56px; border-top: 1px solid var(--line); padding-top: 20px; color: var(--muted); font-size: 0.9rem; }
+
+@media (max-width: 640px) {
+  .logos, .type { grid-template-columns: minmax(0, 1fr); }
+  .facts div { grid-template-columns: minmax(0, 1fr); }
+}
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="masthead">
+    <a class="brand" href="/"><img src="/assets/common-foundry-mark-512.png" alt="" width="40" height="40">Common Foundry</a>
+    <nav aria-label="Site"><a href="/learn/">Learn</a><a href="/exchanges/">For exchanges</a></nav>
+  </header>
+
+  <main>
+    <div class="hero">
+      <h1>Branding</h1>
+      <p>Official Common Foundry logo files, colors and project details for press, listings, integrations and community content.</p>
+    </div>
+
+    <section aria-labelledby="logo">
+      <h2 id="logo">Logo</h2>
+      <div class="logos">
+        <div class="plate dark"><img src="/assets/common-foundry-mark-512.png" alt="Common Foundry mark on a dark background" width="512" height="512"></div>
+        <div class="plate light"><img src="/assets/common-foundry-mark-512.png" alt="Common Foundry mark on a light background" width="512" height="512"></div>
+      </div>
+      <ul class="files">
+        <li><div>Mark, full size<span>PNG, 1254 × 1254, transparent background</span></div><a class="button" href="/assets/common-foundry-mark.png" download aria-label="Download the full-size mark">Download</a></li>
+        <li><div>Mark, small<span>PNG, 512 × 512, transparent background</span></div><a class="button" href="/assets/common-foundry-mark-512.png" download aria-label="Download the small mark">Download</a></li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="artwork">
+      <h2 id="artwork">Artwork</h2>
+      <img class="artwork" src="/assets/common-foundry-inference-first.png" alt="Common Foundry. Inference first. Built to lead. An orange-lit AI compute core." width="1672" height="941" loading="lazy">
+      <ul class="files">
+        <li><div>Inference First<span>PNG, 1672 × 941</span></div><a class="button" href="/assets/common-foundry-inference-first.png" download aria-label="Download the Inference First artwork">Download</a></li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="colors">
+      <h2 id="colors">Colors</h2>
+      <dl class="colors">
+        <div><div class="chip" style="background:#ec7a30"></div><dt>Copper</dt><dd>#EC7A30</dd></div>
+        <div><div class="chip" style="background:#f6a05a"></div><dt>Light copper</dt><dd>#F6A05A</dd></div>
+        <div><div class="chip" style="background:#bd4210"></div><dt>Deep copper</dt><dd>#BD4210</dd></div>
+        <div><div class="chip" style="background:#050606"></div><dt>Graphite</dt><dd>#050606</dd></div>
+        <div><div class="chip" style="background:#101212"></div><dt>Light graphite</dt><dd>#101212</dd></div>
+        <div><div class="chip" style="background:#f2f0ec"></div><dt>Mineral</dt><dd>#F2F0EC</dd></div>
+      </dl>
+    </section>
+
+    <section aria-labelledby="type">
+      <h2 id="type">Typefaces</h2>
+      <div class="type">
+        <div>
+          <div class="sample display">Rajdhani</div>
+          <p>Headings and the Common Foundry name. <a href="https://fonts.google.com/specimen/Rajdhani">Get Rajdhani</a></p>
+        </div>
+        <div>
+          <div class="sample">Inter</div>
+          <p>Body text. <a href="https://fonts.google.com/specimen/Inter">Get Inter</a></p>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="about">
+      <h2 id="about">Name and description</h2>
+      <dl class="facts">
+        <div><dt>Name</dt><dd>Common Foundry</dd></div>
+        <div><dt>Ticker</dt><dd>CMFD</dd></div>
+        <div><dt>Tagline</dt><dd>Inference First. Built to Lead.</dd></div>
+        <div><dt>Short description</dt><dd>Common Foundry (CMFD) is a live GPU proof-of-work network.</dd></div>
+        <div><dt>Description</dt><dd>Common Foundry is a GPU proof-of-work network. Mainnet mining began October 3, 2026. Wallets, transfers, nodes, mining, and the public explorer are available. The GPU rental marketplace is in beta. Customer-paid AI inference remains in development as a separate service layer.</dd></div>
+      </dl>
+    </section>
+
+    <section aria-labelledby="links">
+      <h2 id="links">Official links</h2>
+      <dl class="facts">
+        <div><dt>Website</dt><dd><a href="https://commonfoundry.ai/">commonfoundry.ai</a></dd></div>
+        <div><dt>Explorer</dt><dd><a href="https://explorer.commonfoundry.ai">explorer.commonfoundry.ai</a></dd></div>
+        <div><dt>Web wallet</dt><dd><a href="https://wallet.commonfoundry.ai">wallet.commonfoundry.ai</a></dd></div>
+        <div><dt>White paper</dt><dd><a href="/docs/whitepaper/">commonfoundry.ai/docs/whitepaper</a></dd></div>
+        <div><dt>GitHub</dt><dd><a href="https://github.com/Common-Foundry-1">github.com/Common-Foundry-1</a></dd></div>
+        <div><dt>X</dt><dd><a href="https://x.com/CommonFoundry1">@CommonFoundry1</a></dd></div>
+        <div><dt>Discord</dt><dd><a href="https://discord.gg/XGuutqWMWP">discord.gg/XGuutqWMWP</a></dd></div>
+      </dl>
+    </section>
+
+    <section aria-labelledby="usage">
+      <h2 id="usage">Using the logo</h2>
+      <p>Please keep the logo's proportions and colors as they are. Need another size or format? Ask in <a href="https://discord.gg/XGuutqWMWP">Discord</a>.</p>
+    </section>
+  </main>
+
+  <footer><a href="/">Common Foundry</a></footer>
+</div>
+</body>
+</html>

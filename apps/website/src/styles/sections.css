@@ -1109,6 +1109,7 @@
 
 .site-footer nav {
   display: flex;
+  flex-wrap: wrap;
   justify-content: center;
   gap: clamp(1rem, 2.5vw, 2.75rem);
 }

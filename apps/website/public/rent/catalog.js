@@ -4,6 +4,10 @@
   "use strict";
   var CATALOG_URL = "https://sg-rpc.commonfoundry.ai/stats/marketplace.json";
   var REFRESH_MS = 60000;
+  // Every listing carries a CMFD price, also on a machine that takes USDT only. Hosts then leave it at 20,000 CMFD an hour,
+  // which the listing holds as 19999.99999998 (a little more with the fee on top). Nothing in the catalog marks such a
+  // price, but no real one is near it.
+  var NOT_A_PRICE = 19999.99999998;
 
   // Uptime, when the catalog carries it: its top-level `uptime` map holds each machine's counts by machine_id (seconds
   // up, down and not counted, over at most the last `uptime_window_days` days). A machine missing from the map, or an
@@ -51,11 +55,11 @@
   // then machines measured for less; then ones without a figure; the price order breaks ties.
   // "Lowest price": the catalog's order is by CMFD price, which a machine that takes USDT only still carries but nobody
   // can pay. Those machines come after the ones with a CMFD price, by USDT price; with "USDT" chosen, all go by USDT price.
-  // A USDT price the catalog does not give comes last.
+  // A price the catalog does not give comes last.
   function byPrice(hosts, pay) {
     return hosts.map(function (host, i) {
       var byUsdt = pay === "usdt" || !takesCmfd(host), usdt = byUsdt ? usdtPerHour(host) : null;
-      return { host: host, i: i, group: !byUsdt ? 0 : usdt !== null ? 1 : 2, usdt: usdt || 0 };
+      return { host: host, i: i, group: priceUnknown(host) ? 2 : !byUsdt ? 0 : usdt !== null ? 1 : 2, usdt: usdt || 0 };
     }).sort(function (a, b) {
       return (a.group - b.group) || (a.usdt - b.usdt) || a.i - b.i;
     }).map(function (x) { return x.host; });
@@ -74,7 +78,7 @@
     }).map(function (x) { return x.host; });
   }
   if (typeof module === "object" && module.exports) {
-    module.exports = { uptimeOf: uptimeOf, uptimeText: uptimeText, uptimePill: uptimePill, sortHosts: sortHosts, network: network, usdtPrice: usdtPrice };
+    module.exports = { uptimeOf: uptimeOf, uptimeText: uptimeText, uptimePill: uptimePill, sortHosts: sortHosts, network: network, usdtPrice: usdtPrice, priceUnknown: priceUnknown };
     return;
   }
 
@@ -94,11 +98,14 @@
     if (value !== undefined && value !== null) node.textContent = String(value);
     return node;
   }
-  function spec(dl, label, value) {
+  function spec(dl, label, value, note) {
     var wrap = document.createElement("div");
     wrap.appendChild(text("dt", null, label));
-    wrap.appendChild(text("dd", null, value));
+    var dd = text("dd", null, value);
+    if (note) dd.appendChild(text("small", null, note));
+    wrap.appendChild(dd);
     dl.appendChild(wrap);
+    return wrap;
   }
   // Memory as GPU clouds list it: the nearest whole GB (a 16 GB card reports 15.92 GiB usable).
   function gib(mib) { var v = mib / 1024; return (v >= 4 ? String(Math.round(v)) : v.toFixed(1)) + " GB"; }
@@ -115,16 +122,29 @@
   // What a machine accepts, when the catalog says so (an older catalog file has no "payments": then only the CMFD
   // price is shown, as before). USDT is on BNB Chain and priced per GPU per hour; the card shows the whole machine.
   function takesCmfd(host) { return !host.payments || host.payments.cmfd !== false; }
+  // While it is not known what a machine accepts, a CMFD price that only fills the field is not shown.
+  function priceUnknown(host) { return !host.payments && Number(host.price_cmfd_per_hour) >= NOT_A_PRICE; }
   function usdtPerHour(host) {
     var terms = host.payments && host.payments.usdt && host.payments.usdt["bnb-chain"];
     var micro = terms ? Number(terms.micro_usdt_per_gpu_hour) : 0;
     return micro > 0 ? micro * ((host.gpus && host.gpus.length) || 1) / 1e6 : null;
   }
-  // A speed the host has not stated is listed as 0.
-  function network(host) {
-    var down = Number(host.download_mbps) > 0, up = Number(host.upload_mbps) > 0;
-    if (!down && !up) return "Not stated by the host";
-    return (down ? host.download_mbps + " ↓" : "↓ not stated") + " / " + (up ? host.upload_mbps + " ↑" : "↑ not stated") + " Mbit/s";
+  // The speeds our own tester measured during the machine's last passed test, and how long ago that was. The host's own
+  // figures are not shown. The tester counts a download in whole steps, so its number is the least the machine reached.
+  function network(host, data) {
+    if (host.verification === "not_tested") return { text: "Not measured yet", note: null };
+    var down = host.measured_download_mbps, up = host.measured_upload_mbps;
+    if (host.verification !== "passed" || !(count(down) && down > 0 && count(up) && up > 0)) return { text: "Speed not available right now", note: null };
+    var height = Number(host.measured_height), age = height > 0 ? measuredAgo(Number(data && data.checked_height) - height) : "";
+    return { text: "At least " + down + " ↓ / " + up + " ↑ Mbit/s", note: "Measured by our tester" + age };
+  }
+  // The chain adds about one block a minute.
+  function measuredAgo(blocks) {
+    if (!(blocks >= 0)) return "";
+    if (blocks < 60) return " less than an hour ago";
+    var hours = Math.round(blocks / 60), days = Math.round(blocks / 1440);
+    if (hours < 24) return " about " + hours + (hours === 1 ? " hour ago" : " hours ago");
+    return " about " + days + (days === 1 ? " day ago" : " days ago");
   }
   function takesUsdt(host) { return !!(host.payments && host.payments.usdt && host.payments.usdt["bnb-chain"]); }
   // What the host charges for storage and bandwidth in USDT beside the GPU price, for the whole rental. A machine without
@@ -158,7 +178,9 @@
     top.appendChild(title);
     var p = text("div", "price");
     var usdt = usdtPerHour(host);
-    if (takesCmfd(host)) {
+    if (priceUnknown(host)) {
+      p.appendChild(text("small", null, "Price not available right now"));
+    } else if (takesCmfd(host)) {
       p.appendChild(text("b", null, price(host)));
       p.appendChild(text("small", null, "per hour"));
       if (host.price_usd_per_hour !== undefined) p.appendChild(text("span", "usd", "≈ $" + Number(host.price_usd_per_hour).toFixed(2)));
@@ -176,8 +198,9 @@
     else spec(dl, "CPU", cpu);
     spec(dl, "RAM", ramGb(host.ram_mib));
     spec(dl, "Disk", host.disk_gib + " GiB");
-    spec(dl, "Network", network(host));
     spec(dl, "Driver", host.driver_version + " · CUDA " + host.cuda_version);
+    var speed = network(host, data);
+    spec(dl, "Network", speed.text, speed.note).className = "wide";
     spec(dl, "Max rental", hours(host.max_rental_seconds));
     var extras = usdtExtras(host);
     if (extras) {
@@ -197,7 +220,7 @@
       if (up.title) upNode.title = up.title;
       foot.appendChild(upNode);
     }
-    var included = !takesCmfd(host) && usdt !== null ? (extras ? "" : " · disk and traffic included") :
+    var included = priceUnknown(host) ? "" : !takesCmfd(host) && usdt !== null ? (extras ? "" : " · disk and traffic included") :
       host.traffic_price_per_gb_atoms === "0" && !(extras && (extras.upload || extras.download)) ? " · no traffic charge" : "";
     foot.appendChild(text("span", null, (host.region || "") + included));
     li.appendChild(foot);

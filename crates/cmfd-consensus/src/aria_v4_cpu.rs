@@ -459,25 +459,35 @@ unsafe fn row_kernel<const N: usize>(
     unsafe {
         let zero = _mm512_setzero_si512();
         let mut accum = [[[zero; 2]; 4]; N];
-        for k in 0..K4 {
-            let w = weights.add(k * TILE * 4);
-            let left = _mm512_loadu_si512(w.cast());
-            let right = _mm512_loadu_si512(w.add(64).cast());
-            macro_rules! add_row {
-                ($r:expr) => {{
-                    let digit_ptr = current.add((first + $r) * ROW_BYTES + 16 * k).cast::<i32>();
-                    for digit in 0..4 {
-                        let value = _mm512_set1_epi32(digit_ptr.add(digit).read_unaligned());
-                        accum[$r][digit][0] = _mm512_dpbusd_epi32(accum[$r][digit][0], left, value);
-                        accum[$r][digit][1] =
-                            _mm512_dpbusd_epi32(accum[$r][digit][1], right, value);
-                    }
-                }};
-            }
-            add_row!(0);
-            add_row!(1);
-            if N == 3 {
-                add_row!(2);
+        // Unrolled k4 loop (4 steps per branch): cuts per-step loop control and
+        // puts four independent weight/digit pairs in the out-of-order window.
+        for k in (0..K4).step_by(4) {
+            for j in 0..4 {
+                let kk = k + j;
+                // Prefetch the two weight lines ~8 k-steps ahead to hide L2 latency.
+                let pf = weights.wrapping_add((kk + 8) * TILE * 4);
+                _mm_prefetch::<_MM_HINT_T0>(pf.cast());
+                _mm_prefetch::<_MM_HINT_T0>(pf.wrapping_add(64).cast());
+                let w = weights.add(kk * TILE * 4);
+                let left = _mm512_loadu_si512(w.cast());
+                let right = _mm512_loadu_si512(w.add(64).cast());
+                macro_rules! add_row {
+                    ($r:expr) => {{
+                        let digit_ptr = current.add((first + $r) * ROW_BYTES + 16 * kk).cast::<i32>();
+                        for digit in 0..4 {
+                            let value = _mm512_set1_epi32(digit_ptr.add(digit).read_unaligned());
+                            accum[$r][digit][0] =
+                                _mm512_dpbusd_epi32(accum[$r][digit][0], left, value);
+                            accum[$r][digit][1] =
+                                _mm512_dpbusd_epi32(accum[$r][digit][1], right, value);
+                        }
+                    }};
+                }
+                add_row!(0);
+                add_row!(1);
+                if N == 3 {
+                    add_row!(2);
+                }
             }
         }
         let bias = _mm512_set1_epi32(0x0080_8080);
@@ -490,13 +500,18 @@ unsafe fn row_kernel<const N: usize>(
             let mut pre = [0u32; TILE];
             let mut output = [0u32; TILE];
             let mut row_sum = 0i64;
+            // Reduce the row offset once; the 2^21 * P shift keeps the sum
+            // non-negative (|product| <= 2.26e15), so the unsigned remainder
+            // replaces the signed rem_euclid per value.
+            let ro = row_offsets[row].rem_euclid(super::MODULUS as i64);
+            let shift = (1_i64 << 21) * super::MODULUS as i64;
             for i in 0..TILE {
                 let product = i64::from(sums[0][i])
                     + (i64::from(sums[1][i]) << 8)
                     + (i64::from(sums[2][i]) << 16)
                     + (i64::from(sums[3][i]) << 24);
-                let x = (product + row_offsets[row] + column[i]).rem_euclid(super::MODULUS as i64)
-                    as u64;
+                let v = product + ro + column[i] + shift;
+                let x = (v as u64) % super::MODULUS;
                 let y = ((x * x % super::MODULUS) * x % super::MODULUS) as u32;
                 pre[i] = x as u32;
                 output[i] = y;

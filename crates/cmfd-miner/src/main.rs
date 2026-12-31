@@ -1174,6 +1174,7 @@ struct PoolMinerStatistics {
     rejected: u64,
     stale: u64,
     obsolete_hits: u64,
+    backlog_dropped: u64,
     unconfirmed: u64,
     interrupted_batches: u64,
     resubmitted: u64,
@@ -1197,6 +1198,7 @@ impl PoolMinerStatistics {
             rejected: 0,
             stale: 0,
             obsolete_hits: 0,
+            backlog_dropped: 0,
             unconfirmed: 0,
             interrupted_batches: 0,
             resubmitted: 0,
@@ -1278,7 +1280,12 @@ impl PoolMinerStatistics {
         let uptime = self.started_at.elapsed();
         let interrupted = self.interrupted_batches;
         let unconfirmed = self.unconfirmed;
-        let (replies, obsolete, retries) = (self.replies, self.obsolete_hits, self.resubmitted);
+        let (replies, obsolete, retries, backlog_dropped) = (
+            self.replies,
+            self.obsolete_hits,
+            self.resubmitted,
+            self.backlog_dropped,
+        );
         let gpu = gpu.clone();
         let warning_printed = Arc::clone(&self.telemetry_warning_printed);
         thread::spawn(move || {
@@ -1318,7 +1325,7 @@ impl PoolMinerStatistics {
                 format_metric(temperature, "C"),
                 format_duration(uptime),
             );
-            replies.report(obsolete, retries, interrupted, unconfirmed);
+            replies.report(obsolete, retries, interrupted, unconfirmed, backlog_dropped);
         });
         self.last_completed_work = self.completed_work;
         self.last_search_time = self.search_time;
@@ -1487,7 +1494,11 @@ fn mine_production_v4_pool_session(
 ) -> Result<(), PoolError> {
     let mut job_id = None;
     let mut next_nonce = 0_u64;
-    submissions.begin_session(client.session_id(), statistics);
+    submissions.begin_session(
+        client.session_id(),
+        Some(client.current_job().job_id),
+        statistics,
+    );
     submissions.flush(
         client,
         stop,

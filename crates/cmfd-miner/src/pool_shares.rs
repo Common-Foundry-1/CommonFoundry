@@ -34,11 +34,32 @@ pub(super) struct Submissions {
 }
 
 impl Submissions {
-    pub(super) fn begin_session(&mut self, id: u64, stats: &mut PoolMinerStatistics) {
+    pub(super) fn begin_session(
+        &mut self,
+        id: u64,
+        current_job: Option<[u8; 32]>,
+        stats: &mut PoolMinerStatistics,
+    ) {
         // A reconnect cannot recover outstanding receipts. Do not replay
-        // possibly credited shares. Keep unsent hits until we see the job.
-        stats.unconfirmed = stats.unconfirmed.saturating_add(self.sent.len() as u64);
-        self.sent.clear();
+        // possibly credited ordinary shares. Keep unsent hits until we see
+        // the job. A block candidate sent but never answered for the job
+        // that is still current goes back to ready: the saved cursor has
+        // already moved past its nonce, so dropping it would lose the
+        // block instead of finding it again.
+        let mut dropped = 0_u64;
+        let mut requeued = Vec::new();
+        for (share, _) in self.sent.drain(..) {
+            if share.block && current_job == Some(share.job) {
+                requeued.push(Share {
+                    retry_at: None,
+                    ..share
+                });
+            } else {
+                dropped = dropped.saturating_add(1);
+            }
+        }
+        stats.unconfirmed = stats.unconfirmed.saturating_add(dropped);
+        self.ready.extend(requeued);
         self.limited_until = None;
         self.session = Some(id);
         if self.remote_credit.len() >= POOL_MAX_LEDGER_SESSIONS
@@ -248,6 +269,22 @@ impl Submissions {
             if remaining == 0 || (shared_gpu.is_none() && remaining <= LIMIT) {
                 break;
             }
+            // A busy pool must not stall the GPU: once the backlog passes
+            // the burst limit, shed the oldest ordinary shares and keep
+            // block candidates, which outrank ordinary hits anyway.
+            if self.ready.len() > LIMIT {
+                let excess = self.ready.len() - LIMIT;
+                let mut dropped = 0_usize;
+                self.ready.retain(|share| {
+                    if dropped < excess && !share.block {
+                        dropped += 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                stats.backlog_dropped = stats.backlog_dropped.saturating_add(dropped as u64);
+            }
             // An update can invalidate the queued shares while waiting for
             // capacity. Keep reading jobs even when no reply is forthcoming.
             if !pool_interruptible_sleep(stop, Duration::from_millis(20)) {
@@ -273,10 +310,17 @@ impl ReplyTimes {
         self.longest = self.longest.max(elapsed);
     }
 
-    pub(super) fn report(&self, obsolete: u64, retries: u64, interrupted: u64, unconfirmed: u64) {
+    pub(super) fn report(
+        &self,
+        obsolete: u64,
+        retries: u64,
+        interrupted: u64,
+        unconfirmed: u64,
+        backlog_dropped: u64,
+    ) {
         if self.count > 0 || obsolete > 0 || retries > 0 || interrupted > 0 || unconfirmed > 0 {
             println!(
-                "POOL SHARES | interrupted batches {interrupted} | obsolete unsent {obsolete} | resubmitted {retries} | unconfirmed on reconnect {unconfirmed} | replies {} | observed mean {:.0} ms | observed max {:.0} ms",
+                "POOL SHARES | interrupted batches {interrupted} | obsolete unsent {obsolete} | dropped backlog {backlog_dropped} | resubmitted {retries} | unconfirmed on reconnect {unconfirmed} | replies {} | observed mean {:.0} ms | observed max {:.0} ms",
                 self.count,
                 self.total.as_secs_f64() * 1000.0 / self.count.max(1) as f64,
                 self.longest.as_secs_f64() * 1000.0,
@@ -508,7 +552,7 @@ mod tests {
         let mut q = Submissions::default();
         let mut stats = PoolMinerStatistics::new();
         let now = Instant::now();
-        q.begin_session(1, &mut stats);
+        q.begin_session(1, None, &mut stats);
         for nonce in 1..=3 {
             q.queue([1; 32], nonce, false);
         }
@@ -517,7 +561,7 @@ mod tests {
         let mut first = answer([1; 32], 1, "share_accepted");
         first.session.credited_devnet_atoms = 5;
         q.answer(&first, now, &mut stats).unwrap();
-        q.begin_session(1, &mut stats);
+        q.begin_session(1, None, &mut stats);
         assert_eq!(stats.unconfirmed, 1);
         assert!(q.sent.is_empty());
         assert_eq!(q.ready.len(), 1);
@@ -532,7 +576,7 @@ mod tests {
         q.answer(&third, now, &mut stats).unwrap();
         assert_eq!(stats.credited_atoms, 12);
         assert_eq!(stats.accepted, 2);
-        q.begin_session(2, &mut stats);
+        q.begin_session(2, None, &mut stats);
         q.queue([1; 32], 4, false);
         q.sent(0, now, &mut stats);
         let mut other = answer([1; 32], 4, "share_accepted");
@@ -541,5 +585,58 @@ mod tests {
         q.answer(&other, now, &mut stats).unwrap();
         assert_eq!(stats.credited_atoms, 15);
         assert_eq!(stats.unconfirmed, 1);
+    }
+
+    #[test]
+    fn reconnect_requeues_unanswered_block_for_the_current_job_only() {
+        let mut q = Submissions::default();
+        let mut stats = PoolMinerStatistics::new();
+        let now = Instant::now();
+        q.begin_session(1, Some([1; 32]), &mut stats);
+        // Ordinary share, block for the current job, block for a retired job.
+        q.queue([1; 32], 1, false);
+        q.queue([1; 32], 2, true);
+        q.queue([2; 32], 3, true);
+        for _ in 0..3 {
+            q.sent(0, now, &mut stats);
+        }
+        q.begin_session(2, Some([1; 32]), &mut stats);
+        assert_eq!(stats.unconfirmed, 2);
+        assert!(q.sent.is_empty());
+        assert_eq!(q.ready.len(), 1);
+        assert_eq!(
+            (q.ready[0].job, q.ready[0].nonce, q.ready[0].block),
+            ([1; 32], 2, true)
+        );
+        assert_eq!(q.ready[0].retry_at, None);
+        // No current job: nothing is requeued.
+        q.sent(0, now, &mut stats);
+        q.begin_session(3, None, &mut stats);
+        assert!(q.ready.is_empty());
+        assert_eq!(stats.unconfirmed, 3);
+    }
+
+    #[test]
+    fn backlog_drop_sheds_oldest_ordinary_and_keeps_blocks() {
+        let mut q = Submissions::default();
+        for nonce in 0..(LIMIT + 4) {
+            q.queue([1; 32], nonce as u64, nonce == 2);
+        }
+        // Simulate flush()'s drop rule directly via the same invariant:
+        // excess ordinary shares are shed from the front, blocks survive.
+        let excess = q.ready.len() - LIMIT;
+        let mut dropped = 0_usize;
+        q.ready.retain(|share| {
+            if dropped < excess && !share.block {
+                dropped += 1;
+                false
+            } else {
+                true
+            }
+        });
+        assert_eq!(dropped, excess);
+        assert_eq!(q.ready.len(), LIMIT);
+        assert!(q.ready.iter().any(|s| s.block && s.nonce == 2));
+        assert!(!q.ready.iter().any(|s| s.nonce < 4 && s.nonce != 2));
     }
 }

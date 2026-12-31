@@ -230,7 +230,10 @@ fn scrub_pass(
         drop(log);
         if let Some((ordinal, reason)) = failure {
             let mut node = lock(shared)?;
-            if node.instance_id == instance && node.log_epoch == epoch && !node.storage_faulted {
+            if node.instance_id != instance || node.log_epoch != epoch {
+                return Ok(Pass::Restart);
+            }
+            if !node.storage_faulted {
                 node.storage_faulted = true;
                 super::startup_snapshot::quarantine_startup_caches(&node.data_dir);
                 tracing::error!(
@@ -279,21 +282,22 @@ fn scrub_pass(
         }
     }
     let mut node = lock(shared)?;
-    if node.instance_id == instance && node.log_epoch == epoch {
-        node.history_scrub = Progress::verified(locators.len() as u64);
-        tracing::info!(
-            records = locators.len(),
-            bytes = read_bytes,
-            seconds = started.elapsed().as_secs(),
-            filled_address_entries = filled,
-            repaired_address_entries = repaired,
-            "retained block history verified"
-        );
-        if (filled > 0 || repaired > 0)
-            && let Err(error) = node.persist_index_cache()
-        {
-            tracing::warn!(%error, "explorer index cache not saved after the history scrub");
-        }
+    if node.instance_id != instance || node.log_epoch != epoch {
+        return Ok(Pass::Restart);
+    }
+    node.history_scrub = Progress::verified(locators.len() as u64);
+    tracing::info!(
+        records = locators.len(),
+        bytes = read_bytes,
+        seconds = started.elapsed().as_secs(),
+        filled_address_entries = filled,
+        repaired_address_entries = repaired,
+        "retained block history verified"
+    );
+    if (filled > 0 || repaired > 0)
+        && let Err(error) = node.persist_index_cache()
+    {
+        tracing::warn!(%error, "explorer index cache not saved after the history scrub");
     }
     Ok(Pass::Done)
 }
@@ -512,5 +516,48 @@ mod tests {
         );
         let cached_read = Duration::from_millis(1);
         assert!(foreground_window(8 << 20, cached_read) >= Duration::from_millis(82));
+    }
+
+    #[test]
+    fn pruning_during_the_final_pause_restarts_unfinished_history() {
+        let path = test_dir("prune-final-scrub");
+        let mut node = Node::open_with_profile(&path, crate::DEVNET_PROFILE).unwrap();
+        node.prune_keep_blocks = Some(10);
+        for height in 1..=80 {
+            node.mine_once(
+                default_miner_destination(),
+                DEVNET_GENESIS_TIMESTAMP + height * 60,
+                DEFAULT_MINING_ATTEMPTS,
+            )
+            .unwrap();
+        }
+        node.history_scrub = Progress::default();
+        let plan = node.plan_prune().unwrap().unwrap();
+        let mut built = Some(crate::pruning::build_pruned_log(plan).unwrap());
+        let shared = Mutex::new(node);
+        // The waiter runs with the log reader released, before the last pass
+        // publishes completion. Model a replacement log with retained hints.
+        scrub_with_waiter(
+            &shared,
+            &AtomicBool::new(false),
+            true,
+            SCRUB_BATCH_BYTES,
+            &mut |delay| {
+                if let Some(pruned) = built.take() {
+                    let mut node = shared.lock().unwrap();
+                    node.index.addresses.forget_facts();
+                    node.finish_prune(pruned).unwrap().unwrap();
+                    assert!(!node.history_scrub.complete);
+                }
+                thread::sleep(delay);
+            },
+        )
+        .unwrap();
+        let node = shared.into_inner().unwrap();
+        assert!(built.is_none());
+        assert!(node.history_scrub.complete);
+        assert!(node.index.addresses.hint_blocks().is_empty());
+        drop(node);
+        clean_test_dir(&path);
     }
 }

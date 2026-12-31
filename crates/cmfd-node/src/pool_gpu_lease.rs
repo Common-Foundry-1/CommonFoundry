@@ -1,14 +1,14 @@
 //! Per-user GPU ownership for pools that retain a replay model between shares.
 //! Uses the existing miner lock namespace for other CMFD processes of this user.
-use fs2::FileExt;
+use crate::locked_file::LockedFile;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     path::{Path, PathBuf},
 };
 
 #[derive(Debug)]
 pub struct PoolGpuLease {
-    _files: Vec<File>,
+    _files: Vec<LockedFile>,
 }
 
 fn valid_uuid(value: &str) -> bool {
@@ -112,7 +112,7 @@ impl PoolGpuLease {
                     return Err("GPU ownership lock has another owner".into());
                 }
             }
-            file.try_lock_exclusive().map_err(|_| {
+            let file = LockedFile::try_lock(file).map_err(|_| {
                 format!("GPU {device} is already owned by a local CMFD miner or pool")
             })?;
             files.push(file);
@@ -124,6 +124,7 @@ impl PoolGpuLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fs2::FileExt;
     #[test]
     fn dedicated_idle_check_refuses_selected_workloads_and_unknown_inventory() {
         let gpu = "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_owned();

@@ -98,9 +98,9 @@ pub struct PoolPayoutProtectionReport {
     /// proof (its inputs are unspent, or their funding left the chain).
     pub spent_payout_inputs: Vec<PoolPayoutSpentInput>,
     pub legacy_abandoned_transactions_require_review: bool,
-    /// Dry run of the next automatic payout run at this minimum: every
-    /// payment it would make, in order, without signing or sending anything.
-    /// Absent when no minimum was given.
+    /// Dry run of the automatic payouts at this minimum: every payout that is
+    /// due, in the order the pool makes them, without signing or sending
+    /// anything. Absent when no minimum was given.
     pub planned_payout_minimum_atoms: Option<String>,
     pub planned_payouts: Vec<PlannedPayoutView>,
     pub planned_payout_atoms: String,
@@ -132,7 +132,15 @@ pub struct PoolPayoutSpentInput {
 #[derive(Debug, Serialize)]
 pub struct PlannedPayoutView {
     pub payout: String,
+    /// The whole balance that is due.
     pub amount_atoms: String,
+    /// What the next run pays of it: less than the balance when that takes
+    /// more coins than one transaction may spend or than the wallet can spend
+    /// now, and "0" when it has to wait. Absent for a payout the next run does
+    /// not reach.
+    pub next_payment_atoms: Option<String>,
+    /// Why the next run cannot pay the whole balance.
+    pub funding_problem: Option<String>,
 }
 
 pub struct PoolPayoutReconciliationRequest {
@@ -546,6 +554,13 @@ pub(super) fn check_funding(
             return Ok(());
         }
         let funds = coverage(node, &state, fee_atoms)?;
+        if funds.assets < funds.required {
+            tracing::warn!(
+                assets = funds.assets,
+                required = funds.required,
+                "the pool wallet holds less than the pool owes with fees; all payouts are held until it covers them"
+            );
+        }
         funds.assets < funds.required
     };
     if must_hold {
@@ -998,10 +1013,23 @@ fn report(
         .map_err(|_| PoolError::SharedStatePoisoned)?;
     let spent = spent_inputs(node, &state)?;
     let funds = coverage(node, &state, fee_atoms)?;
-    let planned = match minimum_payout_atoms {
-        Some(minimum) => super::payout_candidates(&state, minimum)?,
-        None => Vec::new(),
+    let (planned, run) = match minimum_payout_atoms {
+        Some(minimum_payout_atoms) => {
+            let queue = super::payout_queue(&state, minimum_payout_atoms)?;
+            let policy = PoolPayoutPolicy {
+                minimum_payout_atoms,
+                fee_atoms,
+            };
+            let planned = queue.candidates.clone();
+            (planned, super::plan_payout_run(node, policy, queue))
+        }
+        None => (Vec::new(), Vec::new()),
     };
+    // The run goes through the payouts in order; it may not reach the last.
+    let run = run
+        .into_iter()
+        .map(Some)
+        .chain(std::iter::repeat_with(|| None));
     let planned_atoms = planned.iter().try_fold(0_u64, |total, (_, amount)| {
         checked_ledger_add(total, *amount, "planned payouts")
     })?;
@@ -1012,9 +1040,15 @@ fn report(
         planned_payout_minimum_atoms: minimum_payout_atoms.map(|value| value.to_string()),
         planned_payouts: planned
             .iter()
-            .map(|(payout, amount)| PlannedPayoutView {
+            .zip(run)
+            .map(|((payout, amount), reached)| PlannedPayoutView {
                 payout: hex::encode(payout),
                 amount_atoms: amount.to_string(),
+                next_payment_atoms: reached.as_ref().map(|reached| {
+                    let payment = reached.payment.as_ref();
+                    payment.map_or(0, |plan| plan.amount_atoms).to_string()
+                }),
+                funding_problem: reached.and_then(|reached| reached.problem),
             })
             .collect(),
         planned_payout_atoms: planned_atoms.to_string(),

@@ -74,7 +74,8 @@ def open_state(directory):
         CREATE TABLE IF NOT EXISTS utxo(txid TEXT NOT NULL, vout INTEGER NOT NULL, dest TEXT,
             value INTEGER NOT NULL, height INTEGER NOT NULL, PRIMARY KEY(txid, vout)) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS utxo_height ON utxo(height);
-        CREATE INDEX IF NOT EXISTS utxo_dest ON utxo(dest);
+        CREATE INDEX IF NOT EXISTS utxo_dest_value ON utxo(dest, value);
+        DROP INDEX IF EXISTS utxo_dest;
         CREATE TABLE IF NOT EXISTS undo(height INTEGER NOT NULL, txid TEXT NOT NULL, vout INTEGER NOT NULL,
             dest TEXT, value INTEGER NOT NULL, created INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS undo_height ON undo(height);
@@ -128,12 +129,12 @@ def disconnect_tip(db):
     floor = db.execute("SELECT value FROM meta WHERE key='undo_floor'").fetchone()
     if height < 0 or (floor is not None and height <= int(floor[0])):
         raise RuntimeError('reorganization deeper than the undo history; rebuild the state')
-    db.execute('BEGIN')
-    db.execute('DELETE FROM utxo WHERE height=?', (height,))
-    db.execute('INSERT INTO utxo SELECT txid, vout, dest, value, created FROM undo WHERE height=?', (height,))
-    db.execute('DELETE FROM undo WHERE height=?', (height,))
-    db.execute('DELETE FROM blocks WHERE height=?', (height,))
-    db.execute('COMMIT')
+    with db:
+        db.execute('BEGIN')
+        db.execute('DELETE FROM utxo WHERE height=?', (height,))
+        db.execute('INSERT INTO utxo SELECT txid, vout, dest, value, created FROM undo WHERE height=?', (height,))
+        db.execute('DELETE FROM undo WHERE height=?', (height,))
+        db.execute('DELETE FROM blocks WHERE height=?', (height,))
     log('disconnected block', height)
 
 
@@ -240,13 +241,14 @@ def main():
     output = args.output or args.state / 'richlist.json'
     while True:
         try:
-            if sync(db, rpc, max(1, args.fetch_threads)):
-                document = build_list(db, rpc, args.top)
-                if document is None:
-                    log('node moved during the check; retrying next round')
-                else:
-                    publish(document, output)
-                    log('published height', document['height'], 'holders', document['addresses_with_balance'])
+            document = build_list(db, rpc, args.top) if sync(db, rpc, max(1, args.fetch_threads)) else None
+            if document is None:
+                if args.once:
+                    raise RuntimeError('node moved during the check, no rich list published')
+                log('node moved during the check, retrying next round')
+            else:
+                publish(document, output)
+                log('published height', document['height'], 'holders', document['addresses_with_balance'])
         except Exception as error:  # keep the service alive; the last good list stays published
             log('error:', error)
             if args.once:

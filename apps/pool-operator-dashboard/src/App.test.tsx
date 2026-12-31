@@ -155,3 +155,14 @@ describe("pool operator console", () => {
     expect(await screen.findByText("pool ready")).toBeVisible();
   });
 });
+
+it("Retry restores controls after a transient initial connection failure", async () => {
+  const mock = installFetchMock();
+  mock.mockRejectedValueOnce(new Error("temporarily offline"));
+  render(<App />);
+  await userEvent.setup().click(await screen.findByRole("button", { name: "Retry" }));
+  const stop = await screen.findByRole("button", { name: "Stop gracefully" });
+  const initCalls = mock.mock.calls.filter(([url]) => String(url).endsWith("/session")).length;
+  expect(initCalls).toBe(2);
+  expect(stop).toBeEnabled();
+});

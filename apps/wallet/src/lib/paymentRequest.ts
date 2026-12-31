@@ -60,7 +60,12 @@ function decodeText(value: string): string | null {
 export function parsePaymentLink(text: string): PaymentRequest | PaymentLinkError | null {
   const trimmed = text.trim();
   if (!looksLikePaymentLink(trimmed)) return null;
-  if (trimmed.length > LINK_MAX) return { error: "This payment link is too long." };
+  // A full-length label or message can use nine URL characters per UTF-16
+  // code unit. Keep the decoded limit as well as a finite encoded limit.
+  if (trimmed.length > LINK_MAX + 2 * PAYMENT_TEXT_MAX * 8
+    || (trimmed.length > LINK_MAX && (decodeText(trimmed)?.length ?? Infinity) > LINK_MAX)) {
+    return { error: "This payment link is too long." };
+  }
 
   const body = trimmed.slice(PAYMENT_LINK_SCHEME.length + 1).replace(/^\/\//, "");
   const query = body.indexOf("?");

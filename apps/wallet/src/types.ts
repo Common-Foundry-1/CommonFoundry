@@ -207,6 +207,7 @@ export interface WalletSnapshot {
     bytes: number;
   };
   history_limit: number;
+  history_scanning?: boolean;
   history: WalletHistoryEntry[];
 }
 

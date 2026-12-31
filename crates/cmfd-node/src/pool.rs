@@ -3102,6 +3102,11 @@ struct ShareVerificationGate {
 struct ShareVerificationState {
     active: usize,
     waiting: usize,
+    // FIFO tickets for waiters. Only the front ticket may take a free
+    // slot, so a 50 ms poll timeout cannot let a later arrival jump
+    // ahead of an earlier one.
+    queue: std::collections::VecDeque<u64>,
+    next_ticket: u64,
 }
 
 impl ShareVerificationGate {
@@ -3128,22 +3133,31 @@ impl ShareVerificationGate {
             .state
             .lock()
             .map_err(|_| PoolError::SharedStatePoisoned)?;
-        if state.active < self.max_active {
+        if state.active < self.max_active && state.queue.is_empty() {
             state.active += 1;
             return Ok(Some(ShareVerificationPermit { gate: self }));
         }
         if state.waiting >= self.max_waiting {
             return Ok(None);
         }
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.saturating_add(1);
+        state.queue.push_back(ticket);
         state.waiting += 1;
         let deadline = checked_pool_deadline(Instant::now(), POOL_SHARE_VERIFICATION_WAIT)?;
+        let mut leave = |state: &mut ShareVerificationState| {
+            state.queue.retain(|queued| *queued != ticket);
+            state.waiting = state.waiting.saturating_sub(1);
+            self.ready.notify_all();
+        };
         loop {
             if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
-                state.waiting -= 1;
+                leave(&mut state);
                 return Ok(None);
             }
-            if state.active < self.max_active {
-                state.waiting -= 1;
+            if state.queue.front() == Some(&ticket) && state.active < self.max_active {
+                state.queue.pop_front();
+                state.waiting = state.waiting.saturating_sub(1);
                 state.active += 1;
                 return Ok(Some(ShareVerificationPermit { gate: self }));
             }
@@ -3163,7 +3177,7 @@ impl ShareVerificationGate {
                     .lock()
                     .map_err(|_| PoolError::SharedStatePoisoned)?;
                 if !keep_waiting {
-                    state.waiting -= 1;
+                    leave(&mut state);
                     return Ok(None);
                 }
             }
@@ -3183,7 +3197,7 @@ impl Drop for ShareVerificationPermit<'_> {
     fn drop(&mut self) {
         if let Ok(mut state) = self.gate.state.lock() {
             state.active = state.active.saturating_sub(1);
-            self.gate.ready.notify_one();
+            self.gate.ready.notify_all();
         }
     }
 }
@@ -8594,6 +8608,46 @@ mod tests {
         let state = gate.state.lock().unwrap();
         assert_eq!(state.active, 0);
         assert_eq!(state.waiting, 0);
+    }
+
+    #[test]
+    fn share_verification_waiters_are_served_in_arrival_order() {
+        let gate = Arc::new(ShareVerificationGate::new(1, 8));
+        let stop = Arc::new(AtomicBool::new(false));
+        let held = gate.acquire(&stop).unwrap().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut handles = Vec::new();
+        for id in 0..3_u64 {
+            let g = Arc::clone(&gate);
+            let st = Arc::clone(&stop);
+            let sender = tx.clone();
+            handles.push(thread::spawn(move || {
+                let permit = g.acquire(&st).unwrap();
+                sender.send((id, permit.is_some())).unwrap();
+                // Hold briefly so the next waiter cannot race past.
+                thread::sleep(Duration::from_millis(10));
+            }));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while gate.state.lock().unwrap().waiting != (id + 1) as usize
+                && Instant::now() < deadline
+            {
+                thread::yield_now();
+            }
+            assert_eq!(gate.state.lock().unwrap().waiting, (id + 1) as usize);
+        }
+        drop(held);
+        let mut order = Vec::new();
+        for _ in 0..3 {
+            let (id, granted) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(granted);
+            order.push(id);
+        }
+        assert_eq!(order, vec![0, 1, 2]);
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let state = gate.state.lock().unwrap();
+        assert_eq!((state.active, state.waiting), (0, 0));
     }
 
     #[test]

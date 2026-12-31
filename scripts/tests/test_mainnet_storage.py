@@ -23,6 +23,25 @@ class StorageReadinessTests(unittest.TestCase):
         values.update(overrides)
         return storage.forecast(**values)
 
+    def test_compact_transition_preserves_startup_reserve(self):
+        legacy = self.defaults()
+        before = self.defaults(next_height=67_534)
+        compact = self.defaults(next_height=67_535)
+        self.assertEqual(before["proof_only_bytes_per_day_at_target_spacing"], 12_025_320 + 1439 * 6_100_000)
+        self.assertEqual(compact["proof_only_bytes_per_day_at_target_spacing"], 8_784_000_000)
+        self.assertEqual(before["proof_only_bytes_over_horizon"], 12_025_320 + (30 * 1440 - 1) * 6_100_000)
+        self.assertEqual(compact["proof_only_bytes_over_horizon"], 30 * 8_784_000_000)
+        for result in (before, compact):
+            self.assertTrue(result["pruning_available"])
+            self.assertFalse(result["pruning_assumed"])
+            self.assertEqual(result["pruning_minimum_keep_blocks"], 288)
+            for key in legacy:
+                if "reserve" in key or "scenario" in key:
+                    self.assertEqual(result[key], legacy[key])
+        for height in (0, -1, True, 1.5):
+            with self.assertRaises(ValueError):
+                self.defaults(next_height=height)
+
     def test_current_seed_size_is_not_a_thirty_day_storage_plan(self):
         result = self.defaults()
         self.assertEqual(result["proof_only_bytes_per_day_at_target_spacing"], 17_316_460_800)

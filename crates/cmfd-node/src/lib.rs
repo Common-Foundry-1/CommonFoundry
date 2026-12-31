@@ -41,7 +41,6 @@ use cmfd_proof_worker::{
     PersistentVerifierWorker, ProofWorkerError, VerifierWorkerConfig, VerifierWorkerError,
 };
 pub use cmfd_proof_worker::{ProductionV3VerifierArtifacts, ProductionV3VerifierRecord};
-use fs2::FileExt;
 use k256::schnorr::{SigningKey, VerifyingKey};
 use primitive_types::U512;
 use serde::{Deserialize, Serialize};
@@ -109,6 +108,7 @@ mod lock_floor_tests;
 #[cfg(test)]
 mod lock_rpc_tests;
 pub mod lock_signer;
+pub mod locked_file;
 pub use lock_floor::{
     BlockLocksStatus, LockSignerStatus, LockedBlockStatus, set_trial_block_locks,
 };
@@ -142,6 +142,7 @@ mod rpc_host_guard_tests;
 pub mod seed_peers;
 pub mod startup_progress;
 pub use history_scrub::{HistoryScrub, spawn_history_scrub};
+use locked_file::LockedFile;
 use pruning::StoredBlock;
 pub use pruning::{
     MIN_PRUNE_KEEP_BLOCKS, PRUNE_CHECK_INTERVAL, PruneReport, PrunerHandle, prune_shared_node,
@@ -3667,6 +3668,9 @@ pub struct WalletSnapshot {
     pub available_height: Option<u64>,
     pub mempool: WalletMempoolStatus,
     pub history_limit: usize,
+    /// Background history progress for the desktop catch-up view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_scanning: Option<bool>,
     pub history: Vec<WalletHistoryEntry>,
 }
 
@@ -3747,7 +3751,7 @@ pub struct DevMineResult {
 }
 
 struct DataDirLock {
-    _file: File,
+    _file: LockedFile,
 }
 
 impl DataDirLock {
@@ -3760,27 +3764,28 @@ impl DataDirLock {
         }
         let path = data_dir.join(LOCK_FILE);
         let lock_file_existed = path.exists();
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&path)
             .map_err(|source| io_error("open data-directory lock file", &path, source))?;
-        if let Err(source) = FileExt::try_lock_exclusive(&file) {
+        let file = LockedFile::try_lock(file).map_err(|source| {
             let expected = fs2::lock_contended_error();
             let contended = match (source.raw_os_error(), expected.raw_os_error()) {
                 (Some(actual), Some(expected)) => actual == expected,
                 _ => source.kind() == expected.kind(),
             };
             if contended {
-                return Err(NodeError::DataDirLocked(path));
+                NodeError::DataDirLocked(path.clone())
+            } else {
+                io_error("lock data directory", &path, source)
             }
-            return Err(io_error("lock data directory", &path, source));
-        }
+        })?;
         file.set_len(0)
             .map_err(|source| io_error("refresh lock file", &path, source))?;
-        writeln!(&mut file, "pid={}", std::process::id())
+        writeln!(&*file, "pid={}", std::process::id())
             .map_err(|source| io_error("write lock file", &path, source))?;
         file.sync_all()
             .map_err(|source| io_error("sync lock file", &path, source))?;
@@ -6940,6 +6945,9 @@ impl Node {
                 bytes: self.mempool_bytes,
             },
             history_limit: MAX_WALLET_HISTORY,
+            history_scanning: self
+                .wallet_catch_up()
+                .map(|_| self.wallet_history_scan.is_some()),
             history,
         })
     }
@@ -6996,26 +7004,53 @@ impl Node {
         Ok((transaction, plan.change_atoms))
     }
 
-    /// Pool payments must also exclude inputs of journaled payments that are
-    /// not currently in the mempool (including held signed transactions).
-    pub(crate) fn prepare_pool_wallet_payment(
+    /// Plans a pool payment without signing it. Pool payments must also
+    /// exclude inputs of journaled payments that are not currently in the
+    /// mempool (including held signed transactions).
+    pub(crate) fn plan_pool_wallet_payment(
         &self,
         recipient: [u8; 32],
         amount: u64,
         fee_burned: u64,
         reserved: &HashSet<OutPoint>,
-    ) -> Result<(Transaction, u64), NodeError> {
+    ) -> Result<WalletPaymentPlan, NodeError> {
         let destination = self.wallet_destination();
-        let plan = self.plan_wallet_payment_for_destinations(
+        self.plan_wallet_payment_for_destinations(
             recipient,
             amount,
             fee_burned,
             &[destination],
             destination,
             reserved,
-        )?;
-        let transaction = self.sign_wallet_payment_plan(&plan, false)?;
-        Ok((transaction, plan.change_atoms))
+        )
+    }
+
+    /// How many inputs a new payment may have to fit the next block beside the
+    /// mempool, as [`Self::submit_transaction`] requires.
+    pub(crate) fn next_block_input_room(&self) -> usize {
+        if self.mempool.len() >= MAX_MEMPOOL_TRANSACTIONS {
+            return 0;
+        }
+        let checks: usize = self
+            .mempool
+            .values()
+            .flat_map(|entry| &entry.transaction.inputs)
+            .map(|input| match input.witness {
+                InputWitness::InferenceSettlement { .. } => 2,
+                _ => 1,
+            })
+            .sum();
+        MAX_BLOCK_SIGNATURE_CHECKS.saturating_sub(checks)
+    }
+
+    /// The most one pool payment can carry now, its fee included: the largest
+    /// spendable coins, as many as one transaction may spend.
+    pub(crate) fn pool_payment_capacity(
+        &self,
+        reserved: &HashSet<OutPoint>,
+    ) -> Result<u64, NodeError> {
+        let coins = self.wallet_coins(&HashSet::from([self.wallet_destination()]), reserved)?;
+        Ok(select_send_utxos(coins.spendable, u64::MAX)?.selected_value)
     }
 
     /// Selects inputs and fixes the exact payment semantics without using the
@@ -7060,6 +7095,43 @@ impl Node {
         )
     }
 
+    /// The unreserved coins locked to `destinations`, by whether a payment may
+    /// spend them now.
+    fn wallet_coins(
+        &self,
+        destinations: &HashSet<[u8; 32]>,
+        additional_reserved: &HashSet<OutPoint>,
+    ) -> Result<WalletCoins, NodeError> {
+        let mut reserved = self.wallet_reserved_inputs();
+        reserved.extend(additional_reserved);
+        let verifying_coin = self.wallet_coin_check();
+        let mut spendable = Vec::new();
+        let mut immature = 0_u64;
+        let mut verifying = 0_u64;
+        for (outpoint, output) in self.state.utxos().iter() {
+            let OutputLock::Key(public_key) = output.lock else {
+                continue;
+            };
+            if !destinations.contains(&public_key) {
+                continue;
+            }
+            if self.state.next_height() < output.spendable_height {
+                immature = checked_wallet_add(immature, output.value)?;
+            } else if reserved.contains(outpoint) {
+                continue;
+            } else if verifying_coin(outpoint, public_key) {
+                verifying = checked_wallet_add(verifying, output.value)?;
+            } else {
+                spendable.push((*outpoint, output.value));
+            }
+        }
+        Ok(WalletCoins {
+            spendable,
+            immature,
+            verifying,
+        })
+    }
+
     fn plan_wallet_payment_for_destinations(
         &self,
         recipient: [u8; 32],
@@ -7094,30 +7166,12 @@ impl Node {
         let required = amount
             .checked_add(fee_burned)
             .ok_or(NodeError::WalletAmountOverflow)?;
-        let mut reserved = self.wallet_reserved_inputs();
-        reserved.extend(additional_reserved);
-        let verifying_coin = self.wallet_coin_check();
-        let mut candidates = Vec::new();
-        let mut immature = 0_u64;
-        let mut verifying = 0_u64;
-        for (outpoint, output) in self.state.utxos().iter() {
-            let OutputLock::Key(public_key) = output.lock else {
-                continue;
-            };
-            if !destinations.contains(&public_key) {
-                continue;
-            }
-            if self.state.next_height() < output.spendable_height {
-                immature = checked_wallet_add(immature, output.value)?;
-            } else if reserved.contains(outpoint) {
-                continue;
-            } else if verifying_coin(outpoint, public_key) {
-                verifying = checked_wallet_add(verifying, output.value)?;
-            } else {
-                candidates.push((*outpoint, output.value));
-            }
-        }
-        let selection = select_send_utxos(candidates, required)?;
+        let WalletCoins {
+            spendable,
+            immature,
+            verifying,
+        } = self.wallet_coins(&destinations, additional_reserved)?;
+        let selection = select_send_utxos(spendable, required)?;
         let available = selection.available;
         let selected = selection.outpoints;
         let selected_value = selection.selected_value;
@@ -9978,6 +10032,12 @@ struct WalletCoinSelection {
     outpoints: Vec<OutPoint>,
     selected_value: u64,
     available: u64,
+}
+
+struct WalletCoins {
+    spendable: Vec<(OutPoint, u64)>,
+    immature: u64,
+    verifying: u64,
 }
 
 fn select_send_utxos(
@@ -19612,6 +19672,20 @@ mod tests {
         assert!(path.join(LOCK_FILE).exists());
         drop(Node::open(&path).unwrap());
         assert!(path.join(LOCK_FILE).exists());
+        clean_test_dir(&path);
+    }
+
+    #[test]
+    fn releasing_the_data_directory_lock_does_not_wait_for_copies_of_its_handle() {
+        let path = test_dir("lock-copied-handle");
+        clean_test_dir(&path);
+        let node = Node::open(&path).unwrap();
+        // What a child process being started holds until its exec.
+        let copy = node._lock._file.try_clone().unwrap();
+        drop(node);
+
+        drop(Node::open(&path).unwrap());
+        drop(copy);
         clean_test_dir(&path);
     }
 

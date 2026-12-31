@@ -117,7 +117,7 @@ const POOL_WORK_RATE_FRESHNESS: Duration = Duration::from_secs(120);
 const POOL_EARNING_HISTORY_SECONDS: u64 = 7 * 24 * 60 * 60;
 const POOL_EARNING_WINDOW_SECONDS: u64 = 24 * 60 * 60;
 const POOL_MIN_PACE_SAMPLE_SECONDS: u64 = 15 * 60;
-const POOL_SHARE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
+pub const POOL_SHARE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
 const POOL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const POOL_ACCEPT_POLL: Duration = Duration::from_millis(25);
 const POOL_SHARE_VERIFICATION_WAIT: Duration = Duration::from_secs(5);
@@ -126,8 +126,8 @@ const POOL_SHARE_BATCH_POLL: Duration = Duration::from_millis(200);
 /// A batch whose replay worker failed this quickly (a crash, not a hang) is
 /// handed to another worker once before its shares are failed.
 const POOL_SHARE_BATCH_RETRY_WINDOW: Duration = Duration::from_secs(60);
-const POOL_SHARE_RATE_BURST: u32 = 8;
-const POOL_SHARE_RATE_INTERVAL: Duration = Duration::from_millis(250);
+pub const POOL_SHARE_RATE_BURST: u32 = 8;
+pub const POOL_SHARE_RATE_INTERVAL: Duration = Duration::from_millis(250);
 const POOL_SOURCE_FAILURE_LIMIT: u32 = 4;
 const POOL_SOURCE_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const POOL_SOURCE_BAN_DURATION: Duration = Duration::from_secs(60);
@@ -182,6 +182,8 @@ pub enum PoolError {
     ProductionV4Unsupported,
     #[error("Production V4 share replay failed: {0}")]
     ProductionV4Replay(String),
+    #[error("Production V4 search batch of {0} failed the known-answer check")]
+    ProductionV4SearchMismatch(u32),
     #[error("Production V4 replay returned a chain-winning share without its consensus proof")]
     ProductionV4ChainProofMissing,
     #[error("Production V4 replay returned a proof whose work digest does not match its replay")]

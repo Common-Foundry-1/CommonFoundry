@@ -567,6 +567,12 @@ void launch_config(const LayerArgs& args) {
     const int blocks = PERSIST ? std::min(tiles, resident) : tiles;
     LayerArgs launch = args;
     launch.tile_counters = counters;
+    if (PERSIST && args.layer == 0) {
+        // Layer 383 clears counter 0 for the next batch, but a CANCEL can
+        // stop the batch before layer 383 runs. Clear counter 0 here so
+        // the next batch never starts from a stale ticket count.
+        cuda_check(cudaMemsetAsync(counters, 0, sizeof(uint32_t)), "clear fused layer 0 counter");
+    }
     kernel<<<blocks, C::kThreads, C::kSmemBytes>>>(launch);
 }
 

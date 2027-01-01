@@ -602,6 +602,11 @@ bool launch_config(const LayerArgs& args) {
     const int tiles = tiles_m * static_cast<int>(DIM / BN);
     LayerArgs launch = args;
     launch.tile_counters = counters;
+    if (!CHAIN && args.layer == 0) {
+        // As in the fused launcher: a CANCEL can skip layer 383, which is
+        // what clears counter 0, so clear it before layer 0 itself.
+        cuda_check(cudaMemsetAsync(counters, 0, sizeof(uint32_t)), "clear wide layer 0 counter");
+    }
     if (CHAIN) {
         // finished-tile counts per [layer][row block] (launch_all_layers bounds the row blocks)
         constexpr int max_tiles_m = CHAIN_ROW_BLOCKS;

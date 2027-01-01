@@ -107,9 +107,9 @@ time. On an RTX 4090 the default is configuration 18, the same tile with all
 layers of a nine-lane group in one cooperative launch. A refused launch
 runs configuration 17 layer by layer. With either wide
 configuration a batch or lane group that is not a multiple of three runs
-configuration 13, which the self-check covers as well. The pool miner
-[calibrates batch size](../../docs/production-v4-pool-miner.md#automatic-batch-sizing-in-the-source-build)
-at startup unless a fixed size is specified.
+configuration 13, which the self-check covers as well. The pool miner uses a fixed batch size of 33 by default. The
+[automatic batch-size scan](../../docs/production-v4-pool-miner.md#automatic-batch-sizing-in-the-source-build)
+only runs when `--batch-size auto` is passed explicitly.
 
 Native SM75 builds use configuration 19 by default on Tesla T10. Other
 SM75 boards can opt in with `CMFD_FUSED=19`. It packs the resident weights

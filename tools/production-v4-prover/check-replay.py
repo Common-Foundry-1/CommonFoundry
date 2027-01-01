@@ -50,6 +50,37 @@ class Worker:
         self.wait("CMFD_V4_REPLAY_DONE")
         return time.time() - started
 
+    def run_digest(self, count, coefficients, challenges, prefix):
+        self.process.stdin.write(
+            "\t".join(["RUNBATCHDIGEST", str(count), coefficients, prefix, challenges]) + "\n")
+        self.process.stdin.flush()
+        self.wait("CMFD_V4_REPLAY_DONE")
+        with open(prefix + "-final-digest.bin", "rb") as handle:
+            data = handle.read()
+        if len(data) != count * 32:
+            sys.exit(f"digest file has {len(data)} bytes, expected {count * 32}")
+        return [hashlib.sha256(data[i * 32:(i + 1) * 32]).hexdigest()
+                for i in range(count)]
+
+    def run_cancel(self, count, coefficients, challenges, prefix):
+        # Answer the first search checkpoint with CANCEL; the worker must
+        # stop the batch instead of finishing it.
+        self.process.stdin.write(
+            "\t".join(["RUNBATCHDIGESTPOLL", str(count), coefficients, prefix, challenges]) + "\n")
+        self.process.stdin.flush()
+        for line in self.process.stdout:
+            line = line.rstrip("\n")
+            if line == "CMFD_V4_SEARCH_POLL":
+                self.process.stdin.write("CANCEL\n")
+                self.process.stdin.flush()
+                break
+        else:
+            sys.exit("worker stopped before a search poll")
+        for line in self.process.stdout:
+            if line.rstrip("\n") == "CMFD_V4_SEARCH_CANCELLED":
+                return
+        sys.exit("worker stopped after CANCEL without CMFD_V4_SEARCH_CANCELLED")
+
     def close(self):
         self.process.stdin.write("QUIT\n")
         self.process.stdin.flush()
@@ -90,6 +121,27 @@ def check(label, path, bank, lanes, scratch):
             hashes += lane_hashes(prefix + "-final-activation.bin", len(chunk))
         result["batch"][size] = hashes
         result["speed"][f"batch {size}"] = len(lanes) / seconds
+    # Digest batches (RUNBATCHDIGEST) hash every lane on the GPU; compare
+    # them at the default size and at the range edges.
+    result["digest"] = {}
+    challenges = os.path.join(scratch, "ch.bin")
+    for size in (1, 33, 64):
+        chunk = lanes[:size]
+        with open(coefficients, "wb") as handle:
+            handle.write(b"".join(chunk))
+        with open(challenges, "wb") as handle:
+            handle.write(b"".join(bytes([i % 256]) * 32 for i in range(size)))
+        result["digest"][size] = worker.run_digest(size, coefficients, challenges, prefix)
+    # A CANCEL must not poison the next batch: run a cancelled batch, then
+    # a full batch and compare it with the pre-cancel reference.
+    chunk = lanes[:33]
+    with open(coefficients, "wb") as handle:
+        handle.write(b"".join(chunk))
+    with open(challenges, "wb") as handle:
+        handle.write(b"".join(bytes([i % 256]) * 32 for i in range(33)))
+    worker.run_cancel(33, coefficients, challenges, prefix)
+    worker.run(["RUNBATCH", "33", coefficients, prefix])
+    result["after_cancel"] = lane_hashes(prefix + "-final-activation.bin", 33)
     with open(coefficients, "wb") as handle:
         handle.write(lanes[0])
     worker.run(["RUN", "full", coefficients, prefix])
@@ -136,10 +188,14 @@ def main():
             problems.append(f"batch {size}")
     if new["full"] != old["full"]:
         problems.append("full replay")
+    if new["digest"] != old["digest"]:
+        problems.append("digest batches")
+    if new["after_cancel"] != old["after_cancel"] or new["after_cancel"] != reference[:33]:
+        problems.append("batch after CANCEL")
     if problems:
         print("RESULT: DIFFERENT on " + ", ".join(problems) + " - do not use the new worker; please send us this output")
         sys.exit(1)
-    print("RESULT: IDENTICAL - one at a time, every batch size and the full replay match byte for byte")
+    print("RESULT: IDENTICAL - one at a time, every batch size, digest batches, batch after CANCEL and the full replay match byte for byte")
 
 
 if __name__ == "__main__":

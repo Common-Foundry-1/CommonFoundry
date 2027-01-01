@@ -30,7 +30,6 @@ use cmfd_consensus::{
     ForgeMatrixV2AcceleratorBatch, ForgeMatrixV2AcceleratorModel, ForgeMatrixV2Error, OutPoint,
     OutputLock, PowError, Transaction, block_work, v2_reference_for_network,
 };
-use fs2::FileExt;
 use k256::schnorr::{
     Signature, SigningKey, VerifyingKey,
     signature::{Signer, Verifier},
@@ -49,10 +48,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::honest_work::PoolReplayResult;
+use crate::locked_file::LockedFile;
 use crate::{
     COMPILED_NETWORK_PROFILE, MAX_MINING_SEARCH_ATTEMPTS, MiningJob, NetworkProfile, Node,
-    NodeError, ProofProfile, TransactionLocation, TransactionLookup, submit_shared_tip_block,
-    unix_time_seconds,
+    NodeError, ProofProfile, TransactionLocation, TransactionLookup, WalletPaymentPlan,
+    submit_shared_tip_block, unix_time_seconds,
 };
 
 pub const POOL_PROTOCOL_VERSION: u16 = 2;
@@ -142,6 +142,14 @@ const LEGACY_POOL_LEDGER_FORMAT_VERSION: u16 = 1;
 const LEGACY_POOL_LEDGER_FILE_PREFIX: &str = "pool-ledger-v1";
 const LEGACY_POOL_LEDGER_CHECKSUM_DOMAIN: &str = "CMFD/POOL/LEDGER/V1";
 const POOL_MAX_PAYOUTS_PER_TIP: usize = 16;
+/// No new payment is made that brings the inputs of the pool's unconfirmed
+/// payments above this: half of what one block may verify, which also bounds
+/// the mempool of every node. The rest stays free for everybody else's
+/// transactions.
+const POOL_MAX_UNCONFIRMED_PAYOUT_INPUTS: usize = cmfd_consensus::MAX_BLOCK_SIGNATURE_CHECKS / 2;
+/// A part of a balance that the wallet cannot cover is paid only when it is
+/// worth this many payout fees.
+const POOL_SHORT_PART_MIN_FEES: u64 = 100;
 const POOL_LEDGER_GUARD_FILE: &str = "pool-ledger-payout-guard-v1.json";
 /// Settled block and payment records this many blocks deep leave the live
 /// ledger for the append-only archive. Rewards distribute at
@@ -784,6 +792,9 @@ pub struct PoolDashboardWorkerStats {
 #[serde(deny_unknown_fields)]
 pub struct PoolDashboardSnapshot {
     pub generated_at_unix_seconds: u64,
+    /// All confirmed and settled payouts before the public row limits.
+    #[serde(default)]
+    pub confirmed_payout_atoms: Option<u64>,
     pub network_name: String,
     pub network_short_name: String,
     pub network_notice: String,
@@ -1406,10 +1417,27 @@ struct DurableLedger {
     writer: Mutex<()>,
     store: Option<LedgerStore>,
     faulted: AtomicBool,
+    /// Pool blocks whose submission to the node is under way: the ledger holds
+    /// them as pending although the node does not know them yet.
+    submitting: Mutex<HashSet<[u8; 32]>>,
     #[cfg(test)]
     persist_count: AtomicU64,
     #[cfg(test)]
     persist_delay_millis: AtomicU64,
+}
+
+/// Keeps a pool block marked as being submitted until dropped.
+struct PoolBlockSubmission<'a> {
+    ledger: &'a DurableLedger,
+    block_id: [u8; 32],
+}
+
+impl Drop for PoolBlockSubmission<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut submitting) = self.ledger.submitting.lock() {
+            submitting.remove(&self.block_id);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1434,7 +1462,7 @@ struct LedgerStore {
     /// Snapshot slot for the next write: never the slot that holds the latest
     /// durable snapshot.
     next_slot: AtomicU8,
-    _lock: std::fs::File,
+    _lock: LockedFile,
 }
 
 #[derive(Debug, Serialize)]
@@ -1486,7 +1514,7 @@ pub fn rebind_pool_ledger_fingerprint(
         .read(true)
         .write(true)
         .open(source_directory.join("pool-ledger.lock"))?;
-    FileExt::try_lock_exclusive(&lock).map_err(|error| {
+    let lock = LockedFile::try_lock(lock).map_err(|error| {
         let expected = fs2::lock_contended_error();
         let contended = match (error.raw_os_error(), expected.raw_os_error()) {
             (Some(actual), Some(expected)) => actual == expected,
@@ -1591,7 +1619,7 @@ pub fn rebind_pool_ledger_fingerprint(
         consensus_fingerprint: target_fingerprint,
         max_bytes,
         next_slot: AtomicU8::new(0),
-        _lock: stage_lock,
+        _lock: LockedFile::try_lock(stage_lock)?,
     };
     let target_digest = ledger_payload_checksum(
         expected_generation,
@@ -1842,17 +1870,18 @@ impl DurableLedger {
             .create(true)
             .truncate(false)
             .open(directory.join("pool-ledger.lock"))?;
-        if let Err(source) = FileExt::try_lock_exclusive(&lock) {
+        let lock = LockedFile::try_lock(lock).map_err(|source| {
             let expected = fs2::lock_contended_error();
             let contended = match (source.raw_os_error(), expected.raw_os_error()) {
                 (Some(actual), Some(expected)) => actual == expected,
                 _ => source.kind() == expected.kind(),
             };
             if contended {
-                return Err(PoolError::LedgerInUse);
+                PoolError::LedgerInUse
+            } else {
+                PoolError::Io(source)
             }
-            return Err(PoolError::Io(source));
-        }
+        })?;
         let store = LedgerStore {
             directory,
             network_id,
@@ -1882,11 +1911,32 @@ impl DurableLedger {
             writer: Mutex::new(()),
             store,
             faulted: AtomicBool::new(false),
+            submitting: Mutex::new(HashSet::new()),
             #[cfg(test)]
             persist_count: AtomicU64::new(0),
             #[cfg(test)]
             persist_delay_millis: AtomicU64::new(0),
         }
+    }
+
+    /// Marks a pool block as being submitted. Call it with the node lock held,
+    /// before the block is reserved, so no reconciliation sees the pending
+    /// block without its mark.
+    fn begin_submission(&self, block_id: [u8; 32]) -> Result<PoolBlockSubmission<'_>, PoolError> {
+        let added = self
+            .submitting
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)?
+            .insert(block_id);
+        if !added {
+            return Err(PoolError::LedgerCorrupt(
+                "pool block was reserved twice".to_owned(),
+            ));
+        }
+        Ok(PoolBlockSubmission {
+            ledger: self,
+            block_id,
+        })
     }
 
     /// Appends the retired records to the archive file. Memory-only ledgers
@@ -3408,23 +3458,23 @@ struct SharedServer {
     payout_pause: PayoutPause,
 }
 
-/// Whether pool payouts are waiting for coins in blocks this node has not
-/// finished checking, so that the wait is logged at warn once, when it
-/// starts, and at debug while it lasts. It ends when a payment can be
-/// prepared or no payout is due.
+/// Whether pool payouts are waiting, for coins or for room in a block, so that
+/// the wait is logged at warn when it starts, once more when a run pays nobody
+/// at all, and otherwise at debug. It ends with a run that leaves none waiting.
 #[derive(Debug, Default)]
-struct PayoutPause(AtomicBool);
+struct PayoutPause(AtomicU8);
 
 impl PayoutPause {
-    /// Records that payouts wait; whether this starts a pause.
-    fn begin(&self) -> bool {
-        !self.0.swap(true, Ordering::AcqRel)
+    /// Records that payouts wait, and whether that is `all` of them; whether
+    /// this is news.
+    fn begin(&self, all: bool) -> bool {
+        let level = 1 + u8::from(all);
+        self.0.fetch_max(level, Ordering::AcqRel) < level
     }
 
-    /// Records that a payment could be prepared, or that none is due: a
-    /// pause is over.
+    /// Records that a run left no payout waiting: a pause is over.
     fn end(&self) {
-        self.0.store(false, Ordering::Release);
+        self.0.store(0, Ordering::Release);
     }
 }
 
@@ -3693,6 +3743,13 @@ impl PoolDashboardSource {
                 .cmp(&left.credited_devnet_atoms)
                 .then_with(|| left.payout.cmp(&right.payout))
         });
+        let confirmed_payout_atoms = ledger.payouts.iter().try_fold(0_u64, |total, account| {
+            checked_ledger_add(
+                total,
+                account.confirmed_payout_atoms,
+                "dashboard confirmed payouts",
+            )
+        })?;
         ledger.payouts.truncate(256);
         ledger.blocks.sort_by(|left, right| {
             right
@@ -3736,6 +3793,7 @@ impl PoolDashboardSource {
             .transpose()?;
         Ok(PoolDashboardSnapshot {
             generated_at_unix_seconds,
+            confirmed_payout_atoms: Some(confirmed_payout_atoms),
             network_name: node_status.network.to_owned(),
             network_short_name: node_status.network_short_name.to_owned(),
             network_notice: node_status.network_notice.to_owned(),
@@ -4846,6 +4904,7 @@ fn process_share(
         share_target: active.wire.share_target,
         block_target: active.wire.challenge.target,
     };
+    let submission = shared.ledger.begin_submission(block_credit.block_id)?;
     reserve_pending_pool_block(
         &shared.ledger,
         session_id,
@@ -4936,6 +4995,9 @@ fn process_share(
             }
             Err(error) => {
                 log_pool_block(&active, nonce, &format!("submit_error: {error}"), None);
+                // This submission is over, so the block is removed unless the
+                // node holds it.
+                drop(submission);
                 reconcile_pool_blocks_without_funding(shared, true)?;
                 return Err(PoolError::Node(error));
             }
@@ -5396,12 +5458,22 @@ fn credit_bonus_funding(
     Ok(())
 }
 
+/// `recover_missing_pending` removes pending blocks the node does not hold,
+/// except those still being submitted. Once the node's storage has failed it
+/// removes none: a block may be in the node's log already, which only a
+/// restart shows.
 fn reconcile_pool_blocks_for_node(
     ledger: &DurableLedger,
     node: &Node,
     recover_missing_pending: bool,
     bonus_rate_bps: u16,
 ) -> Result<(), PoolError> {
+    let recover_missing_pending = recover_missing_pending && !node.storage_faulted;
+    let submitting = ledger
+        .submitting
+        .lock()
+        .map_err(|_| PoolError::SharedStatePoisoned)?
+        .clone();
     let blocks = {
         let state = ledger
             .state
@@ -5418,7 +5490,11 @@ fn reconcile_pool_blocks_for_node(
         state
             .blocks
             .iter()
-            .map(|(block_id, record)| (*block_id, record.height))
+            .map(|(block_id, record)| {
+                let submitting =
+                    record.state == PoolBlockState::Pending && submitting.contains(block_id);
+                (*block_id, record.height, submitting)
+            })
             .collect::<Vec<_>>()
     };
     if blocks.is_empty() {
@@ -5428,7 +5504,7 @@ fn reconcile_pool_blocks_for_node(
     let chain_height = node.state.next_height().saturating_sub(1);
     let updates = blocks
         .into_iter()
-        .map(|(block_id, height)| {
+        .filter_map(|(block_id, height, submitting)| {
             let (state, confirmations) = classify_pool_block(
                 node.active_chain_confirmations(block_id),
                 node.contains_block(block_id),
@@ -5436,7 +5512,12 @@ fn reconcile_pool_blocks_for_node(
                 chain_height,
                 height,
             );
-            (block_id, state, confirmations)
+            // Its submission settles a block the node does not hold yet.
+            (!submitting || state != PoolBlockState::Unknown).then_some((
+                block_id,
+                state,
+                confirmations,
+            ))
         })
         .collect::<Vec<_>>();
     let (changed, retired) = {
@@ -5745,10 +5826,9 @@ fn reconcile_pool_payouts(shared: &SharedServer, create_new: bool) -> Result<(),
                     Ok(())
                 })?;
             }
+            Err(error) if no_room_in_next_block(&error) => (),
             Err(
-                NodeError::MempoolTransactionLimit
-                | NodeError::MempoolByteLimit
-                | NodeError::MempoolInputConflict(_)
+                NodeError::MempoolInputConflict(_)
                 | NodeError::Chain(cmfd_consensus::ChainError::ImmatureInput(_)),
             ) => (),
             Err(NodeError::MempoolUnconfirmedInput(_)) => {
@@ -5762,69 +5842,72 @@ fn reconcile_pool_payouts(shared: &SharedServer, create_new: bool) -> Result<(),
                 payout_protection::missing_funding(&shared.ledger, &node, txid)?;
                 return Ok(());
             }
-            Err(error) => return Err(PoolError::Node(error)),
+            Err(error) => warn_payment_refused(txid, &error),
         }
     }
     if !create_new {
         return Ok(());
     }
 
-    for _ in 0..POOL_MAX_PAYOUTS_PER_TIP {
-        payout_protection::check_funding(&shared.ledger, &node, policy.fee_atoms)?;
-        let Some((payout, amount)) = next_payout_candidate(&shared.ledger, policy)? else {
-            // No payout waits: a pause is over.
-            shared.payout_pause.end();
-            break;
-        };
-        let reserved_inputs = shared
+    let queue = {
+        let ledger = shared
             .ledger
             .state
             .lock()
-            .map_err(|_| PoolError::SharedStatePoisoned)?
-            .payout_transactions
-            .values()
-            .filter(|record| record.state.reserves_inputs())
-            .flat_map(|record| record.transaction.inputs.iter().map(|input| input.previous))
-            .collect();
-        let (transaction, _) = match node.prepare_pool_wallet_payment(
-            payout,
-            amount,
-            policy.fee_atoms,
-            &reserved_inputs,
-        ) {
-            Ok(prepared) => {
-                shared.payout_pause.end();
-                prepared
-            }
-            Err(NodeError::WalletFundsVerifying {
-                verifying,
-                required,
-            }) => {
-                let validated_height = node.work_validated_height();
-                if shared.payout_pause.begin() {
-                    tracing::warn!(
-                        verifying,
-                        required,
-                        validated_height = ?validated_height,
-                        "pool payouts wait for coins in blocks this node has not finished checking"
-                    );
-                } else {
-                    tracing::debug!(
-                        verifying,
-                        required,
-                        validated_height = ?validated_height,
-                        "pool payouts still wait for coins in blocks this node has not finished checking"
-                    );
-                }
-                break;
-            }
-            Err(
-                NodeError::WalletFundsImmature { .. }
-                | NodeError::WalletInsufficientFunds { .. }
-                | NodeError::WalletInputLimit { .. },
-            ) => break,
-            Err(error) => return Err(PoolError::Node(error)),
+            .map_err(|_| PoolError::SharedStatePoisoned)?;
+        payout_queue(&ledger, policy.minimum_payout_atoms)?
+    };
+    let run = plan_payout_run(&node, policy, queue);
+    let mut skipped = run.iter().filter(|planned| planned.payment.is_none());
+    if let Some(first) = skipped.next() {
+        let payout = hex::encode(first.payout);
+        let count = 1 + skipped.count();
+        let all = count == run.len();
+        let reason = first.problem.as_deref().unwrap_or_default();
+        let validated_height = node.work_validated_height();
+        if shared.payout_pause.begin(all) {
+            tracing::warn!(
+                count,
+                %payout,
+                due = first.due,
+                reason,
+                ?validated_height,
+                "the pool cannot pay some payouts now; they are skipped and tried again on the next block"
+            );
+        } else {
+            tracing::debug!(
+                count,
+                %payout,
+                due = first.due,
+                reason,
+                ?validated_height,
+                "pool payouts skipped again"
+            );
+        }
+    } else {
+        shared.payout_pause.end();
+    }
+    for PlannedPayout {
+        payout,
+        due,
+        payment,
+        ..
+    } in run
+    {
+        let Some(plan) = payment else {
+            continue;
         };
+        payout_protection::check_funding(&shared.ledger, &node, policy.fee_atoms)?;
+        let amount = plan.amount_atoms;
+        let transaction = node.sign_wallet_payment_plan(&plan, false)?;
+        if amount < due {
+            tracing::info!(
+                payout = %hex::encode(payout),
+                due,
+                amount,
+                "paying a part of a pool payout; the rest follows in later payments"
+            );
+        }
         let txid = transaction.txid();
         // The chain tip the transaction is created at: it is in no block of
         // that chain.
@@ -5882,16 +5965,18 @@ fn reconcile_pool_payouts(shared: &SharedServer, create_new: bool) -> Result<(),
             Ok(_) | Err(NodeError::DuplicateMempoolTransaction(_)) => {
                 PoolPayoutTransactionState::Broadcast
             }
-            Err(
-                NodeError::MempoolTransactionLimit
-                | NodeError::MempoolByteLimit
-                | NodeError::MempoolInputConflict(_),
-            ) => PoolPayoutTransactionState::Prepared,
+            Err(NodeError::MempoolInputConflict(_)) => PoolPayoutTransactionState::Prepared,
             Err(NodeError::MempoolUnconfirmedInput(_)) => {
                 payout_protection::missing_funding(&shared.ledger, &node, txid)?;
                 PoolPayoutTransactionState::Prepared
             }
-            Err(error) => return Err(PoolError::Node(error)),
+            // The signed payment stays reserved and is sent again next time.
+            Err(error) => {
+                if !no_room_in_next_block(&error) {
+                    warn_payment_refused(txid, &error);
+                }
+                break;
+            }
         };
         if state != PoolPayoutTransactionState::Prepared {
             shared.ledger.transaction(|ledger| {
@@ -5906,29 +5991,212 @@ fn reconcile_pool_payouts(shared: &SharedServer, create_new: bool) -> Result<(),
     Ok(())
 }
 
-fn next_payout_candidate(
-    ledger: &DurableLedger,
-    policy: PoolPayoutPolicy,
-) -> Result<Option<([u8; 32], u64)>, PoolError> {
-    let ledger = ledger
-        .state
-        .lock()
-        .map_err(|_| PoolError::SharedStatePoisoned)?;
-    Ok(payout_candidates(&ledger, policy.minimum_payout_atoms)?
-        .into_iter()
-        .next())
+/// Whether the node refused a payment only because the mempool, which has to
+/// fit one block, has no room for it now.
+fn no_room_in_next_block(error: &NodeError) -> bool {
+    use cmfd_consensus::ChainError;
+    matches!(
+        error,
+        NodeError::MempoolTransactionLimit
+            | NodeError::MempoolByteLimit
+            | NodeError::Chain(
+                ChainError::BlockTransactionLimit
+                    | ChainError::BlockAggregateLimit
+                    | ChainError::BlockSignatureLimit
+            )
+    )
 }
 
-/// Every payout the automatic run would make next, in the order it makes
-/// them: unheld identities whose unreserved credit reaches the minimum, each
-/// paid its whole available amount. The offline status report lists these as
-/// a dry run.
+fn warn_payment_refused(txid: [u8; 32], error: &NodeError) {
+    tracing::warn!(
+        txid = %hex::encode(txid),
+        %error,
+        "the node refused a signed pool payment; it keeps its coins and is sent again on the next block"
+    );
+}
+
+/// What a payout run starts from.
+struct PayoutQueue {
+    /// Every payout that is due with its whole available amount, in the order
+    /// they are paid.
+    candidates: Vec<([u8; 32], u64)>,
+    /// The coins of the ledger's signed payments, which the wallet planner
+    /// must not select for another payment.
+    reserved: HashSet<OutPoint>,
+    /// The inputs new payments may spend before the unconfirmed ones confirm.
+    input_room: usize,
+}
+
+fn payout_queue(ledger: &Ledger, minimum_payout_atoms: u64) -> Result<PayoutQueue, PoolError> {
+    let held = payout_protection::holds(ledger);
+    let unconfirmed_inputs: usize = ledger
+        .payout_transactions
+        .values()
+        .filter(|record| {
+            matches!(
+                record.state,
+                PoolPayoutTransactionState::Prepared | PoolPayoutTransactionState::Broadcast
+            ) && !held.blocks(record.payout)
+        })
+        .map(|record| record.transaction.inputs.len())
+        .sum();
+    Ok(PayoutQueue {
+        candidates: payout_candidates(ledger, minimum_payout_atoms)?,
+        reserved: ledger
+            .payout_transactions
+            .values()
+            .filter(|record| record.state.reserves_inputs())
+            .flat_map(|record| record.transaction.inputs.iter().map(|input| input.previous))
+            .collect(),
+        input_room: POOL_MAX_UNCONFIRMED_PAYOUT_INPUTS.saturating_sub(unconfirmed_inputs),
+    })
+}
+
+/// One payout a run reached: its payment, or why there is none now. A payment
+/// of a part has both.
+struct PlannedPayout {
+    payout: [u8; 32],
+    due: u64,
+    payment: Option<WalletPaymentPlan>,
+    problem: Option<String>,
+}
+
+/// Plans the next automatic run, one payment for each payout in turn. A payout
+/// that has to wait, for coins or for room, is skipped and takes none of the
+/// run's places. The offline status report shows this plan for the ledger as it
+/// is, so without the payouts on hold.
+fn plan_payout_run(
+    node: &Node,
+    policy: PoolPayoutPolicy,
+    queue: PayoutQueue,
+) -> Vec<PlannedPayout> {
+    let PayoutQueue {
+        candidates,
+        mut reserved,
+        mut input_room,
+    } = queue;
+    input_room = input_room.min(node.next_block_input_room());
+    let mut run = Vec::new();
+    let mut payments = 0;
+    // A run only uses coins and room up, so where one balance had to wait, one
+    // as large after it has to wait too.
+    let mut waits_from = u64::MAX;
+    for (payout, due) in candidates {
+        if payments == POOL_MAX_PAYOUTS_PER_TIP {
+            break;
+        }
+        let mut planned = PlannedPayout {
+            payout,
+            due,
+            payment: None,
+            problem: None,
+        };
+        if due >= waits_from {
+            planned.problem = Some("a balance no larger than this one has to wait".to_owned());
+            run.push(planned);
+            continue;
+        }
+        let payment = match plan_payout(node, policy, payout, due, &reserved) {
+            Ok((payment, problem)) => {
+                planned.problem = problem;
+                payment
+            }
+            Err(error) => {
+                if lacks_spendable_coins(&error) {
+                    waits_from = due;
+                }
+                planned.problem = Some(error.to_string());
+                run.push(planned);
+                continue;
+            }
+        };
+        let inputs = &payment.transaction.inputs;
+        if inputs.len() > input_room {
+            waits_from = due;
+            planned.problem =
+                Some("it waits for room until earlier payments are confirmed".to_owned());
+            run.push(planned);
+            continue;
+        }
+        input_room -= inputs.len();
+        reserved.extend(inputs.iter().map(|input| input.previous));
+        payments += 1;
+        planned.payment = Some(payment);
+        run.push(planned);
+    }
+    run
+}
+
+fn lacks_spendable_coins(error: &NodeError) -> bool {
+    matches!(
+        error,
+        NodeError::WalletFundsImmature { .. }
+            | NodeError::WalletFundsVerifying { .. }
+            | NodeError::WalletInsufficientFunds { .. }
+            | NodeError::WalletInputLimit { .. }
+    )
+}
+
+/// Plans one payment of a balance of `due`: the whole balance, or as much as
+/// the wallet's largest spendable coins carry in one transaction after the
+/// fee, with the reason. The rest stays credited for a later run.
+fn plan_payout(
+    node: &Node,
+    policy: PoolPayoutPolicy,
+    payout: [u8; 32],
+    due: u64,
+    reserved: &HashSet<OutPoint>,
+) -> Result<(WalletPaymentPlan, Option<String>), NodeError> {
+    let fee = policy.fee_atoms;
+    let reason = match node.plan_pool_wallet_payment(payout, due, fee, reserved) {
+        Ok(plan) => return Ok((plan, None)),
+        Err(reason) if lacks_spendable_coins(&reason) => reason,
+        Err(error) => return Err(error),
+    };
+    let least = if matches!(reason, NodeError::WalletInputLimit { .. }) {
+        policy.minimum_payout_atoms
+    } else {
+        // More coins may come, so a small part is not worth its fee.
+        policy
+            .minimum_payout_atoms
+            .max(fee.saturating_mul(POOL_SHORT_PART_MIN_FEES))
+    };
+    let part = node.pool_payment_capacity(reserved)?.saturating_sub(fee);
+    if part < least {
+        return Err(reason);
+    }
+    // The rest must reach the minimum too, or it is never paid.
+    let rest_at_minimum = due.saturating_sub(policy.minimum_payout_atoms);
+    let part = if rest_at_minimum >= least {
+        part.min(rest_at_minimum)
+    } else {
+        part
+    };
+    let plan = node.plan_pool_wallet_payment(payout, part, fee, reserved)?;
+    Ok((plan, Some(format!("only a part is paid now: {reason}"))))
+}
+
+/// Every payout that is due, in the order the automatic run makes them:
+/// unheld identities whose unreserved credit reaches the minimum, with their
+/// whole available amount. The one paid longest ago comes first, and before it
+/// those without a payment in the live ledger, so each gets its turn however
+/// many are due; among equals, the smallest comes first.
 fn payout_candidates(
     ledger: &Ledger,
     minimum_payout_atoms: u64,
 ) -> Result<Vec<([u8; 32], u64)>, PoolError> {
     let totals = payout_transaction_totals(ledger)?;
     let held = payout_protection::holds(ledger);
+    // Payments that left the ledger for the archive are older than those in it.
+    let mut last_paid = HashMap::<[u8; 32], u64>::new();
+    for record in ledger.payout_transactions.values() {
+        let height = record
+            .created_at
+            .or(record.confirmed_at)
+            .map_or(0, |location| location.height);
+        let last = last_paid.entry(record.payout).or_default();
+        *last = height.max(*last);
+    }
     let mut candidates = Vec::new();
     for payout in ledger.payouts.keys().copied() {
         if held.blocks(payout) {
@@ -5943,6 +6211,8 @@ fn payout_candidates(
             candidates.push((payout, available));
         }
     }
+    candidates
+        .sort_by_key(|(payout, available)| (last_paid.get(payout).copied(), *available, *payout));
     Ok(candidates)
 }
 
@@ -6770,7 +7040,10 @@ fn record_earning_at(
     } else {
         worker
     };
-    if ledger.earning_history_started_at_unix_seconds == 0 {
+    // The clock can step back, and no credit may be older than the history.
+    if ledger.earning_history_started_at_unix_seconds == 0
+        || credited_at_unix_seconds < ledger.earning_history_started_at_unix_seconds
+    {
         ledger.earning_history_started_at_unix_seconds = credited_at_unix_seconds;
     }
     let cutoff = credited_at_unix_seconds.saturating_sub(POOL_EARNING_HISTORY_SECONDS);
@@ -7898,13 +8171,15 @@ mod tests {
     }
 
     #[test]
-    fn a_payout_pause_is_reported_once_until_a_payment_is_prepared() {
+    fn a_payout_pause_is_reported_once_until_it_ends() {
         let pause = super::PayoutPause::default();
-        assert!(pause.begin(), "the first wait starts a pause");
-        assert!(!pause.begin());
-        assert!(!pause.begin());
+        assert!(pause.begin(false), "the first wait starts a pause");
+        assert!(!pause.begin(false));
+        assert!(pause.begin(true), "nobody is paid any more");
+        assert!(!pause.begin(true));
+        assert!(!pause.begin(false));
         pause.end();
-        assert!(pause.begin(), "a wait after a payment starts another");
+        assert!(pause.begin(false), "a wait after the end starts another");
     }
 
     #[test]
@@ -7956,6 +8231,7 @@ mod tests {
 
     include!("pool_lifecycle_tests.rs");
     include!("pool_payout_protection_tests.rs");
+    include!("pool_large_payout_tests.rs");
     include!("pool_ledger_archive_tests.rs");
     include!("pool_channel_close_tests.rs");
 
@@ -11678,6 +11954,32 @@ mod tests {
         assert_eq!(covered.bonus_reserve_atoms, 903);
         assert_eq!(covered.pplns_blocks[&block_id].bonus_atoms, 97);
         validate_ledger(&covered).unwrap();
+    }
+
+    #[test]
+    fn a_credit_after_the_clock_steps_back_keeps_the_ledger_valid() {
+        let ledger = DurableLedger::open(None, [0x41; 32], [0x42; 32]).unwrap();
+        let payout = test_payout_signer().payout();
+        register_session(&ledger, 1, "miner".to_owned(), payout).unwrap();
+        credit_accepted_share(&ledger, 1, 60).unwrap();
+        // The first credit was stamped an hour ahead; the clock is right since.
+        let ahead = unix_time_seconds().unwrap() + 3_600;
+        ledger
+            .transaction(|state| {
+                state.earning_history_started_at_unix_seconds = ahead;
+                state.earning_events[0].credited_at_unix_seconds = ahead;
+                Ok(())
+            })
+            .unwrap();
+
+        credit_accepted_share(&ledger, 1, 60).unwrap();
+        let state = ledger.state.lock().unwrap();
+        validate_ledger(&state).unwrap();
+        assert_eq!(state.earning_events.len(), 2);
+        let credited_at = state.earning_events[1].credited_at_unix_seconds;
+        assert!(credited_at < ahead);
+        assert_eq!(state.earning_history_started_at_unix_seconds, credited_at);
+        assert_eq!(state.payouts[&payout].credited_devnet_atoms, 120);
     }
 
     #[test]

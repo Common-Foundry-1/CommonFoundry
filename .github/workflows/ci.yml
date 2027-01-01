@@ -210,6 +210,10 @@ jobs:
         run: cargo check --locked -p cmfd-node --bin cmfd-node --features production-rc
       - name: Check the pinned mainnet profile without warnings
         run: cargo clippy --locked -p cmfd-node --lib --tests --features production-mainnet -- -D warnings
+      - name: Build and test the mainnet pool miner
+        run: |
+          cargo clippy --locked -p cmfd-miner --all-targets --features production-mainnet -- -D warnings
+          cargo test --locked -p cmfd-miner --features production-mainnet
       - name: Report final disk use
         if: always()
         run: |

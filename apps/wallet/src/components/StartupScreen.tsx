@@ -1,4 +1,4 @@
-import brandMark from "../assets/common-foundry-mark.png";
+import brandMark from "../assets/common-foundry-mark-display.png";
 import {WalletStartupProgress} from './WalletStartupProgress';
 
 export function StartupScreen() {

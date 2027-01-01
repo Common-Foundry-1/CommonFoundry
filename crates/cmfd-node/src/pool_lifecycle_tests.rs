@@ -1143,3 +1143,243 @@ fn pool_is_finished_once_the_reconcile_thread_exits() {
         Err(PoolError::SharedStatePoisoned)
     ));
 }
+
+/// A PPLNS pool with automatic payouts on a fresh Devnet node.
+fn pending_block_pool(root: &TestRoot) -> (Arc<Mutex<Node>>, PoolServerConfig, [u8; 32]) {
+    let node = Arc::new(Mutex::new(
+        Node::open_with_profile(root.path().join("node"), crate::DEVNET_PROFILE).unwrap(),
+    ));
+    let pool_wallet = node.lock().unwrap().wallet_destination();
+    let (certificate, key, pin) = certificate(root);
+    let mut config = PoolServerConfig::devnet(
+        "127.0.0.1:0".parse().unwrap(),
+        fs::read(certificate).unwrap(),
+        fs::read(key).unwrap(),
+        pool_wallet,
+    );
+    config.ledger_directory = Some(root.path().join("ledger"));
+    config.pplns_policy = Some(PoolPplnsPolicy {
+        operator_fee_bps: 300,
+        window_shares: 2,
+    });
+    config.payout_policy = Some(PoolPayoutPolicy {
+        minimum_payout_atoms: 100,
+        fee_atoms: 1,
+    });
+    (node, config, pin)
+}
+
+/// The ledger's pool blocks, and how many PPLNS shares wait for one.
+fn pool_blocks_and_pending_shares(
+    ledger: &DurableLedger,
+) -> (Vec<([u8; 32], PoolBlockState)>, usize) {
+    let state = ledger.state.lock().unwrap();
+    assert_eq!(state.blocks.len(), state.pplns_blocks.len());
+    (
+        state
+            .blocks
+            .iter()
+            .map(|(block_id, record)| (*block_id, record.state))
+            .collect(),
+        state
+            .pplns_shares
+            .iter()
+            .filter(|share| share.pending_block_id.is_some())
+            .count(),
+    )
+}
+
+#[test]
+fn a_payout_run_keeps_a_pool_block_that_is_still_being_submitted() {
+    let root = TestRoot::new("payout-run-during-submission");
+    let (node, config, pin) = pending_block_pool(&root);
+    let server = spawn_pool_server(Arc::clone(&node), config).unwrap();
+    let mut miner = client(server.local_addr(), pin, "submitting");
+    let work = miner.current_work().unwrap();
+    let nonce = find_share(&work, true);
+
+    // Runs on the submitting thread, between the block's ledger reservation
+    // and its commit to the node, with the node lock released.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let shared = Arc::clone(&server.shared);
+    node.lock().unwrap().after_work_admission = Some(Box::new(move || {
+        let run = reconcile_pool_blocks(&shared)
+            .and_then(|()| reconcile_pool_payouts(&shared, true))
+            .map_err(|error| error.to_string());
+        sender
+            .send((run, pool_blocks_and_pending_shares(&shared.ledger)))
+            .unwrap();
+    }));
+    let submitted = miner.submit_share(work.job().job_id, nonce);
+    let (run, (blocks, pending_shares)) = receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+    run.unwrap();
+    assert_eq!(blocks.len(), 1, "the payout run removed the block");
+    assert_eq!(blocks[0].1, PoolBlockState::Pending);
+    assert_eq!(pending_shares, 1);
+
+    let accepted = submitted.unwrap();
+    assert!(accepted.accepted && accepted.block_accepted);
+    let snapshot = server.ledger_snapshot().unwrap();
+    assert_eq!(snapshot.pool_blocks, 1);
+    assert_eq!(snapshot.accepted_shares, 1);
+    assert_eq!(
+        pool_blocks_and_pending_shares(&server.shared.ledger),
+        (
+            vec![(node.lock().unwrap().state.tip(), PoolBlockState::Canonical)],
+            0
+        )
+    );
+    server.stop().unwrap();
+}
+
+#[test]
+fn a_refused_pool_block_leaves_another_miners_submission_in_the_ledger() {
+    use crate::honest_work::WorkEngineKind;
+    use crate::work_gate::test_support::{ScriptedEngine, install};
+
+    let root = TestRoot::new("refused-block-beside-submission");
+    let (node, config, pin) = pending_block_pool(&root);
+    let engine = ScriptedEngine::new(WorkEngineKind::Cpu);
+    install(&mut node.lock().unwrap(), None, Some(engine.clone()), None);
+    let server = spawn_pool_server(Arc::clone(&node), config).unwrap();
+    let mut first = client(server.local_addr(), pin, "submitting");
+    let mut second = client(server.local_addr(), pin, "refused");
+    let work = first.current_work().unwrap();
+    let job_id = work.job().job_id;
+    let nonce = find_share(&work, true);
+    let refused_nonce = find_share_from(&work, nonce + 1, true);
+    for (nonce, honest) in [(nonce, true), (refused_nonce, false)] {
+        let cmfd_consensus::BlockProof::V2Reference(proof) =
+            work.verifier.mine(&work.job().challenge, nonce, 1).unwrap()
+        else {
+            panic!("Devnet pool work carries a reference proof");
+        };
+        let mut digest = proof.final_activation_digest;
+        digest[0] ^= u8::from(!honest);
+        engine.answer_challenge(proof.challenge_digest, digest);
+    }
+
+    let (entered, submitting) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel::<()>();
+    node.lock().unwrap().after_work_admission = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        let _ = resumed.recv_timeout(Duration::from_secs(30));
+    }));
+    let submission = thread::spawn(move || first.submit_share(job_id, nonce));
+    submitting.recv_timeout(Duration::from_secs(30)).unwrap();
+    // The node refuses this block for good, which ends its session.
+    second.submit_share(job_id, refused_nonce).unwrap_err();
+    assert_eq!(engine.block_calls(), 1);
+    let (blocks, pending_shares) = pool_blocks_and_pending_shares(&server.shared.ledger);
+    resume.send(()).unwrap();
+    let submitted = submission.join().unwrap();
+    assert_eq!(blocks.len(), 1, "only the refused block leaves the ledger");
+    assert_eq!(blocks[0].1, PoolBlockState::Pending);
+    assert_eq!(pending_shares, 1);
+
+    let accepted = submitted.unwrap();
+    assert!(accepted.accepted && accepted.block_accepted);
+    assert_eq!(blocks[0].0, node.lock().unwrap().state.tip());
+    assert_eq!(server.ledger_snapshot().unwrap().pool_blocks, 1);
+    server.stop().unwrap();
+}
+
+#[test]
+fn a_pending_pool_block_nobody_submits_is_removed_while_running_and_at_start() {
+    let root = TestRoot::new("abandoned-pending-block");
+    let (node, config, _) = pending_block_pool(&root);
+    let reserve = |ledger: &DurableLedger, block_id: [u8; 32]| {
+        reserve_pending_pool_block(
+            ledger,
+            1,
+            PoolBlockCredit {
+                block_id,
+                parent: node.lock().unwrap().state.tip(),
+                height: 1,
+                miner_reward_atoms: 1_000,
+                share_target: [0xff; 32],
+                block_target: [0x3f; 32],
+            },
+            1,
+            config.pplns_policy,
+        )
+        .unwrap();
+        let (blocks, pending_shares) = pool_blocks_and_pending_shares(ledger);
+        assert_eq!(blocks, vec![(block_id, PoolBlockState::Pending)]);
+        assert_eq!(pending_shares, 1);
+    };
+    let server = spawn_pool_server(Arc::clone(&node), config.clone()).unwrap();
+    register_session(
+        &server.shared.ledger,
+        1,
+        "abandoned".to_owned(),
+        test_payout_signer().payout(),
+    )
+    .unwrap();
+    reserve(&server.shared.ledger, [0x71; 32]);
+    reconcile_pool_payouts(&server.shared, true).unwrap();
+    assert_eq!(
+        pool_blocks_and_pending_shares(&server.shared.ledger),
+        (vec![], 0)
+    );
+    reserve(&server.shared.ledger, [0x72; 32]);
+    server.stop().unwrap();
+
+    let server = spawn_pool_server(Arc::clone(&node), config.clone()).unwrap();
+    assert_eq!(
+        pool_blocks_and_pending_shares(&server.shared.ledger),
+        (vec![], 0)
+    );
+    assert_eq!(server.ledger_snapshot().unwrap().accepted_shares, 0);
+    server.stop().unwrap();
+}
+
+#[test]
+fn a_pool_block_in_flight_when_node_storage_fails_is_settled_at_restart() {
+    let root = TestRoot::new("storage-fault-during-submission");
+    let (node, config, pin) = pending_block_pool(&root);
+    let server = spawn_pool_server(Arc::clone(&node), config.clone()).unwrap();
+    let mut miner = client(server.local_addr(), pin, "submitting");
+    let work = miner.current_work().unwrap();
+    let nonce = find_share(&work, true);
+    let proof = work.verifier.mine(&work.job().challenge, nonce, 1).unwrap();
+    let job = Arc::clone(&server.shared.state.lock().unwrap().current);
+    let block = job.mining.build_block_if_chain_valid(&proof).unwrap();
+    let block = *block.unwrap();
+
+    let faulted = Arc::clone(&node);
+    node.lock().unwrap().after_work_admission = Some(Box::new(move || {
+        faulted.lock().unwrap().storage_faulted = true;
+    }));
+    miner.submit_share(work.job().job_id, nonce).unwrap_err();
+    let pending = (vec![(block.block_id(), PoolBlockState::Pending)], 1);
+    assert_eq!(
+        pool_blocks_and_pending_shares(&server.shared.ledger),
+        pending,
+        "the block may already be in the node's log"
+    );
+    reconcile_pool_blocks_for_node(&server.shared.ledger, &node.lock().unwrap(), true, 0).unwrap();
+    assert_eq!(
+        pool_blocks_and_pending_shares(&server.shared.ledger),
+        pending
+    );
+    server.stop().unwrap();
+    drop((job, node));
+
+    // The restarted node holds the block: its record had reached the log.
+    let node = Arc::new(Mutex::new(
+        Node::open_with_profile(root.path().join("node"), crate::DEVNET_PROFILE).unwrap(),
+    ));
+    let block_id = block.block_id();
+    node.lock()
+        .unwrap()
+        .submit_block(block, unix_time_seconds().unwrap())
+        .unwrap();
+    let server = spawn_pool_server(Arc::clone(&node), config).unwrap();
+    assert_eq!(
+        pool_blocks_and_pending_shares(&server.shared.ledger),
+        (vec![(block_id, PoolBlockState::Canonical)], 0)
+    );
+    assert_eq!(server.ledger_snapshot().unwrap().pool_blocks, 1);
+    server.stop().unwrap();
+}

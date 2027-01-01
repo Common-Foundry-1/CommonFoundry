@@ -21,6 +21,7 @@ use thiserror::Error;
 
 use crate::block_lock::{LOCK_VOTE_BYTES, LOCK_VOTE_SEND_SECS, LOCK_WINDOW_SECS, LockVote};
 use crate::exchange_tx_tool::{ExchangeTxError, create_key_file, destination_of, read_key_file};
+use crate::locked_file::LockedFile;
 
 /// How often the node's status is read.
 const POLL: Duration = Duration::from_secs(1);
@@ -637,7 +638,7 @@ pub struct RunningSigner {
     signer: Signer,
     /// Locked for as long as this signer runs: two programs on one record
     /// would each vote without seeing the other's votes.
-    _directory_lock: File,
+    _directory_lock: LockedFile,
 }
 
 impl RunningSigner {
@@ -663,7 +664,7 @@ impl RunningSigner {
             .create(true)
             .truncate(false)
             .open(&lock_path)
-            .and_then(|file| fs2::FileExt::try_lock_exclusive(&file).map(|()| file))
+            .and_then(LockedFile::try_lock)
             .map_err(|error| {
                 SignerError::Config(format!(
                     "could not lock `{}` (is a signer already running on this directory?): {error}",

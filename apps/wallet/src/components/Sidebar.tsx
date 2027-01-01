@@ -8,7 +8,7 @@ import {
   Pickaxe,
   Settings,
 } from "lucide-react";
-import mark from "../assets/common-foundry-mark.png";
+import mark from "../assets/common-foundry-mark-display.png";
 
 export type ViewName = "overview" | "transactions" | "contacts" | "mining" | "network" | "settings";
 

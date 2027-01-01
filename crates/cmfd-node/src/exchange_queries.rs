@@ -473,13 +473,15 @@ pub(crate) fn address_balance(node: &Node, destination: [u8; 32]) -> Result<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cmfd_consensus::wire::decode_block;
     use crate::lock_floor_tests::{add, block_time, open, votes};
-    use crate::tests::{clean_test_dir, mined_child, mined_child_with_transactions, spend_coinbase_output, test_dir};
+    use crate::tests::{
+        clean_test_dir, mined_child, mined_child_with_transactions, spend_coinbase_output, test_dir,
+    };
     use crate::{
         DEFAULT_MINING_ATTEMPTS, DEVNET_GENESIS_TIMESTAMP, DEVNET_PROFILE,
         default_miner_destination,
     };
+    use cmfd_consensus::wire::decode_block;
 
     /// The same derivation `mined_child` uses for test destinations.
     fn dev_destination(secret_byte: u8) -> [u8; 32] {
@@ -560,8 +562,12 @@ mod tests {
         node.mine_once(other, block_time(2), DEFAULT_MINING_ATTEMPTS)
             .unwrap();
         for height in 3..=12 {
-            node.mine_once(default_miner_destination(), block_time(height), DEFAULT_MINING_ATTEMPTS)
-                .unwrap();
+            node.mine_once(
+                default_miner_destination(),
+                block_time(height),
+                DEFAULT_MINING_ATTEMPTS,
+            )
+            .unwrap();
         }
         parity(&mut node, &[wallet, other]);
 
@@ -572,8 +578,12 @@ mod tests {
         // wallet's block-1 coin; mining the maturity window first keeps it
         // spendable at the replacement heights.
         for height in 13..=(12 + cmfd_consensus::COINBASE_MATURITY as u64) {
-            node.mine_once(default_miner_destination(), block_time(height), DEFAULT_MINING_ATTEMPTS)
-                .unwrap();
+            node.mine_once(
+                default_miner_destination(),
+                block_time(height),
+                DEFAULT_MINING_ATTEMPTS,
+            )
+            .unwrap();
         }
         parity(&mut node, &[wallet, other]);
         let funding_block = node.active_block_id_at_height(1).unwrap();
@@ -588,9 +598,11 @@ mod tests {
             0x74,
             vec![side_payment],
         );
-        node.submit_block(side.clone(), block_time(fork_height + 1)).unwrap();
+        node.submit_block(side.clone(), block_time(fork_height + 1))
+            .unwrap();
         let heavier = mined_child(&node, side.block_id(), block_time(fork_height + 2), 0x75);
-        node.submit_block(heavier.clone(), block_time(fork_height + 2)).unwrap();
+        node.submit_block(heavier.clone(), block_time(fork_height + 2))
+            .unwrap();
         assert_eq!(node.state.tip(), heavier.block_id());
         parity(&mut node, &[wallet, other]);
         drop(node);
@@ -605,20 +617,39 @@ mod tests {
         locked.prune_keep_blocks = Some(10);
         let lock_wallet = locked.wallet_destination();
         let lock_other = dev_destination(0x41);
-        locked.mine_once(lock_wallet, block_time(1), DEFAULT_MINING_ATTEMPTS).unwrap();
-        locked.mine_once(lock_other, block_time(2), DEFAULT_MINING_ATTEMPTS).unwrap();
+        locked
+            .mine_once(lock_wallet, block_time(1), DEFAULT_MINING_ATTEMPTS)
+            .unwrap();
+        locked
+            .mine_once(lock_other, block_time(2), DEFAULT_MINING_ATTEMPTS)
+            .unwrap();
         for height in 3..=12 {
-            locked.mine_once(default_miner_destination(), block_time(height), DEFAULT_MINING_ATTEMPTS)
+            locked
+                .mine_once(
+                    default_miner_destination(),
+                    block_time(height),
+                    DEFAULT_MINING_ATTEMPTS,
+                )
                 .unwrap();
         }
         parity(&mut locked, &[lock_wallet, lock_other]);
         let lock_fork = locked.state.next_height() - 2;
-        let locked_child = mined_child(&locked, locked.active_block_id_at_height(lock_fork).unwrap(), block_time(lock_fork + 1), 0x76);
-        locked.submit_block(locked_child.clone(), block_time(lock_fork + 1)).unwrap();
+        let locked_child = mined_child(
+            &locked,
+            locked.active_block_id_at_height(lock_fork).unwrap(),
+            block_time(lock_fork + 1),
+            0x76,
+        );
+        locked
+            .submit_block(locked_child.clone(), block_time(lock_fork + 1))
+            .unwrap();
         let locked_tip = add(&mut locked, locked_child.block_id(), 0x77);
         let votes = votes(&locked, [1, 3], lock_fork + 1, locked_child.block_id());
         locked.submit_lock_votes(&votes).unwrap();
-        assert_eq!(locked.lock_floor(), Some((lock_fork + 1, locked_child.block_id())));
+        assert_eq!(
+            locked.lock_floor(),
+            Some((lock_fork + 1, locked_child.block_id()))
+        );
         assert_eq!(locked.state.tip(), locked_tip);
         parity(&mut locked, &[lock_wallet, lock_other]);
         drop(locked);
@@ -633,13 +664,25 @@ mod tests {
         let mut pruned = Node::open_with_profile(&path2, DEVNET_PROFILE).unwrap();
         pruned.prune_keep_blocks = Some(10);
         let miner = pruned.wallet_destination();
-        pruned.mine_once(miner, block_time(1), DEFAULT_MINING_ATTEMPTS).unwrap();
+        pruned
+            .mine_once(miner, block_time(1), DEFAULT_MINING_ATTEMPTS)
+            .unwrap();
         for _ in 0..cmfd_consensus::COINBASE_MATURITY {
-            pruned.mine_once(miner, block_time(pruned.state.next_height()), DEFAULT_MINING_ATTEMPTS)
+            pruned
+                .mine_once(
+                    miner,
+                    block_time(pruned.state.next_height()),
+                    DEFAULT_MINING_ATTEMPTS,
+                )
                 .unwrap();
         }
         while pruned.state.next_height() - 1 < 140 {
-            pruned.mine_once(miner, block_time(pruned.state.next_height()), DEFAULT_MINING_ATTEMPTS)
+            pruned
+                .mine_once(
+                    miner,
+                    block_time(pruned.state.next_height()),
+                    DEFAULT_MINING_ATTEMPTS,
+                )
                 .unwrap();
         }
         parity(&mut pruned, &[miner]);
@@ -659,6 +702,30 @@ mod tests {
     }
 
     /// Compares every indexed-address answer against a full coin-set scan.
+    /// Indexed answers must match the full coin-set scan after every one
+    /// of 128 tip changes, not just at the end of a run.
+    #[test]
+    fn address_index_tracks_the_coin_set_across_128_tip_changes() {
+        let path = test_dir("indexed-address-tip-changes");
+        clean_test_dir(&path);
+        let mut node = Node::open_with_profile(&path, DEVNET_PROFILE).unwrap();
+        let wallet = node.wallet_destination();
+        let other = dev_destination(0x41);
+        let empty = [0; 32];
+        for height in 1..=128_u64 {
+            let destination = match height % 3 {
+                0 => wallet,
+                1 => other,
+                _ => default_miner_destination(),
+            };
+            node.mine_once(destination, block_time(height), DEFAULT_MINING_ATTEMPTS)
+                .unwrap();
+            parity(&mut node, &[wallet, other, empty]);
+        }
+        drop(node);
+        clean_test_dir(&path);
+    }
+
     fn parity(node: &mut Node, addresses: &[[u8; 32]]) {
         for &address in addresses {
             let outputs: Vec<_> = node

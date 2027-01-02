@@ -28,7 +28,7 @@ MAX_SAMPLE_AGE=45
 
 def validate_config(value,root):
     required={'wallet','pool','worker','gpus','model_dir','state_dir'}
-    if not isinstance(value,dict) or set(value)!=required: raise ValueError('invalid miner config')
+    if not isinstance(value,dict) or set(value)-{'local_source'}!=required: raise ValueError('invalid miner config')
     # cmfd-miner checks the address checksum and key; this only catches the wrong kind of value.
     if not isinstance(value['wallet'],str) or not re.fullmatch(r'[0-9a-fA-F]{64}|(?:cmfd1|CMFD1)[0-9A-Za-z]{58}',value['wallet']):
         raise ValueError('wallet template must contain your cmfd1... address or the 64-character destination public key')
@@ -43,6 +43,9 @@ def validate_config(value,root):
         raise ValueError('worker name must contain 1-24 letters, numbers, dots, underscores or hyphens')
     if not isinstance(value['gpus'],list) or len(value['gpus'])>64 or any(type(gpu)!=int or not 0<=gpu<=255 for gpu in value['gpus']) or len(set(value['gpus']))!=len(value['gpus']):
         raise ValueError('gpus must be a JSON list of distinct NVIDIA GPU indices')
+    source=value.get('local_source','')
+    if not isinstance(source,str) or source and not re.fullmatch(r'https?://[^\s/]+(/\S*)?',source,re.IGNORECASE):
+        raise ValueError('local_source must be a web address such as http://192.168.1.50:8090')
     for key in ('model_dir','state_dir'):
         path=Path(value[key])
         if not path.is_absolute() or len(path.parts)<4 or root==path.resolve() or root in path.resolve().parents:
@@ -64,8 +67,8 @@ def configure(args):
     invalid.write_text('The latest flight-sheet configuration has not validated.\n')
     raw=os.environ.get('CMFD_HIVE_OPTIONS','').strip()
     options=json.loads(raw) if raw else {}
-    if not isinstance(options,dict) or set(options)-{'worker','gpus','model_dir','state_dir'}:
-        raise ValueError('extra configuration must be a JSON object with worker, gpus, model_dir or state_dir')
+    if not isinstance(options,dict) or set(options)-{'worker','gpus','model_dir','state_dir','local_source'}:
+        raise ValueError('extra configuration must be a JSON object with worker, gpus, model_dir, state_dir or local_source')
     template=os.environ.get('CMFD_HIVE_TEMPLATE','').strip()
     wallet,separator,template_worker=template.partition('.')
     default_worker=template_worker if separator else os.environ.get('CMFD_HIVE_WORKER','worker')
@@ -73,7 +76,8 @@ def configure(args):
     value={'wallet':wallet,'pool':os.environ.get('CMFD_HIVE_URL','').strip(),
            'worker':options.get('worker',default_worker),'gpus':options.get('gpus',[]),
            'model_dir':options.get('model_dir',str(DEFAULT_DATA/'production-v4')),
-           'state_dir':options.get('state_dir',str(DEFAULT_DATA/'mainnet'))}
+           'state_dir':options.get('state_dir',str(DEFAULT_DATA/'mainnet')),
+           'local_source':options.get('local_source','')}
     validate_config(value,args.root.resolve())
     atomic_json(args.config,value)
     invalid.unlink()
@@ -155,7 +159,8 @@ def run(args):
             '--fixed-record',str(root/'FORGEMATRIX-V4-FIXED-ARTIFACT-RECORD-V1.json'),
             '--destination',config['model_dir'],'--role','pool-miner',
             '--release-base','https://downloads.commonfoundry.ai/v0.1.0-rc.1',
-            '--fallback-release-base','https://github.com/JustAResearcher/CommonFoundry-Binaries/releases/download/v0.1.0-devnet.16'])
+            '--fallback-release-base','https://github.com/JustAResearcher/CommonFoundry-Binaries/releases/download/v0.1.0-devnet.16',
+            *(['--local-source',config['local_source']] if config.get('local_source') else [])])
         phase([str(root/'cmfd-launch'),'fetch','--runtime',str(root/'cmfd-miner'),'--wait'])
         for gpu in gpus:
             scratch=Path(config['state_dir'])/'scratch'/gpu['uuid'];scratch.mkdir(parents=True,exist_ok=True)

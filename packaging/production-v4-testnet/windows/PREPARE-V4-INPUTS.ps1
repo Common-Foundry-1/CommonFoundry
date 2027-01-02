@@ -6,6 +6,7 @@ param(
     [string]$Destination = (Join-Path $PSScriptRoot 'inputs'),
     [string]$ReleaseBase = 'https://downloads.commonfoundry.ai/v0.1.0-rc.1',
     [string]$FallbackReleaseBase = 'https://github.com/JustAResearcher/CommonFoundry-Binaries/releases/download/v0.1.0-rc.1',
+    [string]$LocalSource = $env:CMFD_LOCAL_SOURCE,
     [ValidateRange(1, 16)]
     [int]$DownloadConcurrency = 16,
     [ValidateRange(0, 7200)]
@@ -14,6 +15,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+$LocalSource = $LocalSource.Trim().TrimEnd('/')
+if ($LocalSource -and $LocalSource -notmatch '^https?://[^\s/]+(/\S*)?$') {
+    throw "The local source must be a web address such as http://192.168.1.50:8090, not $LocalSource"
+}
+# A local source is asked once and directly: when it is down, the download site is next.
+# It sends files from the start, since a simple web server cannot resume them.
+$localLimits = @('--noproxy', '*', '--connect-timeout', '3', '--speed-time', '15')
 
 function Test-Identity {
     param([string]$Path, [uint64]$Bytes, [string]$Sha256)
@@ -31,6 +40,26 @@ function Test-Length {
 function Test-ReusableCacheName {
     param([string]$Name)
     return $Name.EndsWith('.row-major.codeword', [StringComparison]::Ordinal)
+}
+
+# Copies an assembled file from the local source, which can be another miner's input folder.
+# Returns 'copied' when $Partial is the authenticated file, 'parts' when the source may have
+# its parts instead, and 'no' when the download site is next.
+function Copy-WholeFile {
+    param($File, [string]$Partial)
+    Write-Host "Copying $($File.name) from the local source $LocalSource"
+    $null = & (Get-Command curl.exe -ErrorAction Stop).Source --disable --location --fail --silent @localLimits `
+        --speed-limit 1024 --output $Partial "$LocalSource/$($File.relative_path)"
+    $code = $LASTEXITCODE
+    $global:LASTEXITCODE = 0 # START-RUNTIME.ps1 ends with this value.
+    if ($code -eq 22) { return 'parts' } # The source answered that it does not have the file.
+    if ($code -ne 0) {
+        Write-Host "The local source did not deliver $($File.name) (curl exit $code); using the download site"
+        return 'no'
+    }
+    if (Test-Identity $Partial ([uint64]$File.bytes) ([string]$File.sha256)) { return 'copied' }
+    Write-Host "The local source has a different $($File.name); using the download site"
+    return 'no'
 }
 
 function Get-MissingPart {
@@ -93,10 +122,14 @@ function Get-PartPaths {
                 } else { [uint64]0 }
                 Write-Host "Downloading $($item.Part.name) ($existingBytes of $($item.Part.bytes) bytes already present)"
                 $job = Start-Job -ScriptBlock {
-                    param($CurlPath, $UrlList, $Output, [uint64]$ExpectedBytes, [string]$ExpectedSha256)
+                    param($CurlPath, $UrlList, $Output, [uint64]$ExpectedBytes, [string]$ExpectedSha256, [string]$LocalSource, [string[]]$LocalLimits)
                     $downloaded = $false
                     $lastFailure = 'no source authenticated'
                     foreach ($url in @($UrlList -split "`n")) {
+                        $local = $LocalSource -and $url.StartsWith("$LocalSource/")
+                        $limits = if ($local) { $LocalLimits } else {
+                            @('--retry', '5', '--retry-delay', '3', '--connect-timeout', '30', '--speed-time', '30', '--continue-at', '-')
+                        }
                         for ($attempt = 0; $attempt -lt 2; $attempt++) {
                             $resumedBytes = if (Test-Path -LiteralPath $Output -PathType Leaf) {
                                 [uint64](Get-Item -LiteralPath $Output).Length
@@ -104,11 +137,16 @@ function Get-PartPaths {
                             # A recovered source failure must not remain in the
                             # job error stream and poison Receive-Job later.
                             # Exit status and content authentication decide success.
-                            $null = & $CurlPath --disable --location --fail --silent --show-error --retry 5 --retry-delay 3 `
-                                --connect-timeout 30 --speed-limit 1024 --speed-time 30 --continue-at - `
+                            $null = & $CurlPath --disable --location --fail --silent --show-error @limits `
+                                --speed-limit 1024 `
                                 --output $Output $url 2>&1
                             if ($LASTEXITCODE -ne 0) {
                                 $lastFailure = "curl exit $LASTEXITCODE"
+                                # Nothing is left to resume after a local part that is already too long.
+                                if ($local -and (Test-Path -LiteralPath $Output -PathType Leaf) -and
+                                    [uint64](Get-Item -LiteralPath $Output).Length -ge $ExpectedBytes) {
+                                    Remove-Item -LiteralPath $Output -Force -ErrorAction Stop
+                                }
                                 break
                             }
                             if ((Test-Path -LiteralPath $Output -PathType Leaf) -and
@@ -128,7 +166,7 @@ function Get-PartPaths {
                         if ($downloaded) { break }
                     }
                     if (-not $downloaded) { throw "All download sources failed authentication ($lastFailure)." }
-                } -ArgumentList $curlPath, ([string]::Join("`n", $item.Urls)), $item.Download, ([uint64]$item.Part.bytes), ([string]$item.Part.sha256)
+                } -ArgumentList $curlPath, ([string]::Join("`n", $item.Urls)), $item.Download, ([uint64]$item.Part.bytes), ([string]$item.Part.sha256), $LocalSource, $localLimits
                 $active += [pscustomobject]@{ Job = $job; Item = $item }
             }
             if ($active.Count -gt 0) {
@@ -223,9 +261,24 @@ foreach ($file in $manifest.files) {
     }
     $parent = Split-Path -Parent $output
     New-Item -ItemType Directory -Force -Path $parent | Out-Null
-    $partPaths = @(Get-PartPaths $file.parts $partDirectory @($ReleaseBase, $FallbackReleaseBase) $DownloadConcurrency)
     $partial = "$output.partial"
     Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
+    $releaseBases = @($ReleaseBase, $FallbackReleaseBase)
+    if ($LocalSource) {
+        $copy = Copy-WholeFile $file $partial
+        if ($copy -ceq 'copied') {
+            Move-Item -LiteralPath $partial -Destination $output -Force
+            foreach ($part in $file.parts) {
+                $partPath = Join-Path $partDirectory ([string]$part.name)
+                Remove-Item -LiteralPath $partPath, "$partPath.download" -Force -ErrorAction SilentlyContinue
+            }
+            Write-Host "Prepared $($file.name)"
+            continue
+        }
+        Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
+        if ($copy -ceq 'parts') { $releaseBases = @($LocalSource) + $releaseBases }
+    }
+    $partPaths = @(Get-PartPaths $file.parts $partDirectory $releaseBases $DownloadConcurrency)
     $target = [IO.File]::Open($partial, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
     $sha256 = [Security.Cryptography.IncrementalHash]::CreateHash(
         [Security.Cryptography.HashAlgorithmName]::SHA256

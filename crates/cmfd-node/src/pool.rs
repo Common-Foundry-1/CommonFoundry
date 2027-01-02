@@ -161,6 +161,10 @@ const POOL_LEDGER_LIVE_BLOCKS: usize = 100;
 const POOL_LEDGER_ARCHIVE_FILE: &str = "pool-ledger-archive-v1.jsonl";
 const POOL_LEDGER_ARCHIVE_SCHEMA: &str = "CMFD/POOL/LEDGER-ARCHIVE/V1";
 
+#[path = "pool_share_journal.rs"]
+mod share_journal;
+use share_journal::{ShareJournal, ShareRecord};
+
 #[path = "pool_payout_protection.rs"]
 mod payout_protection;
 pub use payout_protection::{
@@ -1401,8 +1405,9 @@ impl From<PayoutTransactionLocation> for TransactionLocation {
 }
 
 /// Ledger updates are applied in memory one at a time, then persisted in
-/// groups: one snapshot write covers every update applied since the previous
-/// write. `transaction` still returns only after its update is durable, and
+/// groups: one write covers every update applied since the previous one. It is
+/// a full snapshot, or an append to the share journal when the group holds
+/// nothing but shares. `transaction` still returns only after its update is durable, and
 /// readers of `state` only ever see durable snapshots, so they never wait for
 /// disk I/O.
 struct DurableLedger {
@@ -1445,12 +1450,22 @@ struct WorkingLedger {
     /// `None` when every applied update is already in `state`.
     pending: Option<Ledger>,
     applied: u64,
+    /// The shares in `pending` that are not in `state`.
+    shares: Vec<ShareRecord>,
+    /// `pending` also holds an update that is not a share.
+    needs_snapshot: bool,
 }
 
 #[derive(Default)]
 struct CommitProgress {
     persisted: u64,
     persisting: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes writing a snapshot fail on this thread, as a full disk does.
+    static SNAPSHOT_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct LedgerStore {
@@ -1462,6 +1477,8 @@ struct LedgerStore {
     /// Snapshot slot for the next write: never the slot that holds the latest
     /// durable snapshot.
     next_slot: AtomicU8,
+    /// Shares appended since the latest durable snapshot.
+    journal: Mutex<ShareJournal>,
     _lock: LockedFile,
 }
 
@@ -1532,6 +1549,7 @@ pub fn rebind_pool_ledger_fingerprint(
         consensus_fingerprint: source_fingerprint,
         max_bytes,
         next_slot: AtomicU8::new(0),
+        journal: Mutex::new(ShareJournal::default()),
         _lock: lock,
     };
     let guard_path = source_directory.join(POOL_LEDGER_GUARD_FILE);
@@ -1549,6 +1567,7 @@ pub fn rebind_pool_ledger_fingerprint(
             "protected ledger generation differs from the expected generation".into(),
         ));
     }
+    source.require_no_saved_shares()?;
     let source_path = source.slot_path(slot);
     if !fs::symlink_metadata(&source_path)?.file_type().is_file() {
         return Err(PoolError::LedgerCorrupt(
@@ -1619,6 +1638,7 @@ pub fn rebind_pool_ledger_fingerprint(
         consensus_fingerprint: target_fingerprint,
         max_bytes,
         next_slot: AtomicU8::new(0),
+        journal: Mutex::new(ShareJournal::default()),
         _lock: LockedFile::try_lock(stage_lock)?,
     };
     let target_digest = ledger_payload_checksum(
@@ -1662,7 +1682,7 @@ pub fn rebind_pool_ledger_fingerprint(
     } else {
         None
     };
-    target.write_guard(&target_stored)?;
+    target.write_guard(target_stored.generation, target_stored.payload_blake3)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1888,6 +1908,7 @@ impl DurableLedger {
             consensus_fingerprint,
             max_bytes,
             next_slot: AtomicU8::new(0),
+            journal: Mutex::new(ShareJournal::default()),
             _lock: lock,
         };
         let (mut state, loaded_slot) = store.load()?;
@@ -1895,7 +1916,11 @@ impl DurableLedger {
             loaded_slot.map_or((state.generation & 1) as u8, |slot| slot ^ 1),
             Ordering::Release,
         );
-        if state.guard_version == 0 {
+        let recovered = store.recover_shares(&mut state)?;
+        if recovered {
+            validate_ledger(&state)?;
+        }
+        if recovered || state.guard_version == 0 {
             state.guard_version = 1;
             store.persist(&state)?;
         }
@@ -1995,6 +2020,27 @@ impl DurableLedger {
         &self,
         update: impl FnOnce(&mut Ledger) -> Result<T, PoolError>,
     ) -> Result<T, PoolError> {
+        self.update(None, update)
+    }
+
+    /// Records one share; returns its session once the share is durable.
+    fn record_share(&self, share: ShareRecord) -> Result<PoolSessionStats, PoolError> {
+        self.update(Some(share.clone()), |ledger| {
+            share.apply(ledger)?;
+            let session_id = share.session_id();
+            session_snapshot(
+                session_id,
+                ledger.sessions.get(&session_id).expect("checked above"),
+            )
+        })
+    }
+
+    /// `share` is set when `update` does nothing but apply it.
+    fn update<T>(
+        &self,
+        share: Option<ShareRecord>,
+        update: impl FnOnce(&mut Ledger) -> Result<T, PoolError>,
+    ) -> Result<T, PoolError> {
         let (output, sequence) = {
             let mut working = self
                 .working
@@ -2021,6 +2067,10 @@ impl DurableLedger {
             // share credits and session handshakes behind one lock.
             working.pending = Some(candidate);
             working.applied = working.applied.wrapping_add(1);
+            match share {
+                Some(share) => working.shares.push(share),
+                None => working.needs_snapshot = true,
+            }
             (output, working.applied)
         };
         self.wait_until_durable(sequence)?;
@@ -2086,15 +2136,20 @@ impl DurableLedger {
         if self.faulted.load(Ordering::Acquire) {
             return Err(PoolError::LedgerFaulted);
         }
-        let (snapshot, applied) = {
-            let working = self
+        let (snapshot, applied, shares, needs_snapshot) = {
+            let mut working = self
                 .working
                 .lock()
                 .map_err(|_| PoolError::SharedStatePoisoned)?;
             let Some(pending) = &working.pending else {
                 return Ok(working.applied);
             };
-            (pending.clone(), working.applied)
+            (
+                pending.clone(),
+                working.applied,
+                std::mem::take(&mut working.shares),
+                std::mem::take(&mut working.needs_snapshot),
+            )
         };
         // Nothing invalid becomes durable or visible to readers: the batch is
         // validated here, before it is written and before `state` is replaced.
@@ -2107,7 +2162,7 @@ impl DurableLedger {
             ));
         }
         if let Some(store) = &self.store {
-            store.persist(&snapshot)?;
+            store.save(&snapshot, shares, !needs_snapshot)?;
         }
         *self
             .state
@@ -2121,6 +2176,29 @@ impl DurableLedger {
             working.pending = None;
         }
         Ok(applied)
+    }
+
+    /// Writes a full snapshot if shares were appended since the last one, so
+    /// that a stopped pool leaves a complete snapshot behind.
+    fn write_final_snapshot(&self) -> Result<(), PoolError> {
+        let _writer = self
+            .writer
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)?;
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        if self.faulted.load(Ordering::Acquire) || store.journal_is_empty()? {
+            return Ok(());
+        }
+        let snapshot = self
+            .state
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)?
+            .clone();
+        store
+            .persist(&snapshot)
+            .inspect_err(|_| self.faulted.store(true, Ordering::Release))
     }
 }
 
@@ -2291,7 +2369,7 @@ impl LedgerStore {
         Ok(Some(guard))
     }
 
-    fn write_guard(&self, ledger: &StoredLedgerV1) -> Result<(), PoolError> {
+    fn write_guard(&self, generation: u64, payload_blake3: [u8; 32]) -> Result<(), PoolError> {
         let path = self.directory.join(POOL_LEDGER_GUARD_FILE);
         if let Ok(metadata) = fs::symlink_metadata(&path)
             && !metadata.file_type().is_file()
@@ -2302,10 +2380,10 @@ impl LedgerStore {
         }
         let guard = LedgerGuard {
             format_version: 1,
-            generation: ledger.generation,
+            generation,
             network_id: self.network_id,
             consensus_fingerprint: self.consensus_fingerprint,
-            payload_blake3: ledger.payload_blake3,
+            payload_blake3,
         };
         // Write-ahead intent: an interrupted update must stop settlement, never
         // silently fall back to a snapshot that predates a signed payout/hold.
@@ -2321,28 +2399,13 @@ impl LedgerStore {
     }
 
     fn persist(&self, ledger: &Ledger) -> Result<(), PoolError> {
-        let payload = ledger_payload(ledger);
-        let stored = StoredLedgerV1 {
-            format_version: POOL_LEDGER_FORMAT_VERSION,
-            generation: ledger.generation,
-            network_id: self.network_id,
-            consensus_fingerprint: self.consensus_fingerprint,
-            payload_blake3: ledger_payload_checksum(
-                ledger.generation,
-                self.network_id,
-                self.consensus_fingerprint,
-                &payload,
-            )?,
-            payload,
-        };
-        let bytes = serde_json::to_vec(&stored)?;
+        let (bytes, payload_blake3) = self.snapshot_bytes(ledger)?;
         if bytes.len() > self.max_bytes {
             return Err(PoolError::LedgerSizeLimit {
                 bytes: bytes.len(),
                 limit: self.max_bytes,
             });
         }
-        self.write_guard(&stored)?;
         let slot = self.next_slot.load(Ordering::Acquire);
         let destination = self.slot_path(slot);
         let mut random = [0_u8; 8];
@@ -2356,8 +2419,16 @@ impl LedgerStore {
                 .write(true)
                 .create_new(true)
                 .open(&temporary)?;
+            #[cfg(test)]
+            if SNAPSHOT_WRITE_FAILS.get() {
+                return Err(io::Error::other("disk full").into());
+            }
             file.write_all(&bytes)?;
             file.sync_all()?;
+            drop(file);
+            // Only now: if the snapshot cannot be written at all, as on a full
+            // disk, the guard still names the previous one.
+            self.write_guard(ledger.generation, payload_blake3)?;
             match fs::remove_file(&destination) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -2370,8 +2441,45 @@ impl LedgerStore {
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
+            return result;
         }
-        result
+        self.journal
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)?
+            .restart(ledger.generation, payload_blake3)
+    }
+
+    /// `ledger` as a `StoredLedgerV1` file, and its payload checksum. The
+    /// payload is most of the file and the checksum covers the same bytes, so
+    /// it is serialized once.
+    fn snapshot_bytes(&self, ledger: &Ledger) -> Result<(Vec<u8>, [u8; 32]), PoolError> {
+        let payload = serde_json::to_vec(&ledger_payload(ledger))?;
+        let payload_blake3 = payload_bytes_checksum(
+            ledger.generation,
+            self.network_id,
+            self.consensus_fingerprint,
+            &payload,
+        );
+        let mut bytes = format!(
+            r#"{{"format_version":{POOL_LEDGER_FORMAT_VERSION},"generation":{},"network_id":{},"consensus_fingerprint":{},"payload":"#,
+            ledger.generation,
+            serde_json::to_string(&self.network_id)?,
+            serde_json::to_string(&self.consensus_fingerprint)?,
+        )
+        .into_bytes();
+        bytes.extend_from_slice(&payload);
+        bytes.extend_from_slice(br#","payload_blake3":"#);
+        serde_json::to_writer(&mut bytes, &payload_blake3)?;
+        bytes.push(b'}');
+        Ok((bytes, payload_blake3))
+    }
+
+    fn journal_is_empty(&self) -> Result<bool, PoolError> {
+        Ok(self
+            .journal
+            .lock()
+            .map_err(|_| PoolError::SharedStatePoisoned)?
+            .is_empty())
     }
 
     fn check_snapshot_size(&self, path: &Path, bytes: usize) -> Result<(), PoolError> {
@@ -2639,15 +2747,28 @@ fn ledger_payload_checksum(
     consensus_fingerprint: [u8; 32],
     payload: &StoredLedgerPayloadV1,
 ) -> Result<[u8; 32], PoolError> {
-    let bytes = serde_json::to_vec(payload)?;
+    Ok(payload_bytes_checksum(
+        generation,
+        network_id,
+        consensus_fingerprint,
+        &serde_json::to_vec(payload)?,
+    ))
+}
+
+fn payload_bytes_checksum(
+    generation: u64,
+    network_id: [u8; 32],
+    consensus_fingerprint: [u8; 32],
+    bytes: &[u8],
+) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_derive_key(POOL_LEDGER_CHECKSUM_DOMAIN);
     hasher.update(&POOL_LEDGER_FORMAT_VERSION.to_le_bytes());
     hasher.update(&generation.to_le_bytes());
     hasher.update(&network_id);
     hasher.update(&consensus_fingerprint);
     hasher.update(&(bytes.len() as u64).to_le_bytes());
-    hasher.update(&bytes);
-    Ok(*hasher.finalize().as_bytes())
+    hasher.update(bytes);
+    *hasher.finalize().as_bytes()
 }
 
 const fn is_zero_u64(value: &u64) -> bool {
@@ -3927,10 +4048,12 @@ impl PoolServerHandle {
             Some(thread) => thread.join().map_err(|_| PoolError::ThreadPanicked)?,
             None => Ok(()),
         };
+        let snapshot_result = self.shared.ledger.write_final_snapshot();
         socket_result?;
         thread_result?;
         batch_result?;
-        reconcile_result
+        reconcile_result?;
+        snapshot_result
     }
 }
 
@@ -4869,7 +4992,7 @@ fn process_share(
 
     let Some(block) = block else {
         // The share was checked against the current tip above. Persisting its
-        // credit rewrites the whole ledger, so do it without the node lock:
+        // credit waits for the disk, so do it without the node lock:
         // holding the lock here starved block import under many miners and
         // left the pool mining on stale parents.
         drop(node);
@@ -6367,17 +6490,15 @@ fn record_accepted_share(
     pplns_policy: Option<PoolPplnsPolicy>,
     share_target: [u8; 32],
 ) -> Result<PoolSessionStats, PoolError> {
-    ledger.transaction(|ledger| {
-        if pplns_policy.is_some() {
-            append_pplns_share(ledger, session_id, share_target)?;
-            apply_accepted_share_credit(ledger, session_id, 0, false)?;
+    ledger.record_share(ShareRecord::Accepted {
+        session_id,
+        atoms: if pplns_policy.is_some() {
+            0
         } else {
-            apply_accepted_share_credit(ledger, session_id, legacy_atoms, false)?;
-        }
-        session_snapshot(
-            session_id,
-            ledger.sessions.get(&session_id).expect("checked above"),
-        )
+            legacy_atoms
+        },
+        share_target: pplns_policy.is_some().then_some(share_target),
+        at_unix_seconds: unix_time_seconds()?,
     })
 }
 
@@ -6387,12 +6508,11 @@ fn credit_accepted_share(
     session_id: u64,
     atoms: u64,
 ) -> Result<PoolSessionStats, PoolError> {
-    ledger.transaction(|ledger| {
-        apply_accepted_share_credit(ledger, session_id, atoms, false)?;
-        session_snapshot(
-            session_id,
-            ledger.sessions.get(&session_id).expect("checked above"),
-        )
+    ledger.record_share(ShareRecord::Accepted {
+        session_id,
+        atoms,
+        share_target: None,
+        at_unix_seconds: unix_time_seconds()?,
     })
 }
 
@@ -6803,7 +6923,13 @@ fn finalize_pending_block_accounting(
         .get(&block_id)
         .ok_or_else(|| PoolError::LedgerCorrupt("pending pool block is missing".to_owned()))?;
     let Some(pplns) = ledger.pplns_blocks.get(&block_id) else {
-        return apply_accepted_share_credit(ledger, block.session_id, block.atoms, true);
+        return apply_accepted_share_credit(
+            ledger,
+            block.session_id,
+            block.atoms,
+            true,
+            unix_time_seconds()?,
+        );
     };
     if pplns.window_share_count == 0 {
         return Err(PoolError::LedgerCorrupt(
@@ -6821,7 +6947,7 @@ fn finalize_pending_block_accounting(
             "pending PPLNS block share is missing".to_owned(),
         ));
     }
-    apply_accepted_share_credit(ledger, block.session_id, 0, true)?;
+    apply_accepted_share_credit(ledger, block.session_id, 0, true, unix_time_seconds()?)?;
     Ok(())
 }
 
@@ -6961,6 +7087,7 @@ fn apply_accepted_share_credit(
     session_id: u64,
     atoms: u64,
     is_block: bool,
+    at_unix_seconds: u64,
 ) -> Result<(), PoolError> {
     let payout = ledger
         .sessions
@@ -7008,14 +7135,7 @@ fn apply_accepted_share_credit(
             .ok_or_else(|| PoolError::InvalidMessage("unknown earning session".to_owned()))?
             .worker
             .clone();
-        record_earning_at(
-            ledger,
-            session_id,
-            payout,
-            worker,
-            atoms,
-            unix_time_seconds()?,
-        )?;
+        record_earning_at(ledger, session_id, payout, worker, atoms, at_unix_seconds)?;
     }
     Ok(())
 }
@@ -7072,36 +7192,37 @@ fn credit_rejected_share(
     session_id: u64,
     stale: bool,
 ) -> Result<PoolSessionStats, PoolError> {
-    ledger.transaction(|ledger| {
-        let payout = ledger
-            .sessions
-            .get(&session_id)
-            .ok_or_else(|| PoolError::InvalidMessage("unknown session".to_owned()))?
-            .payout;
-        ledger.rejected_shares = checked_ledger_add(ledger.rejected_shares, 1, "rejected shares")?;
-        if stale {
-            ledger.stale_shares = checked_ledger_add(ledger.stale_shares, 1, "stale shares")?;
-        }
-        let session = ledger.sessions.get_mut(&session_id).expect("checked above");
-        session.rejected_shares =
-            checked_ledger_add(session.rejected_shares, 1, "session rejected shares")?;
-        if stale {
-            session.stale_shares =
-                checked_ledger_add(session.stale_shares, 1, "session stale shares")?;
-        }
-        let payout = ledger.payouts.entry(payout).or_default();
-        payout.last_session_id = session_id;
-        payout.rejected_shares =
-            checked_ledger_add(payout.rejected_shares, 1, "payout rejected shares")?;
-        if stale {
-            payout.stale_shares =
-                checked_ledger_add(payout.stale_shares, 1, "payout stale shares")?;
-        }
-        session_snapshot(
-            session_id,
-            ledger.sessions.get(&session_id).expect("checked above"),
-        )
-    })
+    ledger.record_share(ShareRecord::Rejected { session_id, stale })
+}
+
+fn apply_rejected_share(
+    ledger: &mut Ledger,
+    session_id: u64,
+    stale: bool,
+) -> Result<(), PoolError> {
+    let payout = ledger
+        .sessions
+        .get(&session_id)
+        .ok_or_else(|| PoolError::InvalidMessage("unknown session".to_owned()))?
+        .payout;
+    ledger.rejected_shares = checked_ledger_add(ledger.rejected_shares, 1, "rejected shares")?;
+    if stale {
+        ledger.stale_shares = checked_ledger_add(ledger.stale_shares, 1, "stale shares")?;
+    }
+    let session = ledger.sessions.get_mut(&session_id).expect("checked above");
+    session.rejected_shares =
+        checked_ledger_add(session.rejected_shares, 1, "session rejected shares")?;
+    if stale {
+        session.stale_shares = checked_ledger_add(session.stale_shares, 1, "session stale shares")?;
+    }
+    let payout = ledger.payouts.entry(payout).or_default();
+    payout.last_session_id = session_id;
+    payout.rejected_shares =
+        checked_ledger_add(payout.rejected_shares, 1, "payout rejected shares")?;
+    if stale {
+        payout.stale_shares = checked_ledger_add(payout.stale_shares, 1, "payout stale shares")?;
+    }
+    Ok(())
 }
 
 fn checked_ledger_add(value: u64, increment: u64, label: &str) -> Result<u64, PoolError> {
@@ -8233,6 +8354,7 @@ mod tests {
     include!("pool_payout_protection_tests.rs");
     include!("pool_large_payout_tests.rs");
     include!("pool_ledger_archive_tests.rs");
+    include!("pool_share_journal_tests.rs");
     include!("pool_channel_close_tests.rs");
 
     #[derive(Debug)]
@@ -9298,6 +9420,7 @@ mod tests {
                 DurableLedger::open(Some(directory.clone()), network_id, fingerprint).unwrap();
             register_session(&ledger, 1, "worker".to_owned(), payout).unwrap();
             credit_accepted_share(&ledger, 1, 7).unwrap();
+            ledger.write_final_snapshot().unwrap();
         }
         let snapshot_bytes = (0..=1)
             .filter_map(|slot| {
@@ -9485,6 +9608,7 @@ mod tests {
             let ledger = DurableLedger::open(Some(source.clone()), network, old).unwrap();
             register_session(&ledger, 1, "worker".to_owned(), payout).unwrap();
             credit_accepted_share(&ledger, 1, 9).unwrap();
+            ledger.write_final_snapshot().unwrap();
             let payment = Transaction {
                 network_id: network,
                 version: 1,

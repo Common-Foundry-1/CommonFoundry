@@ -149,5 +149,171 @@ class InputMirrorTests(unittest.TestCase):
         self.run_case("corrupt", native=True, bad_record=True)
 
 
+class LocalSourceTests(unittest.TestCase):
+    """CMFD_LOCAL_SOURCE against one loopback server: /lan is the local source, /site the download site."""
+
+    native = False
+    TREE = "FORGEMATRIX-V4-FIXED-BANK-0.tree"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="cmfd-local-source-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.destination = self.root / "prepared inputs"
+        sha = lambda data: hashlib.sha256(data).hexdigest()
+        self.bank, self.tree, record = b"first half|second half", b"tree bytes", b"synthetic fixed record\n"
+        middle = len(self.bank) // 2
+        self.parts = {"V4-MODEL-V2.bank.part01": self.bank[:middle], "V4-MODEL-V2.bank.part02": self.bank[middle:]}
+        parts = [{"name": name, "bytes": len(data), "sha256": sha(data)} for name, data in self.parts.items()]
+        self.parts["V4-FIXED-BANK-0.tree"] = self.tree
+        bank = {"name": "MODEL-V2.bank", "bytes": len(self.bank), "sha256": sha(self.bank)}
+        tree = {"name": self.TREE, "bytes": len(self.tree), "sha256": sha(self.tree)}
+        entries = [bank, tree, {"name": FIXED, "bytes": len(record), "sha256": sha(record)}]
+        for name in [f"FORGEMATRIX-V4-FIXED-BANK-{index}.row-major.codeword" for index in range(3)] + [
+                f"FORGEMATRIX-V4-FIXED-BANK-{index}.tree" for index in (1, 2)]:
+            entries.append({"name": name, "bytes": 1, "sha256": sha(b"x")})
+        (self.root / "V4-INPUT-CHUNKS.json").write_text(json.dumps({
+            "schema_version": 1, "release": "v0.1.0-rc.1", "files": [
+                {**bank, "relative_path": "MODEL-V2.bank", "roles": ["node", "pool-miner"], "parts": parts},
+                {**tree, "relative_path": "fixed/" + self.TREE, "roles": ["pool-miner"],
+                 "parts": [{"name": "V4-FIXED-BANK-0.tree", "bytes": len(self.tree), "sha256": sha(self.tree)}]}],
+        }), encoding="utf-8")
+        (self.root / "production-v4-rcnet-1-inputs.json").write_text(json.dumps({
+            "schema_version": 1, "network": "CommonFoundry RCNet-1",
+            "total_bytes": sum(entry["bytes"] for entry in entries), "files": entries}), encoding="utf-8")
+        (self.root / FIXED).write_bytes(record)
+        self.site = {"/site/" + name: data for name, data in self.parts.items()}
+        self.requests = []
+        self.cut_off = set()
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            """Like `python3 -m http.server`: byte ranges are ignored."""
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                test.requests.append(self.path)
+                body = test.files.get(self.path)
+                if body is None:
+                    return self.send_error(404)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body) + (9 if self.path in test.cut_off else 0)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+    def prepare(self, lan, *, local=None, role="node", proxied=False):
+        """Runs the real script with `lan` (path to bytes) on the local source; returns its result."""
+        self.files = {**self.site, **{"/lan/" + path: data for path, data in lan.items()}}
+        if self.native:
+            script = self.root / "PREPARE-V4-INPUTS.ps1"
+            shutil.copyfile(REPO / "packaging/production-v4-testnet/windows/PREPARE-V4-INPUTS.ps1", script)
+            # START-RUNTIME.ps1 ends with the last exit code, so the script must not leave one of its own.
+            caller = self.root / "caller.ps1"
+            caller.write_text(f"""cmd.exe /c exit 0
+& '{script}' -Role {"Node" if role == "node" else "PoolMiner"} -Destination '{self.destination}' `
+    -ReleaseBase '{self.base}/site' -FallbackReleaseBase '{self.base}/fallback'
+exit $LASTEXITCODE
+""", encoding="utf-8")
+            command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(caller)]
+        else:
+            command = [sys.executable, str(REPO / "scripts/production-v4-inputs.py"),
+                       "--chunk-manifest", str(self.root / "V4-INPUT-CHUNKS.json"),
+                       "--input-manifest", str(self.root / "production-v4-rcnet-1-inputs.json"),
+                       "--fixed-record", str(self.root / FIXED), "--destination", str(self.destination), "--role", role,
+                       "--release-base", self.base + "/site", "--fallback-release-base", self.base + "/fallback"]
+        environment = {key: value for key, value in os.environ.items() if key.casefold() != "psmodulepath"}
+        # The local source must be asked directly, whatever proxy is set.
+        environment["http_proxy"] = "http://127.0.0.1:9"
+        environment["NO_PROXY"] = environment["no_proxy"] = "localhost" if proxied else "127.0.0.1"
+        environment["CMFD_LOCAL_SOURCE"] = self.base + "/lan" if local is None else local
+        return subprocess.run(command, capture_output=True, text=True, env=environment, timeout=90)
+
+    def assert_prepared(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.destination / "MODEL-V2.bank").read_bytes(), self.bank)
+        self.assertEqual(list((self.destination / ".parts").iterdir()), [])
+        self.assertFalse((self.destination / "MODEL-V2.bank.partial").exists())
+
+    def test_whole_files_of_another_miner_are_enough(self):
+        result = self.prepare({"MODEL-V2.bank": self.bank, "fixed/" + self.TREE: self.tree}, role="pool-miner")
+        self.assert_prepared(result)
+        self.assertEqual((self.destination / "fixed" / self.TREE).read_bytes(), self.tree)
+        self.assertEqual(self.requests, ["/lan/MODEL-V2.bank", "/lan/fixed/" + self.TREE])
+
+    def test_a_proxy_is_not_used_for_the_local_source(self):
+        self.assert_prepared(self.prepare({"MODEL-V2.bank": self.bank}, proxied=True))
+
+    def test_download_parts_on_the_local_source_are_used(self):
+        self.assert_prepared(self.prepare(self.parts))
+        self.assertEqual(self.requests[0], "/lan/MODEL-V2.bank")
+        self.assertEqual(sorted(self.requests[1:]), ["/lan/V4-MODEL-V2.bank.part01", "/lan/V4-MODEL-V2.bank.part02"])
+
+    def test_wrong_or_missing_local_files_fall_back_to_the_download_site(self):
+        for lan in ({"MODEL-V2.bank": b"x" * len(self.bank)}, {"MODEL-V2.bank": self.bank[:-1]}, {},
+                    {name: b"x" * len(data) for name, data in self.parts.items()}):
+            with self.subTest(lan=lan):
+                shutil.rmtree(self.destination, ignore_errors=True)
+                self.requests.clear()
+                self.assert_prepared(self.prepare(lan))
+                self.assertIn("/site/V4-MODEL-V2.bank.part01", self.requests)
+
+    def test_a_local_source_that_is_down_is_asked_once(self):
+        result = self.prepare({}, local="http://127.0.0.1:1")
+        self.assert_prepared(result)
+        self.assertIn("local source", result.stdout)
+        self.assertEqual(sorted(self.requests), ["/site/V4-MODEL-V2.bank.part01", "/site/V4-MODEL-V2.bank.part02"])
+
+    def test_an_interrupted_download_is_replaced_and_cleaned_up(self):
+        parts = self.destination / ".parts"
+        parts.mkdir(parents=True)
+        (parts / "V4-MODEL-V2.bank.part01").write_bytes(self.parts["V4-MODEL-V2.bank.part01"])
+        (parts / "V4-MODEL-V2.bank.part02.download").write_bytes(b"sec")
+        self.assert_prepared(self.prepare({"MODEL-V2.bank": self.bank}))
+        self.assertEqual(self.requests, ["/lan/MODEL-V2.bank"])
+
+    def test_interrupted_parts_are_taken_whole_from_the_local_source(self):
+        parts = self.destination / ".parts"
+        parts.mkdir(parents=True)
+        for name in ("V4-MODEL-V2.bank.part01", "V4-MODEL-V2.bank.part02"):
+            (parts / (name + ".download")).write_bytes(self.parts[name][:3])
+        self.assert_prepared(self.prepare(self.parts))
+        self.assertFalse([path for path in self.requests if path.startswith("/site/")])
+
+    def test_a_cut_off_local_part_does_not_block_the_download_site(self):
+        name = "V4-MODEL-V2.bank.part01"
+        self.cut_off.add("/lan/" + name)
+        self.assert_prepared(self.prepare({**self.parts, name: b"x" * 40}))
+        self.assertIn("/site/" + name, self.requests)
+
+    def test_a_prepared_file_asks_no_one(self):
+        self.destination.mkdir()
+        (self.destination / "MODEL-V2.bank").write_bytes(self.bank)
+        self.assert_prepared(self.prepare({"MODEL-V2.bank": self.bank}))
+        self.assertEqual(self.requests, [])
+
+    def test_a_setting_that_is_not_a_web_address_is_refused(self):
+        for local in ("192.168.1.50:8090", "file:///etc", "\\\\nas\\share", "http://"):
+            with self.subTest(local=local):
+                shutil.rmtree(self.destination, ignore_errors=True)
+                self.requests.clear()
+                result = self.prepare({}, local=local)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("http://", result.stderr)
+                self.assertEqual(self.requests, [])
+
+
+@unittest.skipUnless(os.name == "nt", "native Windows PowerShell path")
+class WindowsLocalSourceTests(LocalSourceTests):
+    native = True
+
+
 if __name__ == "__main__":
     unittest.main()

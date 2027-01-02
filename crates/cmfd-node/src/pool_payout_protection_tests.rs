@@ -18,6 +18,7 @@ fn payout_guard_missing_or_torn_state_never_falls_back() {
         register_session(&ledger, 1, "worker".into(), test_payout_signer().payout()).unwrap();
         let older_guard = fs::read(directory.join(POOL_LEDGER_GUARD_FILE)).unwrap();
         credit_accepted_share(&ledger, 1, 7).unwrap();
+        ledger.write_final_snapshot().unwrap();
         let slot = ledger.state.lock().unwrap().generation & 1;
         drop(ledger);
         let guard = directory.join(POOL_LEDGER_GUARD_FILE);
@@ -61,7 +62,9 @@ fn payout_guard_failed_write_poisoning_and_exclusive_lock_are_enforced() {
     let target = directory.join(format!("{POOL_LEDGER_FILE_PREFIX}.{next_slot}.json"));
     fs::remove_file(&target).unwrap();
     fs::create_dir(&target).unwrap(); // Force snapshot replacement failure after the guard write.
-    assert!(credit_accepted_share(&ledger, 1, 7).is_err());
+    assert!(
+        register_session(&ledger, 2, "second".into(), test_payout_signer().payout()).is_err()
+    );
     assert!(matches!(
         credit_accepted_share(&ledger, 1, 7),
         Err(PoolError::LedgerFaulted)

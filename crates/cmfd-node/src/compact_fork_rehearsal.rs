@@ -611,6 +611,7 @@ fn isolated_node_process() {
                         )
                         .unwrap();
                         super::credit_accepted_share(&ledger, 1, 2 * COIN).unwrap();
+                        ledger.write_final_snapshot().unwrap();
                         let guard = ledger.state.lock().unwrap();
                         guard.generation
                     };

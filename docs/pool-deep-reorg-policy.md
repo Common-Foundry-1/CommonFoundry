@@ -170,9 +170,11 @@ floating-point CMFD. The tool requires an existing `pool-ledger` below the
 selected node data directory; a typo does not create a new wallet/empty ledger.
 A pool started with `--pool-ledger-max-bytes` needs the same value on both
 commands, or they refuse the oversized snapshot exactly as `pool-serve` would.
-To inspect a copy of a running pool's ledger, copy the two snapshot files
-before the payout guard file, or stop the pool first: a guard copied before a
-newer snapshot is refused as older than or conflicting with that snapshot.
+To inspect a copy of a running pool's ledger, copy
+`pool-ledger-shares-v1.jsonl` first if it exists, then the two snapshot files,
+then the payout guard file, or stop the pool first: a guard copied before a
+newer snapshot is refused as older than or conflicting with that snapshot, and
+so are shares copied after it.
 Library integrations with custom ledger locations must retain that layout or
 provide an equally locked operator workflow.
 
@@ -183,12 +185,29 @@ write-ahead generation and snapshot checksum, is synchronized before snapshot
 replacement, and requires an exact matching snapshot at restart. A missing/torn
 latest snapshot or guard stops settlement instead of falling back to old payout
 state. A persistence failure also stops further in-process accounting/payouts.
+Accepted and rejected shares are appended to `pool-ledger-shares-v1.jsonl`, and
+each is confirmed to its miner only once it is on disk. Blocks, payouts, holds
+and sessions always write a full snapshot, and so do shares after about a
+minute, after 4,096 of them, and when the pool stops. Opening the ledger applies
+the shares saved after the latest snapshot. A last line cut off by a crash is
+ignored, because no miner was told of its shares. A changed line, or one missing
+from the middle, stops the pool from opening. A missing or shortened file cannot
+be noticed and loses the shares it held, so always keep and copy it with the
+snapshots.
+
+If an older version runs on the ledger after a crash, the saved shares are lost.
+The pool then refuses to open if that version wrote fewer updates than there are
+saved shares; otherwise it ignores the old file without a message. To open it
+after such a refusal, back up the whole directory, then move
+`pool-ledger-shares-v1.jsonl` out of it. That gives up those shares.
 Old valid snapshots are migrated on open without changing credit amounts.
 
-Keep the entire stopped `pool-ledger` directory, including the guard, together.
+Keep the entire stopped `pool-ledger` directory, including the guard and the
+saved shares, together.
 **Never delete the guard, mix snapshot generations, downgrade to an older pool
 binary, or blindly restore an older ledger to bypass a hold.** Older binaries
-do not enforce this protection. The guard detects interrupted/local partial
+do not enforce this protection, and after a crash they miss the saved shares, up
+to about a minute of them. The guard detects interrupted/local partial
 rollback, not malicious replacement of the entire directory with a coherent old
 backup. Any backup restore must be reconciled against subsequent signed and
 on-chain payment history before automatic settlement is enabled.

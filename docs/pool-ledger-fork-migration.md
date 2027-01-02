@@ -13,7 +13,9 @@ this binary's authenticated `network-info` output. It writes the same payload, i
 transaction records and accounting totals, to a new directory with the new
 fingerprint and a matching new guard. It copies the archive byte for byte and
 reports its BLAKE3 digest. A ledger with retired history and no archive is
-rejected. A partially written staging directory is never published as the
+rejected. So is a source whose pool did not stop cleanly and still has shares
+saved outside its snapshot: start and stop that pool once with its own version
+first. A partially written staging directory is never published as the
 requested output directory.
 
 Before running it, retain a consistent stopped backup of the full original

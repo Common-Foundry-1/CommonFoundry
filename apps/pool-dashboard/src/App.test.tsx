@@ -421,6 +421,8 @@ it("a delayed poll must not overwrite the newer operator hold", async () => {
   vi.stubGlobal("fetch", get);
   render(<App />);
   await screen.findByText("Confirmed payouts");
+  // The timer follows the snapshot after the page is drawn.
+  await waitFor(() => expect(window.setInterval).toHaveBeenCalledWith(expect.any(Function), 60000));
   await act(async () => {
     poll();
   });
@@ -467,6 +469,8 @@ it("shows an answer that arrives after the next poll has started", async () => {
   vi.stubGlobal("fetch", get);
   render(<App />);
   await screen.findByText("Confirmed payouts");
+  // The timer follows the snapshot after the page is drawn.
+  await waitFor(() => expect(window.setInterval).toHaveBeenCalledWith(expect.any(Function), 60000));
   await act(async () => {
     poll();
   });

@@ -1,4 +1,4 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import App from "./App";
@@ -210,7 +210,8 @@ test("an unknown path falls back to the overview at /", async () => {
   window.history.replaceState(null, "", "/wallet/not-a-page");
   render(<App />);
   expect(await screen.findByRole("heading", { name: "Latest blocks" })).toBeInTheDocument();
-  expect(window.location.pathname).toBe("/");
+  // The address is corrected after the page is drawn.
+  await waitFor(() => expect(window.location.pathname).toBe("/"));
 });
 
 test("a failed deep link lands on the overview with the error and a clean URL", async () => {
@@ -244,7 +245,8 @@ test("search updates the URL and browser history restores pages", async () => {
 
   await act(async () => { window.history.forward(); await new Promise((resolve) => setTimeout(resolve, 0)); });
   expect(await screen.findByRole("heading", { name: "Latest blocks" })).toBeInTheDocument();
-  expect(window.location.pathname).toBe("/");
+  // The address is corrected after the page is drawn.
+  await waitFor(() => expect(window.location.pathname).toBe("/"));
 });
 
 test("section links on the overview change only the hash and keep the page", async () => {

@@ -61,7 +61,9 @@ bank itself; its launcher repeats the digest check on every start.
 Parts come from `downloads.commonfoundry.ai`, with the
 `JustAResearcher/CommonFoundry-Binaries` release on GitHub as the second
 source. Because every part is checked against a pinned digest, the source of
-the bytes does not have to be trusted.
+the bytes does not have to be trusted. A computer on your own network can be
+that source: see
+[Several computers](../packaging/mainnet/USER-GUIDE.md#several-computers-copy-the-model-from-your-own-network).
 
 Pool miners, nodes and wallets need only the bank. Solo miners and pool
 operators build block proofs, so they also need the fixed prover inputs, about

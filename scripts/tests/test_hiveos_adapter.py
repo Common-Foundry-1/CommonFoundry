@@ -68,6 +68,26 @@ class HiveAdapterTests(unittest.TestCase):
         self.config['model_dir']=str(self.install/'models')
         with self.assertRaisesRegex(ValueError,'outside'):self.adapter.validate_config(self.config,self.install)
 
+    def test_local_source_comes_from_extra_config_and_reaches_the_preparation(self):
+        environment={'CMFD_HIVE_TEMPLATE':'11'*32,'CMFD_HIVE_URL':self.config['pool'],'CMFD_HIVE_WORKER':'fixture'}
+        for options,expected in [('{"local_source":"http://192.168.1.50:8090"}',['http://192.168.1.50:8090']),('{"gpus":[0]}',[])]:
+            with self.subTest(options=options):
+                with mock.patch.dict(os.environ,dict(environment,CMFD_HIVE_OPTIONS=options)):self.adapter.configure(self.args)
+                config=json.loads(self.args.config.read_text());config.update(gpus=[],model_dir=self.config['model_dir'],state_dir=self.config['state_dir'])
+                self.adapter.atomic_json(self.args.config,config);commands=[]
+                def launch(command,**kwargs):
+                    commands.append(command)
+                    return mock.Mock(pid=1,wait=mock.Mock(return_value=1 if '--chunk-manifest' in command else 0),poll=mock.Mock(return_value=None))
+                with mock.patch.object(self.adapter,'gpu_inventory',return_value=[]), \
+                        mock.patch.object(self.adapter.subprocess,'Popen',side_effect=launch), \
+                        mock.patch.object(self.adapter.signal,'signal'),mock.patch.object(self.adapter,'stop_children'):
+                    with self.assertRaisesRegex(RuntimeError,'preparation'):self.adapter.run(self.args)
+                command=commands[-1]
+                self.assertEqual(command[command.index('--local-source')+1:][:1] if '--local-source' in command else [],expected)
+        for source in ['192.168.1.50:8090','file:///etc',7]:
+            with self.subTest(source=source),mock.patch.dict(os.environ,dict(environment,CMFD_HIVE_OPTIONS=json.dumps({'local_source':source}))):
+                with self.assertRaisesRegex(ValueError,'local_source'):self.adapter.configure(self.args)
+
     def test_unpinned_pool_and_ambiguous_gpu_selection_are_rejected(self):
         for pool in ['http://203.0.113.7:80','cmfd+tls://example.com:123?pin='+'aa'*32,
                      'cmfd+tls://203.0.113.7:123?pin='+'aa'*32+'&pin='+'bb'*32]:

@@ -17,7 +17,20 @@ In your flight sheet, choose **Custom** and use the installation URL for
 
 By default, the wrapper starts one worker for each NVIDIA GPU. Each worker gets
 its own scratch directory and the native miner's `.gpu0`, `.gpu1`, etc. suffix. Extra config can set
-`gpus`, `worker` (up to 24 characters), `model_dir`, and `state_dir`.
+`gpus`, `worker` (up to 24 characters), `model_dir`, `state_dir`, and `local_source`.
+
+Versions after 1.0.30 accept `local_source`; 1.0.30 and older refuse it and do not
+start. With several rigs it copies the 6.4 GB model from a computer on your
+network instead of downloading it again. On a rig that already mines, run
+
+```sh
+cd /hive/miners/custom/commonfoundry-data/production-v4 && python3 -m http.server 8090
+```
+
+and give the other rigs its address: `{"local_source":"http://192.168.1.50:8090"}`.
+Use it on a home or office network only, and press Ctrl+C when the rigs are done.
+The copy is checked like a download, and the download site is used when that
+computer is off or lacks the file.
 
 HiveOS installs the package directly at:
 

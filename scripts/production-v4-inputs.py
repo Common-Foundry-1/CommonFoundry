@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,13 @@ BUFFER_BYTES = 8 * 1024 * 1024
 EXPECTED_RELEASE = "v0.1.0-rc.1"
 EXPECTED_NETWORK = "CommonFoundry RCNet-1"
 FIXED_RECORD_NAME = "FORGEMATRIX-V4-FIXED-ARTIFACT-RECORD-V1.json"
+SITE_LIMITS = (
+    "--show-error", "--retry", "5", "--retry-delay", "3", "--connect-timeout", "30", "--speed-time", "30",
+    "--continue-at", "-",
+)
+# A local source is asked once and directly: when it is down, the download site is next.
+# It sends files from the start, since a simple web server cannot resume them.
+LOCAL_LIMITS = ("--noproxy", "*", "--connect-timeout", "3", "--speed-time", "15")
 
 
 @contextmanager
@@ -111,7 +119,16 @@ def safe_part_name(value: str) -> str:
     return value
 
 
-def download(url: str, output: Path) -> None:
+def local_source_address(value: str) -> str:
+    value = value.strip().rstrip("/")
+    if value and not re.fullmatch(r"https?://[^\s/]+(/\S*)?", value, re.IGNORECASE):
+        raise argparse.ArgumentTypeError(
+            f"the local source must be a web address such as http://192.168.1.50:8090, not {value}"
+        )
+    return value
+
+
+def download(url: str, output: Path, limits: tuple[str, ...] = SITE_LIMITS) -> None:
     subprocess.run(
         [
             "curl",
@@ -119,19 +136,9 @@ def download(url: str, output: Path) -> None:
             "--location",
             "--fail",
             "--silent",
-            "--show-error",
-            "--retry",
-            "5",
-            "--retry-delay",
-            "3",
-            "--connect-timeout",
-            "30",
+            *limits,
             "--speed-limit",
             "1024",
-            "--speed-time",
-            "30",
-            "--continue-at",
-            "-",
             "--output",
             str(output),
             url,
@@ -140,7 +147,28 @@ def download(url: str, output: Path) -> None:
     )
 
 
-def prepare_part(part: dict, part_directory: Path, release_bases: tuple[str, ...]) -> Path:
+def copy_whole_file(entry: dict, partial: Path, local_source: str) -> tuple[bool, bool]:
+    """Copy an assembled file from the local source, which can be another miner's input folder.
+
+    Returns whether `partial` is now the authenticated file, and whether the source may have its parts instead."""
+    name = entry["name"]
+    print(f"Copying {name} from the local source {local_source}", flush=True)
+    try:
+        download(f"{local_source}/{entry['relative_path']}", partial, LOCAL_LIMITS)
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 22:  # The source answered that it does not have the file.
+            return False, True
+        print(f"The local source did not deliver {name} (curl exit {error.returncode}); using the download site", flush=True)
+        return False, False
+    if identity_matches(partial, int(entry["bytes"]), str(entry["sha256"])):
+        return True, False
+    print(f"The local source has a different {name}; using the download site", flush=True)
+    return False, False
+
+
+def prepare_part(
+    part: dict, part_directory: Path, release_bases: tuple[str, ...], local_source: str = ""
+) -> Path:
     name = safe_part_name(str(part["name"]))
     part_path = part_directory / name
     size = int(part["bytes"])
@@ -156,16 +184,22 @@ def prepare_part(part: dict, part_directory: Path, release_bases: tuple[str, ...
     downloaded = temporary.stat().st_size if temporary.is_file() else 0
     print(f"Downloading {name} ({downloaded} of {size} bytes already present)", flush=True)
     errors: list[BaseException] = []
-    for release_base in release_bases:
+    sources = [(release_base, ()) for release_base in release_bases]
+    if local_source:
+        sources.insert(0, (local_source, (LOCAL_LIMITS,)))
+    for release_base, limits in sources:
         # A completed HTTP transfer is not success until its bytes authenticate.
         # If a resumed prefix was corrupt, allow one clean retry of that source
         # before moving on. Never carry known-invalid complete bytes to a mirror.
         for _ in range(2):
             resumed_bytes = temporary.stat().st_size if temporary.is_file() else 0
             try:
-                download(f"{release_base.rstrip('/')}/{name}", temporary)
+                download(f"{release_base.rstrip('/')}/{name}", temporary, *limits)
             except (OSError, subprocess.CalledProcessError) as error:
                 errors.append(error)
+                # Nothing is left to resume after a local part that is already too long.
+                if limits and temporary.is_file() and temporary.stat().st_size >= size:
+                    temporary.unlink()
                 break
             if identity_matches(temporary, size, sha256):
                 os.replace(temporary, part_path)
@@ -237,16 +271,31 @@ def prepare_inputs(
 
         output.parent.mkdir(parents=True, exist_ok=True)
         parts = list(entry.get("parts", []))
+        partial = output.with_name(f"{output.name}.partial")
+        partial.unlink(missing_ok=True)
+        local_source = getattr(args, "local_source", "")
+        if local_source:
+            copied, local_parts = copy_whole_file(entry, partial, local_source)
+            if copied:
+                os.replace(partial, output)
+                authenticated.add(name)
+                for part in parts:
+                    part_path = part_directory / safe_part_name(str(part["name"]))
+                    part_path.unlink(missing_ok=True)
+                    part_path.with_name(f"{part_path.name}.download").unlink(missing_ok=True)
+                print(f"Prepared {name}", flush=True)
+                continue
+            partial.unlink(missing_ok=True)
+            if not local_parts:
+                local_source = ""
         with ThreadPoolExecutor(max_workers=args.download_concurrency) as executor:
             part_paths = list(
                 executor.map(
-                    lambda part: prepare_part(part, part_directory, release_bases),
+                    lambda part: prepare_part(part, part_directory, release_bases, local_source),
                     parts,
                 )
             )
 
-        partial = output.with_name(f"{output.name}.partial")
-        partial.unlink(missing_ok=True)
         digest = hashlib.sha256()
         written = 0
         with partial.open("xb") as target:
@@ -341,6 +390,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--destination", type=Path, required=True)
     parser.add_argument("--release-base", required=True)
     parser.add_argument("--fallback-release-base", action="append", default=[])
+    parser.add_argument("--local-source", type=local_source_address, default=os.environ.get("CMFD_LOCAL_SOURCE", ""))
     parser.add_argument("--download-concurrency", type=int, choices=range(1, 17), default=16)
     parser.add_argument("--role", choices=("node", "miner", "pool-miner"), default="miner")
     parser.add_argument("--validate-only", action="store_true")

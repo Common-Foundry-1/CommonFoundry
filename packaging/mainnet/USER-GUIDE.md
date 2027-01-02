@@ -43,6 +43,50 @@ Runtime archives include [RECOVERY.md](RECOVERY.md) for offline backup and
 restore, and [STORAGE-RECOVERY.md](STORAGE-RECOVERY.md) for interrupted-log repair.
 Rehearse a restore into a separate directory before relying on the backup.
 
+## Several computers: copy the model from your own network
+
+Versions after 1.0.30 can take the model files from a computer on your network
+instead of downloading them again for each one. Any miner, node or wallet that
+is already set up can be that computer.
+
+1. On the computer that has the files, open a terminal in the folder that holds
+   `MODEL-V2.bank` and start a small web server. The folder is `inputs` in a
+   miner package, `production-v4` in a wallet and node package, and
+   `/hive/miners/custom/commonfoundry-data/production-v4` on HiveOS.
+
+   ```sh
+   python3 -m http.server 8090
+   ```
+
+   On Windows with Python installed the command is `py -m http.server 8090`;
+   allow it in the firewall for private networks.
+2. On each new computer, set the address before the first start:
+
+   - Linux: `CMFD_LOCAL_SOURCE=http://192.168.1.50:8090 ./start-miner.sh`
+   - Windows: fill in the `CMFD_LOCAL_SOURCE` line in `START-MINER.bat`
+   - HiveOS: `{"local_source":"http://192.168.1.50:8090"}` in Extra config
+
+3. Press Ctrl+C on the first computer when the others are done.
+
+The web server shows that folder to everyone who can reach the port, so use it
+on a home or office network only. It holds no wallet keys.
+
+Every file is checked against the SHA-256 digest in the package, so the local
+source does not have to be trusted. When it is off, lacks a file or has a
+different one, the download site is used as before. The address must start with
+`http://` or `https://`.
+
+A file server works too. Keep the same layout, with `MODEL-V2.bank` at the
+address itself and the solo mining files under `fixed/`, or put the download
+parts named in `V4-INPUT-CHUNKS.json` there. The model folder can be read only
+by the account that made it, so copy the files for a web server that runs under
+another account. From a shared folder, copy `MODEL-V2.bank` into the new
+computer's model folder before the first start.
+
+`CMFD_LOCAL_SOURCE` also works for `prepare-runtime.sh`, `prepare-mining.sh`,
+`PREPARE-RUNTIME.ps1` and `PREPARE-MINING.bat`, which fetch the same files for
+nodes, wallets, solo miners and pools.
+
 ## Block checks
 
 From 1.0.16 the wallet re-executes the work of every new block above the

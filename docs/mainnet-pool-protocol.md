@@ -184,6 +184,12 @@ Server checks, in order, and the error each one sends before closing:
 | `job.challenge.target` | [u8; 32] | Chain target |
 | `job.share_target` | [u8; 32] | Share target, always easier than or equal to the chain target |
 
+The reference pool can publish a replacement job while a share is waiting for
+verification or being verified. On a tip change it removes queued checks for
+the retired job. Running checks still finish and go through the usual parent
+and credit checks. A client can therefore receive a new `job` before the
+`share_result` for an earlier submission.
+
 The miner evaluates the ForgeMatrix work relation for `challenge` and a
 candidate nonce, exactly as for solo mining, and obtains a 32-byte work
 digest. The work relation is defined by the consensus specification and the
@@ -221,8 +227,8 @@ pool proves and submits through ordinary node validation.
 | `completed_work` | u64 | Cumulative nonces evaluated in this session |
 | `search_micros` | u64 | Cumulative search time in microseconds |
 
-Used only for the reported hashrate on the pool dashboard. It is not used for
-crediting and gets no reply.
+The pool uses progress only for the dashboard hashrate. It sends no
+acknowledgment. It may push a replacement job when it receives progress.
 
 ### `share_result` (server to client)
 
